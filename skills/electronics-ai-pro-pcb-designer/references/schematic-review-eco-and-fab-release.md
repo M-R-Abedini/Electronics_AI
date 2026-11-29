@@ -18,6 +18,7 @@ Never start PCB placement or routing on an unverified schematic. Run these check
    - **Single-pin dangling nets** (accidental label typos across sheets).
    - **Actual regulator output voltages computed from the real netlist resistor dividers** (`Vout = Vref * (1 + Rtop / Rbot)`) and current-limit resistor values.
    - **Visual PDF review:** Render schematic PDF sheets and zoom-inspect dense IC/connector blocks for text overlaps, missing junctions, or ambiguous labels.
+   - **Wires-first drawing rule:** parts on a sheet are joined by wires; labels/ports appear only for cross-sheet nets, genuinely complex connections, or named single-pin nets; power and ground use power symbols. A sheet with a label on every pin is a defect: regenerate it with `kicad_generate_schematic` (default `style="wires"`).
 
 ---
 

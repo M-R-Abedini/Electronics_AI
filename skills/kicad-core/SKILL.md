@@ -7,6 +7,8 @@ description: Mandatory foundation and entrypoint for KiCad 10 design tasks. Clas
 
 > **MANDATORY ENTRYPOINT:** Every agentic hardware design task in KiCad 10 MUST execute **Step 0: Board Regime Classification** before drawing footprints or routing tracks.
 
+> **SCHEMATIC DRAWING RULE (wires first, every schematic):** Connect parts with real wires, laid out the way an engineer draws them; when converting a drawing (PDF, image, EAGLE/Altium export), follow its placement and wiring. Junction dots where three or more wires meet; no wire overlaps another or crosses a symbol or text. Power and ground use standard power symbols (`power:GND`, `power:+12V`, …; the symbol's value is the net name). Use labels or ports **only** for (1) nets that continue on another sheet (one global or hierarchical label per sheet where possible), (2) genuinely complex connections where a wire would be confusing, (3) a named net with a single pin on the sheet. **Never one label per pin.** Split large designs into one sub-sheet per functional block. Generate with Electronics AI `kicad_generate_schematic` / `kicad_generate_project` (default `style="wires"`; `"labels"` is legacy, not for deliverables) or `eda_agent.core.kicad_schematic_wired` (`build_wired_schematic`, `build_wired_hierarchy`; `placement` hints carry a source drawing's layout, `tag_nets` shows names on wired nets). Verify with a KiCad netlist export compared to the intended netlist, ERC, and the geometry audit.
+
 ---
 
 ## 1. Step 0: The Board Regime Classifier

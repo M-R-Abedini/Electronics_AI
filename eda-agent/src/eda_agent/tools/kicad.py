@@ -54,6 +54,64 @@ def _basename(path: str) -> str:
     return os.path.splitext(os.path.basename(path))[0]
 
 
+def _kicad_cli_path() -> Optional[str]:
+    """kicad-cli of the running KiCad, else of a standard installation.
+
+    Library resolution must not depend on KiCad being open: without a path every
+    part would silently fall back to a placeholder box.
+    """
+    try:
+        return get_kicad_bridge().kicad_cli_path()
+    except Exception:
+        pass
+    import shutil
+    roots = [os.environ.get("ELECTRONICS_AI_KICAD", ""), r"C:\Program Files\KiCad\10.0",
+             r"C:\Program Files\KiCad\9.0"]
+    for root in roots:
+        for rel in (("bin", "kicad-cli.exe"), ("bin", "kicad-cli")):
+            cand = os.path.join(root, *rel) if root else ""
+            if cand and os.path.isfile(cand):
+                return cand
+    for cand in ("/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli", "/usr/bin/kicad-cli"):
+        if os.path.isfile(cand):
+            return cand
+    return shutil.which("kicad-cli")
+
+
+def _plan_parts_nets(plan) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    parts = [{"refdes": p.refdes, "value": p.value or "", "lib_ref": p.lib_ref,
+              "footprint": p.footprint, "datasheet": p.datasheet_url, "unit": p.unit or 1,
+              "sheet": p.sheet or "main"} for p in plan.parts]
+    nets = [{"name": n.name, "nodes": [{"refdes": pr.refdes, "pin": pr.pin} for pr in n.pins]}
+            for n in plan.nets]
+    return parts, nets
+
+
+def _wired_files_from_plan(plan, symbols: dict[str, str], part_symbol: dict[str, str],
+                           *, title: str, project: str):
+    """Wire-first schematic file(s) for a DesignPlan (see kicad_schematic_wired)."""
+    from ..core.kicad_schematic_wired import build_wired_hierarchy, default_power_symbol
+    from ..core.kicad_symbol import extract_symbol, standard_symbol_dirs
+    parts, nets = _plan_parts_nets(plan)
+    sdirs = standard_symbol_dirs(_kicad_cli_path())
+    power_nets: dict[str, str] = {}
+    for n in plan.nets:
+        if not (n.is_power or n.is_ground):
+            continue
+        for lid in (default_power_symbol(n.name, ground=n.is_ground or None), "power:VCC"):
+            block = symbols.get(lid) or extract_symbol(lid, sdirs)
+            if block:
+                symbols[lid] = block
+                power_nets[n.name] = lid
+                break
+    placement = {(p.refdes, p.unit or 1): {"x": p.x_mm, "y": p.y_mm, "rot": p.rotation}
+                 for p in plan.parts if p.x_mm is not None and p.y_mm is not None}
+    order = [s.name for s in plan.sheets]
+    return build_wired_hierarchy(parts, nets, symbols=symbols, part_symbol=part_symbol, project=project,
+                                 title=title, power_nets=power_nets, placement=placement,
+                                 sheet_order=[s for s in order if any(p["sheet"] == s for p in parts)] or None)
+
+
 def _resolve_plan_libs(plan, *, include_footprints: bool = True):
     """Resolve a plan's real symbols and footprints from KiCad's libraries.
 
@@ -68,7 +126,7 @@ def _resolve_plan_libs(plan, *, include_footprints: bool = True):
         from ..core.kicad_symbol import extract_symbol, standard_symbol_dirs
         from ..core.kicad_footprint import (find_footprint_file,
                                             standard_footprint_dirs)
-        cli = get_kicad_bridge().kicad_cli_path()
+        cli = _kicad_cli_path()
         sdirs = standard_symbol_dirs(cli)
         fdirs = standard_footprint_dirs(cli) if include_footprints else []
         for p in plan.parts:
@@ -1230,11 +1288,15 @@ def register_kicad_tools(mcp) -> None:
 
     @mcp.tool()
     async def kicad_generate_project(plan_json, output_dir: str,
-                                     name: str = "design") -> dict[str, Any]:
+                                     name: str = "design",
+                                     style: str = "wires") -> dict[str, Any]:
         """Generate a complete, openable KiCad project from a DesignPlan:
         <name>.kicad_pro + <name>.kicad_sch + <name>.kicad_pcb in output_dir.
         The full design-execution deliverable (real symbols/footprints where
-        resolvable, placement, net assignment, board outline)."""
+        resolvable, placement, net assignment, board outline).
+        style="wires" (default) draws the schematic with real wires, power
+        symbols and global labels only between sheets (see
+        kicad_generate_schematic); style="labels" is the legacy label layout."""
         import json as _json
         import uuid as _uuid
         from pydantic import ValidationError
@@ -1255,12 +1317,11 @@ def register_kicad_tools(mcp) -> None:
                 f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}"
                 for e in exc.errors()]}
 
-        parts = [{"refdes": p.refdes, "value": p.value or "", "lib_ref": p.lib_ref,
-                  "footprint": p.footprint, "datasheet": p.datasheet_url}
-                 for p in plan.parts]
-        nets = [{"name": n.name,
-                 "nodes": [{"refdes": pr.refdes, "pin": pr.pin}
-                           for pr in n.pins]} for n in plan.nets]
+        if style not in ("wires", "labels"):
+            return {"ok": False, "reason": "style must be 'wires' or 'labels'"}
+        parts, nets = _plan_parts_nets(plan)
+        # One footprint per reference, however many symbol units the part has.
+        board_parts = list({p["refdes"]: p for p in parts}.values())
         symbols, part_symbol, mod_texts = _resolve_plan_libs(plan)
         title = (plan.spec or "")[:80]
         uid = lambda: str(_uuid.uuid4())
@@ -1274,36 +1335,63 @@ def register_kicad_tools(mcp) -> None:
                                         "pinned_symbol_libs": []},
                "net_settings": {}, "pcbnew": {}, "schematic": {},
                "sheets": [], "text_variables": {}}
+        wiring_report: dict[str, Any] = {}
         try:
-            schematic = build_schematic(parts, nets, uid=uid, title=title,
-                                        symbols=symbols, part_symbol=part_symbol, project=name)
-            board = build_pcb(parts, nets, uid=uid, title=title, mod_texts=mod_texts)
+            if style == "labels":
+                files = {f"{name}.kicad_sch": build_schematic(
+                    parts, nets, uid=uid, title=title, symbols=symbols,
+                    part_symbol=part_symbol, project=name)}
+            else:
+                files, wiring_report = _wired_files_from_plan(
+                    plan, symbols, part_symbol, title=title, project=name)
+            board = build_pcb(board_parts, nets, uid=uid, title=title, mod_texts=mod_texts)
             os.makedirs(output_dir, exist_ok=True)
-            with open(sch_path, "w", encoding="utf-8") as fh:
-                fh.write(schematic)
+            for fname, text in files.items():
+                with open(os.path.join(output_dir, fname), "w", encoding="utf-8") as fh:
+                    fh.write(text)
             with open(pcb_path, "w", encoding="utf-8") as fh:
                 fh.write(board)
             with open(pro_path, "w", encoding="utf-8") as fh:
                 _json.dump(pro, fh, indent=2)
         except (OSError, ValueError) as e:
             return {"ok": False, "reason": str(e)}
-        return {"ok": True, "project": pro_path, "schematic": sch_path,
-                "board": pcb_path, "part_count": len(parts),
-                "net_count": len(nets)}
+        if len(files) > 1:
+            from ..core.kicad_schematic_audit import repair_hierarchical_sheet_instances
+            repair_hierarchical_sheet_instances(sch_path, project_name=name)
+        result = {"ok": True, "project": pro_path, "schematic": sch_path,
+                  "schematic_files": [os.path.join(output_dir, f) for f in files],
+                  "board": pcb_path, "part_count": len(board_parts),
+                  "net_count": len(nets), "style": style}
+        if wiring_report:
+            sheets = wiring_report.get("sheets", {})
+            result["wiring"] = {
+                "label_mode_nets": sorted({n for s in sheets.values() for n in s["label_mode_nets"]}),
+                "global_nets": wiring_report.get("global_nets", []),
+            }
+        return result
 
     @mcp.tool()
     async def kicad_generate_schematic(plan_json, output_path: str,
-                                       render: bool = False) -> dict[str, Any]:
-        """Generate a wired KiCad schematic from a DesignPlan. Real symbols
-        are used where available, with placeholders for unresolved symbols.
-        The sheet layout, wire stubs and label alignment are generated from
-        pin geometry. Adjacent pins sharing a net use one label.
-        Writes a new file. render=true also exports a KiCad SVG preview."""
+                                       render: bool = False,
+                                       style: str = "wires") -> dict[str, Any]:
+        """Generate a KiCad schematic from a DesignPlan with real library symbols.
+
+        style="wires" (default): parts are connected by real wires with junctions,
+        the way an engineer draws a schematic. Power and ground nets (is_power /
+        is_ground) use standard power symbols; nets that span sheets use global
+        labels; a net that cannot be wired cleanly falls back to labels and is
+        listed in the result. Parts on several plan sheets give a root sheet plus
+        one wired sub-sheet per sheet (sub-sheets are written next to
+        output_path). Optional x_mm/y_mm/rotation on parts are placement hints.
+        style="labels": legacy layout with a net label on every pin.
+        Writes new files. render=true also exports a KiCad SVG preview."""
         import json as _json
         import uuid as _uuid
         from pydantic import ValidationError
         from ..design.plan import DesignPlan
         from ..core.kicad_schematic import build_schematic
+        if style not in ("wires", "labels"):
+            return {"ok": False, "reason": "style must be 'wires' or 'labels'"}
         if isinstance(plan_json, dict):
             payload = plan_json
         else:
@@ -1317,43 +1405,69 @@ def register_kicad_tools(mcp) -> None:
             return {"ok": False, "errors": [
                 f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}"
                 for e in exc.errors()]}
-        parts = [{"refdes": p.refdes, "value": p.value or "",
-                  "lib_ref": p.lib_ref, "footprint": p.footprint,
-                  "datasheet": p.datasheet_url} for p in plan.parts]
-        nets = [{"name": n.name,
-                 "nodes": [{"refdes": pr.refdes, "pin": pr.pin}
-                           for pr in n.pins]} for n in plan.nets]
+        parts, nets = _plan_parts_nets(plan)
+        out_dir = os.path.dirname(output_path) or "."
+        written: list[str] = []
+        wiring_report: dict[str, Any] = {}
         try:
             symbols, part_symbol, _ = _resolve_plan_libs(plan, include_footprints=False)
-            sch = build_schematic(parts, nets, uid=lambda: str(_uuid.uuid4()),
-                                  title=(plan.spec or "")[:80],
-                                  symbols=symbols, part_symbol=part_symbol,
-                                  project=_basename(output_path))
-            os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-            with open(output_path, "w", encoding="utf-8") as fh:
-                fh.write(sch)
+            if style == "labels":
+                files = {os.path.basename(output_path): build_schematic(
+                    parts, nets, uid=lambda: str(_uuid.uuid4()), title=(plan.spec or "")[:80],
+                    symbols=symbols, part_symbol=part_symbol, project=_basename(output_path))}
+            else:
+                files, wiring_report = _wired_files_from_plan(
+                    plan, symbols, part_symbol, title=(plan.spec or "")[:80],
+                    project=_basename(output_path))
+                root_key = f"{_basename(output_path)}.kicad_sch"
+                files[os.path.basename(output_path)] = files.pop(root_key)
+            os.makedirs(out_dir, exist_ok=True)
+            for fname, text in files.items():
+                fpath = os.path.join(out_dir, fname)
+                with open(fpath, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                written.append(fpath)
         except (OSError, ValueError) as e:
             return {"ok": False, "reason": f"could not write {output_path}: {e}"}
+        if len(written) > 1:
+            from ..core.kicad_schematic_audit import repair_hierarchical_sheet_instances
+            repair_hierarchical_sheet_instances(output_path, project_name=_basename(output_path))
         # Normalize to the installed KiCad's native schema so Eeschema opens it
         # without any auto-repair or older-version dialog.
-        try:
-            cli = get_kicad_bridge().kicad_cli_path()
-            await run_cli(cli, ["sch", "upgrade", "--force", output_path])
-        except Exception:
-            pass
+        cli = _kicad_cli_path()
+        if cli:
+            for fpath in written:
+                try:
+                    await run_cli(cli, ["sch", "upgrade", "--force", fpath])
+                except Exception:
+                    pass
         from ..core.kicad_schematic_audit import audit_schematic_geometry
-        geo = audit_schematic_geometry(sch)
+        audits = {}
+        for fpath in written:
+            with open(fpath, "r", encoding="utf-8") as fh:
+                audits[os.path.basename(fpath)] = audit_schematic_geometry(fh.read())
+        geo = audits[os.path.basename(output_path)]
         result: dict[str, Any] = {"ok": True, "path": output_path,
-                                  "part_count": len(parts),
+                                  "style": style, "files": written,
+                                  "part_count": len({p["refdes"] for p in parts}),
                                   "net_count": len(nets),
                                   "geometry_audit": {
-                                      "ok": geo["ok"],
-                                      "violation_count": geo["violation_count"],
-                                      "by_kind": geo["by_kind"],
+                                      "ok": all(a["ok"] for a in audits.values()),
+                                      "violation_count": sum(a["violation_count"] for a in audits.values()),
+                                      "by_kind": geo["by_kind"] if len(audits) == 1 else
+                                      {k: a["by_kind"] for k, a in audits.items() if a["by_kind"]},
                                   }}
+        if wiring_report:
+            sheets = wiring_report.get("sheets", {})
+            result["wiring"] = {
+                "wired_nets": sum(s["wired_nets"] for s in sheets.values()),
+                "label_mode_nets": sorted({n for s in sheets.values() for n in s["label_mode_nets"]}),
+                "global_nets": wiring_report.get("global_nets", []),
+                "power_symbols": sum(s["power_symbols"] for s in sheets.values()),
+            }
         if render:
             try:
-                cli = get_kicad_bridge().kicad_cli_path()
+                cli = _kicad_cli_path()
                 rr = await run_cli(cli, ["sch", "export", "svg", "--output",
                                         os.path.dirname(output_path) or ".",
                                         output_path])

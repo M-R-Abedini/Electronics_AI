@@ -58,6 +58,9 @@ def test_audit_catches_rotated_text_and_wire_through_symbol_and_label():
 
 
 def test_repair_schematic_text_overlaps_fixes_rotated_text_on_wire():
+    # KiCad draws a field at (field angle - symbol angle): on this symbol, rotated
+    # 90 degrees, fields stored at angle 0 display vertically across the wires.
+    # (Verified against a kicad-cli PDF plot; stored angle 90 would read horizontally.)
     from eda_agent.core.kicad_schematic_audit import repair_schematic_text_overlaps
 
     sch = """(kicad_sch
@@ -75,8 +78,8 @@ def test_repair_schematic_text_overlaps_fixes_rotated_text_on_wire():
     )
   )
   (symbol (lib_id "Test:L") (at 100 100 90) (unit 1) (uuid "00000000-0000-0000-0000-000000000011")
-    (property "Reference" "L2" (at 100 98 90) (effects (font (size 0.85 0.85))))
-    (property "Value" "2.2uH_750mA" (at 100 100 90) (effects (font (size 0.85 0.85))))
+    (property "Reference" "L2" (at 100 98 0) (effects (font (size 0.85 0.85))))
+    (property "Value" "2.2uH_750mA" (at 100 100 0) (effects (font (size 0.85 0.85))))
   )
   (wire (pts (xy 90 100) (xy 96.19 100)) (stroke (width 0) (type default)) (uuid "00000000-0000-0000-0000-000000000012"))
   (wire (pts (xy 103.81 100) (xy 115 100)) (stroke (width 0) (type default)) (uuid "00000000-0000-0000-0000-000000000013"))

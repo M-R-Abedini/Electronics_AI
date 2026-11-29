@@ -5,9 +5,13 @@ The generator emits:
 - `<name>.net` — KiCad netlist (S-expression), always.
 - `<name>.kicad_sch` — KiCad 9 schematic (`(version 20250114)`).
 
-The schematic uses an embedded symbol library and a global label at every pin
-endpoint. Connectivity is therefore exact even though there are no routed
-wires.
+The schematic uses an embedded symbol library and is drawn **wires first**:
+real wires with junction dots join the pins, and ground is a standard
+`power:GND` symbol whose value is the spec's ground net. The Electronics AI
+router (`eda_agent.core.kicad_schematic_wired`) places and wires the parts;
+labels appear only where a wire cannot be drawn cleanly. One global label per
+pin (described at the end of this file) is a legacy fallback used only when the
+engine is unavailable.
 
 ## Schematic structure
 
@@ -132,22 +136,30 @@ handoff maps the reference and records the mapping. The overlay's
 `"version": 1` is the handoff contract; see
 [`pcb-handoff.md`](pcb-handoff.md#contract-version-1) for the versioning rules.
 
-## Connectivity by global labels
+## Connectivity: wires first
 
-A global label placed at the exact pin connection point connects to that pin.
-The generator:
+The generator hands the component list to the Electronics AI wire router. It
+places parts (honouring `placement` hints), routes orthogonal wires on the
+1.27 mm grid, adds junction dots where three or more wires meet and puts a
+`power:GND` symbol on each local cluster of ground pins. A wire never overlaps
+another net, never ends or bends on another net's wire, and never crosses a
+symbol, label or field text. A net that cannot be wired cleanly falls back to
+labels on its pins; that is the only case in which labels carry connectivity on
+a single sheet.
 
-1. Computes every pin's world coordinate.
-2. Places one global label per unique `(coordinate, net)` pair.
-3. Names the label with the spec net.
+The verifier resolves connectivity from the **parsed** drawing, the way KiCad
+does: pins and wire ends join at equal coordinates; a wire end, pin, label or
+junction on another wire's span joins it; labels with the same text and power
+symbols with the same value share a net; two wires crossing mid-span do not
+connect. Every spec net must come out as exactly one connected net, and no two
+spec nets may touch. When `kicad-cli` is available, compare its netlist export
+as well.
 
-This avoids autorouting bugs and makes the netlist independent of wire
-geometry. The trade-off is visual: labels overlap the symbol pins unless the
-schematic is cleaned up for presentation. The netlist is still correct.
+### Legacy fallback: one global label per pin
 
-A label at the wrong coordinate is electrically disconnected even if it looks
-close. The verifier recomputes the pin coordinates from the **parsed** library
-symbol and checks that a label with the right name exists at each one.
+Only when the engine cannot be loaded does the generator place one global label
+at every pin endpoint, named with the spec net. That sheet is electrically
+correct but is not an acceptable deliverable under the wires-first rule.
 
 ## Netlist (`.net`)
 

@@ -387,50 +387,102 @@ def check_kicad_sch(spec: dict[str, Any], path: Path) -> Check:
         return Check("kicad_schematic", False, f"kiutils could not parse: {exc}")
 
     libs = {lib.libId: lib for lib in sch.libSymbols}
-    labels: dict[tuple[float, float], set[str]] = {}
-    for label in sch.globalLabels:
-        key = (round(float(label.position.X), 3), round(float(label.position.Y), 3))
-        labels.setdefault(key, set()).add(label.text)
+
+    def key(x: float, y: float) -> tuple[float, float]:
+        return round(x, 3), round(y, 3)
+
+    # Geometric connectivity, as KiCad resolves it: pins and wire ends join at equal
+    # points; a wire end, pin, label or junction on another wire's span joins it;
+    # labels with the same text and power symbols with the same value share a net.
+    # Two wires crossing mid-span do not connect.
+    parent: dict[Any, Any] = {}
+
+    def find(a):
+        parent.setdefault(a, a)
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a, b):
+        parent[find(a)] = find(b)
+
+    wires = []
+    for item in getattr(sch, "graphicalItems", []):
+        if getattr(item, "type", "") == "wire" and len(item.points) >= 2:
+            a = key(float(item.points[0].X), float(item.points[0].Y))
+            b = key(float(item.points[-1].X), float(item.points[-1].Y))
+            wires.append((a, b))
+            union(("pt", a), ("pt", b))
+    anchors: set[tuple[float, float]] = {p for w in wires for p in w}
+    for j in getattr(sch, "junctions", []):
+        anchors.add(key(float(j.position.X), float(j.position.Y)))
 
     by_ref: dict[str, Any] = {}
+    pin_points: dict[tuple[str, str], tuple[float, float]] = {}
     for sym in sch.schematicSymbols:
         ref = next((p.value for p in sym.properties if p.key == "Reference"), None)
-        if ref:
-            by_ref[ref] = sym
-
-    problems: list[str] = []
-    for comp in spec["components"]:
-        ref = comp["ref"]
-        sym = by_ref.get(ref)
-        if sym is None:
-            problems.append(f"{ref} is missing from the schematic")
-            continue
         lib = libs.get(sym.libId)
-        if lib is None:
-            problems.append(f"{ref}: library symbol {sym.libId!r} is not embedded")
+        if not ref or lib is None:
+            if ref:
+                by_ref[ref] = sym
             continue
-        pins = {p.number: p for unit in lib.units for p in unit.pins}
         angle = int(getattr(sym.position, "angle", 0) or 0)
         mirror = getattr(sym, "mirror", None)
+        unit_no = int(getattr(sym, "unit", 1) or 1)
+        for unit in lib.units:
+            if getattr(unit, "unitId", 0) not in (0, unit_no):
+                continue
+            for pin in unit.pins:
+                x, y = _kicad_pin_world(sym, pin, float(sym.position.X), float(sym.position.Y), angle, mirror)
+                p = key(x, y)
+                anchors.add(p)
+                if ref.startswith("#"):
+                    value = next((q.value for q in sym.properties if q.key == "Value"), "")
+                    if value:
+                        union(("pt", p), ("name", value))
+                else:
+                    pin_points[(ref, str(pin.number))] = p
+        if not ref.startswith("#"):
+            by_ref[ref] = sym
+    labels = list(getattr(sch, "labels", [])) + list(sch.globalLabels) + list(getattr(sch, "hierarchicalLabels", []))
+    for label in labels:
+        p = key(float(label.position.X), float(label.position.Y))
+        anchors.add(p)
+        union(("pt", p), ("name", label.text))
+    for a, b in wires:
+        for p in anchors:
+            if p in (a, b):
+                continue
+            if (a[0] == b[0] == p[0] and min(a[1], b[1]) < p[1] < max(a[1], b[1])) or \
+               (a[1] == b[1] == p[1] and min(a[0], b[0]) < p[0] < max(a[0], b[0])):
+                union(("pt", p), ("pt", a))
+
+    problems: list[str] = []
+    group_of_net: dict[str, Any] = {}
+    net_of_group: dict[Any, str] = {}
+    for comp in spec["components"]:
+        ref = comp["ref"]
+        if ref not in by_ref:
+            problems.append(f"{ref} is missing from the schematic")
+            continue
         for pin_num, net in comp["pins"].items():
-            pin = pins.get(pin_num)
-            if pin is None:
+            p = pin_points.get((ref, str(pin_num)))
+            if p is None:
                 problems.append(f"{ref}: pin {pin_num} is not in the embedded symbol")
                 continue
-            x, y = _kicad_pin_world(sym, pin, float(sym.position.X),
-                                    float(sym.position.Y), angle, mirror)
-            found = labels.get((round(x, 3), round(y, 3)), set())
-            if net not in found:
-                problems.append(
-                    f"{ref} pin {pin_num}: no global label {net!r} at "
-                    f"({x:.2f}, {y:.2f}); found {sorted(found) or 'nothing'}"
-                )
+            g = find(("pt", p))
+            if net in group_of_net and group_of_net[net] != g:
+                problems.append(f"net {net!r} is split: {ref} pin {pin_num} is not connected to the rest")
+            group_of_net.setdefault(net, g)
+            if net_of_group.setdefault(g, net) != net:
+                problems.append(f"{ref} pin {pin_num} joins nets {net!r} and {net_of_group[g]!r}")
+    stats = {"symbols": len(by_ref), "wires": len(wires), "labels": len(labels)}
     if problems:
-        return Check("kicad_schematic", False, "; ".join(problems[:12]),
-                     {"symbols": len(by_ref), "labels": len(sch.globalLabels)})
+        return Check("kicad_schematic", False, "; ".join(problems[:12]), stats)
     return Check("kicad_schematic", True,
-                 f"{len(by_ref)} symbols; every pin endpoint carries the correct global label",
-                 {"symbols": len(by_ref), "labels": len(sch.globalLabels)})
+                 f"{len(by_ref)} symbols; {len(wires)} wires; every spec net is one connected net "
+                 f"and no two spec nets touch", stats)
 
 
 # ---------------------------------------------------------------------------
