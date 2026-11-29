@@ -882,6 +882,16 @@ def main():
         # Its first import during a cold layout RPC stalled on Windows, on
         # both the calculation worker and the running event-loop thread.
         import numpy  # noqa: F401
+        # The placer's lazily imported scipy/shapely/Pillow extensions have the
+        # same failure: placer__inspect hung forever in scipy.special's DLL load
+        # on a worker thread while anyio's stdin reader was blocked in ReadFile.
+        # Loading them here, before the stdio reader starts, avoids it.
+        for module_name in ('scipy.special', 'scipy.ndimage', 'scipy.fft', 'scipy.sparse',
+                            'scipy.sparse.linalg', 'shapely', 'PIL.Image'):
+            try:
+                importlib.import_module(module_name)
+            except ImportError:
+                pass  # Optional for non-placer installs; the placer reports it on use.
     asyncio.run(serve(options))
 
 
