@@ -54,6 +54,23 @@ def _pad_clearances(board: Board, layers: list[str], net: str, clearance: float)
             yield pad_layers(footprint, pad, layers), pad_polygon(footprint, pad, gap)
 
 
+def common_surface_layer(src_fp: Footprint, src_layers: list[str], dst_layers: list[str]) -> str | None:
+    """The one layer a surface link between two pads can use, or None.
+
+    An SMD pad fixes the layer. A through-hole pad is on every layer, so it meets an SMD pad on
+    that pad's layer (an IC on top and a THT decap link on F.Cu, with no via); two through-hole
+    pads link on their footprint's own side.
+    """
+    common = [lay for lay in src_layers if lay in dst_layers]
+    if not common:
+        return None
+    for single in (src_layers, dst_layers):
+        if len(single) == 1:
+            return single[0] if single[0] in common else None
+    own = "F.Cu" if src_fp.side == "F" else "B.Cu"
+    return own if own in common else common[0]
+
+
 def plan_power_link(board: Board, source: tuple[Footprint, Pad], destination: tuple[Footprint, Pad], *,
                     fixed: list[dict], max_length_mm: float = 5.0) -> list[dict] | None:
     """Connect two specified same-net pads on their common side, without adding vias."""
@@ -65,9 +82,9 @@ def plan_power_link(board: Board, source: tuple[Footprint, Pad], destination: tu
         return None
     layers = [layer.canonical for layer in board.copper_layers]
     src_layers, dst_layers = pad_layers(src_fp, src_pad, layers), pad_layers(dst_fp, dst_pad, layers)
-    if len(src_layers) != 1 or src_layers != dst_layers:
+    layer = common_surface_layer(src_fp, src_layers, dst_layers)
+    if layer is None:
         return None
-    layer = src_layers[0]
     start, end = src_fp.pad_world(src_pad), dst_fp.pad_world(dst_pad)
     outline = board_polygon(board)
     if (not math.isfinite(max_length_mm) or math.dist(start, end) > max_length_mm

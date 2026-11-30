@@ -42,6 +42,7 @@ from .bga_escape import plan_bga_escapes
 from .check import route_check
 from .copper import pad_layers
 from .fanout import (
+    common_surface_layer,
     plan_cross_link,
     plan_plane_stitching,
     plan_power_link,
@@ -268,7 +269,9 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
             if not cands:
                 row["failed"] = "target has no pin on the net"
                 continue
-            same_side = pad_layers(cap, src, layers) == pad_layers(chip, cands[0], layers)
+            # A shared surface layer (through-hole pads are on every layer) needs no via.
+            same_side = common_surface_layer(cap, pad_layers(cap, src, layers),
+                                             pad_layers(chip, cands[0], layers)) is not None
             if not same_side and taps and net in pours:
                 # opposite sides of a board with a plane on the net: each end taps the plane (decided after the taps)
                 plane_links.append((row, (ref, str(src.number)), (target["ref"], str(cands[0].number))))

@@ -78,6 +78,33 @@ def _save_cached_baseline(cache_file: Path, report_data: dict) -> None:
         pass
 
 
+def score_verdict(before_unrouted: int, after_unrouted: int, old_score: float, new_score: float,
+                  old_lint: dict, new_lint: dict) -> dict:
+    """Pro Score gate of a refinement that already passed the route-accounting gates.
+
+    pareto_lint_win: both boards fully routed, lint score up by >= 2 with no new critical
+    finding, Pro Score within 0.15.
+    completion_win: the change closes the last open connections (a board with open connections
+    cannot be fabricated) without adding a critical lint finding; Pro Score may drop.
+    """
+    old_lint_s, new_lint_s = old_lint.get("score"), new_lint.get("score")
+    no_new_critical = int(new_lint.get("critical_errors") or 0) <= int(old_lint.get("critical_errors") or 0)
+    pareto_lint_win = (
+        before_unrouted == 0
+        and after_unrouted == 0
+        and old_lint_s is not None
+        and new_lint_s is not None
+        and (new_lint_s - old_lint_s) >= 2.0
+        and no_new_critical
+        and new_score >= old_score - 0.15
+    )
+    completion_win = before_unrouted > 0 and after_unrouted == 0 and no_new_critical
+    reject = None
+    if not (pareto_lint_win or completion_win) and (
+            (before_unrouted == 0 and new_score <= old_score + 1e-6) or new_score < old_score):
+        reject = "Pro Score did not improve" if before_unrouted == 0 else "Pro Score regressed"
+    return {"pareto_lint_win": pareto_lint_win, "completion_win": completion_win, "reject": reject}
+
 def refine(run: str, change: dict, out_root: Path, *, route_timeout_s: int = 180,
            preview: bool = False, cache_baseline: bool = True, min_improvement: int = 1) -> dict:
     report_path = Path(run).resolve()
@@ -280,7 +307,9 @@ def refine(run: str, change: dict, out_root: Path, *, route_timeout_s: int = 180
     work = out_root.resolve() / f"{src.stem}-refine-{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}"
     native = design.source.get("eda") == "kicad"
     eco = native and report.get("config", {}).get("preserve_routing") == "outside_cluster"
-    write_options = {"strip_routing": not eco, "unfill_zones": True, **({"preserve_outside_routing": True} if eco else {})}
+    # Locked copper is the designer's pre-route copper: both trial boards keep it as fixed wiring.
+    write_options = {"strip_routing": not eco, "unfill_zones": True, "keep_locked_routing": not eco,
+                     **({"preserve_outside_routing": True} if eco else {})}
     candidate = write_board(src, after, work / src.name, **write_options)
     original = write_board(src, before, work / "baseline" / src.name, **write_options)
     if any(item["kind"] == "mask_aperture" for item in before.obstacles):
@@ -377,24 +406,17 @@ def refine(run: str, change: dict, out_root: Path, *, route_timeout_s: int = 180
     new_lint = ((new_evaluation.get("metrics") or {}).get("lint") or {})
     old_lint_s = old_lint.get("score")
     new_lint_s = new_lint.get("score")
-    pareto_lint_win = (
-        before_route["unrouted"] == 0
-        and after_route["unrouted"] == 0
-        and old_lint_s is not None
-        and new_lint_s is not None
-        and (new_lint_s - old_lint_s) >= 2.0
-        and int(new_lint.get("critical_errors") or 0) <= int(old_lint.get("critical_errors") or 0)
-        and new_score >= old_score - 0.15
-    )
+    verdict = score_verdict(before_route["unrouted"], after_route["unrouted"], old_score, new_score, old_lint, new_lint)
     comparison.update(
         baseline_pro_score=old_score,
         candidate_pro_score=new_score,
         baseline_lint_score=old_lint_s,
         candidate_lint_score=new_lint_s,
-        pareto_lint_win=pareto_lint_win,
+        pareto_lint_win=verdict["pareto_lint_win"],
+        completion_win=verdict["completion_win"],
     )
-    if not pareto_lint_win and ((before_route["unrouted"] == 0 and new_score <= old_score + 1e-6) or new_score < old_score):
-        return {**delta, "status": "rejected", "reason": "Pro Score did not improve" if before_route["unrouted"] == 0 else "Pro Score regressed", **comparison}
+    if verdict["reject"]:
+        return {**delta, "status": "rejected", "reason": verdict["reject"], **comparison}
     new_report = work / "run_report.json"
     prior_cfg = dict(report.get("config") or {})
     preserved_cfg = {
