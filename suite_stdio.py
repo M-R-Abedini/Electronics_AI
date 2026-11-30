@@ -870,6 +870,35 @@ async def serve(options):
         await server.run(*streams, server.create_initialization_options())
 
 
+_OPTIONAL_NATIVE_PRELOADS = (
+    'scipy.special',
+    'scipy.ndimage',
+    'scipy.fft',
+    'scipy.sparse',
+    'scipy.sparse.linalg',
+    'shapely',
+    'PIL.Image',
+)
+
+
+def _preload_native_extensions(modules=_OPTIONAL_NATIVE_PRELOADS) -> list[str]:
+    """Load native C extensions before anyio starts its blocking stdin reader thread.
+
+    Returns the list of optional module names that were successfully imported.
+    Missing or unloadable optional extensions are skipped so non-placer installs
+    and non-placer tools still start cleanly.
+    """
+    import numpy  # noqa: F401
+    loaded = []
+    for module_name in modules:
+        try:
+            importlib.import_module(module_name)
+            loaded.append(module_name)
+        except (ImportError, OSError):
+            pass  # Optional for non-placer installs; the placer reports it on use.
+    return loaded
+
+
 def main():
     parser = argparse.ArgumentParser(description="Unified Electronics AI endpoint")
     parser.add_argument("--toolset", choices=("minimal", "full"), default="minimal")
@@ -878,10 +907,10 @@ def main():
     parser.add_argument("--no-product", action="store_true", help="Disable product adapters/checkpoints for isolated transport diagnostics")
     options = parser.parse_args()
     if not options.no_product:
-        # Load the numerical C extension before the stdio reader/event loop.
-        # Its first import during a cold layout RPC stalled on Windows, on
-        # both the calculation worker and the running event-loop thread.
-        import numpy  # noqa: F401
+        # Load numerical/geometry C extensions before the stdio reader/event loop.
+        # Their first import on a worker thread stalled on Windows while anyio's
+        # stdin reader was blocked in ReadFile (placer__inspect hung forever).
+        _preload_native_extensions()
     asyncio.run(serve(options))
 
 
