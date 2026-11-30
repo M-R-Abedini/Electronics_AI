@@ -53,15 +53,20 @@ py -3.12 scripts/plugin_runtime.py bootstrap `
 
 ---
 
-## 3. Syncing Skills & Slash Commands for Claude Code / Other Clients
+## 3. Syncing Unified Skill & 7 Slash Commands Across Claude Code, Codex & Antigravity
 
-Claude Code MCP registration (`~/.claude.json`) only exposes MCP tools; skills and slash commands are loaded from `~/.claude/skills/` and `~/.claude/commands/`.
+`configure_suite.py --client <client> --apply` (and `plugin_runtime.py --client <client> configure-clients --apply`) atomically registers MCP AND syncs the unified `electronics-ai` skill + all 7 commands for every supported client:
+- **Claude Code (`--client claude-code`):** `~/.claude.json`, `~/.claude/skills/electronics-ai/`, and `~/.claude/commands/*.md` (`/design-pcb` .. `/setup-eai`).
+- **Antigravity (`--client antigravity`):** `~/.gemini/config/mcp_config.json`, `~/.gemini/config/skills/electronics-ai/`, and 7 native slash-command skills `~/.gemini/config/skills/<cmd>/SKILL.md` (`/design-pcb` .. `/setup-eai`).
+- **Codex (`--client codex`):** `~/.codex/config.toml`, `~/.codex/skills/electronics-ai/`, and `~/.codex/prompts/*.md` (`/prompts:design-pcb` .. `/prompts:setup-eai`).
 
 ```powershell
 # Preview plan first (read-only)
-pixi run python configure_suite.py --client claude-code
+pixi run python configure_suite.py --client antigravity
 
-# Apply atomically with backup (registers MCP, syncs unified skill + 7 slash commands, prunes stale managed legacy skill dirs)
+# Apply atomically with backup (works for claude-code, codex, antigravity, or all)
+pixi run python configure_suite.py --client antigravity --apply
+pixi run python configure_suite.py --client codex --apply
 pixi run python configure_suite.py --client claude-code --apply
 ```
 

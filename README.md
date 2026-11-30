@@ -92,10 +92,7 @@ py -3.12 -m venv .venv
 # Review the configuration plan, then repeat with --apply.
 ```
 
-Use `--client` and optional `--config` for the intended client only. When
-configuring `claude-code` (or `all`), `configure-clients --apply` registers the
-MCP server in `~/.claude.json` **and** automatically syncs all bundled skills
-into `~/.claude/skills/` (leaving unrelated user-authored skills untouched).
+Use `--client` (`claude-code`, `codex`, `antigravity`, `claude-desktop`, `cursor`, `windsurf`, `vscode`, or `all`) and optional `--config` for the intended client only. When configuring `claude-code`, `codex`, `antigravity`, or `all`, `configure-clients --apply` registers the MCP server **and** automatically syncs the unified `electronics-ai` skill plus all 7 slash commands into each client's native skills/commands/prompts folder (`~/.claude/{skills,commands}`, `~/.codex/{skills,prompts}`, `~/.gemini/config/skills/`) without overwriting unrelated user-authored files.
 Keep the configured modern native runtime/workspace identity during subsequent
 updates and do not clear ownership markers to force setup. See [desktop and
 client setup](docs/INSTALLER.md).

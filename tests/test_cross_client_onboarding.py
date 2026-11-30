@@ -156,3 +156,70 @@ def test_sync_prunes_stale_managed_skills_and_syncs_claude_commands(tmp_path):
     assert by_cmd["audit-pcb"]["status"] == "skipped_unmanaged"
     assert (home / ".claude" / "commands" / "design-pcb.md").read_text(encoding="utf-8") == "# design\n"
     assert (home / ".claude" / "commands" / "audit-pcb.md").read_text(encoding="utf-8") == "# custom audit\n"
+
+
+def test_codex_and_antigravity_sync_skills_and_commands_safely(tmp_path):
+    root = tmp_path / "pkg"
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "plugin_runtime.py").write_text("# stub\n", encoding="utf-8")
+    (root / "skills" / "electronics-ai").mkdir(parents=True)
+    (root / "skills" / "electronics-ai" / "SKILL.md").write_text("# unified\n", encoding="utf-8")
+    (root / ".claude" / "commands").mkdir(parents=True)
+    (root / ".claude" / "commands" / "design-pcb.md").write_text(
+        "---\ndescription: Run full PCB design.\n---\nFollow skills/electronics-ai/SKILL.md.\n",
+        encoding="utf-8",
+    )
+    (root / ".claude" / "commands" / "audit-pcb.md").write_text(
+        "---\ndescription: Run PCB audit.\n---\nAudit via skills/electronics-ai/references/kicad-pcb/review.md.\n",
+        encoding="utf-8",
+    )
+
+    py = tmp_path / "python.exe"
+    py.write_text("", encoding="utf-8")
+    home = tmp_path / "home"
+    data = tmp_path / "data"
+
+    # Unmanaged user skill in Antigravity & unmanaged prompt in Codex must never be overwritten
+    (home / ".gemini" / "config" / "skills" / "audit-pcb").mkdir(parents=True)
+    (home / ".gemini" / "config" / "skills" / "audit-pcb" / "SKILL.md").write_text("# custom ag\n", encoding="utf-8")
+    (home / ".codex" / "prompts").mkdir(parents=True)
+    (home / ".codex" / "prompts" / "audit-pcb.md").write_text("# custom codex\n", encoding="utf-8")
+
+    ag_res = configure_suite.configure_clients(
+        "antigravity", root, py, data, apply=True, home=home, appdata=tmp_path / "roaming",
+    )
+    assert ag_res["applied"] is True
+    assert ag_res["antigravity_skills"]["synced"] == 1
+    ag_cmds = {r["command"]: r for r in ag_res["antigravity_commands"]["commands"]}
+    assert ag_cmds["design-pcb"]["status"] == "synced"
+    assert ag_cmds["audit-pcb"]["status"] == "skipped_unmanaged"
+    ag_cmd_md = (home / ".gemini" / "config" / "skills" / "design-pcb" / "SKILL.md").read_text(encoding="utf-8")
+    assert "name: design-pcb" in ag_cmd_md
+    assert "../electronics-ai/SKILL.md" in ag_cmd_md
+    assert (home / ".gemini" / "config" / "skills" / "audit-pcb" / "SKILL.md").read_text(encoding="utf-8") == "# custom ag\n"
+    ag_cfg = json.loads((home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+    assert configure_suite.SERVER_NAME in ag_cfg["mcpServers"]
+
+    # Re-running Antigravity sync is idempotent and does NOT prune managed command skills
+    ag_again = configure_suite.sync_antigravity_skills_and_commands(root, home=home, apply=True)
+    assert ag_again["skills"]["pruned"] == []
+    assert (home / ".gemini" / "config" / "skills" / "design-pcb" / "SKILL.md").is_file()
+
+    # Codex syncs both skills and prompts
+    cx_res = configure_suite.configure_clients(
+        "codex", root, py, data, apply=True, home=home, appdata=tmp_path / "roaming",
+    )
+    assert cx_res["applied"] is True
+    assert cx_res["codex_skills"]["synced"] == 1
+    cx_prompts = {r["command"]: r for r in cx_res["codex_prompts"]["commands"]}
+    assert cx_prompts["design-pcb"]["status"] == "synced"
+    assert cx_prompts["audit-pcb"]["status"] == "skipped_unmanaged"
+    assert (home / ".codex" / "skills" / "electronics-ai" / "SKILL.md").is_file()
+    assert (home / ".codex" / "prompts" / "design-pcb.md").is_file()
+    assert (home / ".codex" / "prompts" / "audit-pcb.md").read_text(encoding="utf-8") == "# custom codex\n"
+
+    # doctor_placer reports synced skill counts across all 3 clients
+    doc = plugin_runtime.doctor_placer(root, home=home, probe=False)
+    assert doc["codex_skills"]["synced"] == 1
+    assert doc["antigravity_skills"]["synced"] == 1
+    assert doc["antigravity_skills"]["command_skills"] == 1

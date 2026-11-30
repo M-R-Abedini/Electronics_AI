@@ -287,15 +287,35 @@ def doctor_placer(plugin_root=ROOT, *, home=None, probe: bool = True) -> dict:
         report = readiness_report(probe=probe)
     except Exception as exc:
         report = {'overall': 'unknown', 'ready_for_routing': False, 'checks': {}, 'remediation': [str(exc)]}
-    skills_dir = Path(home or Path.home()) / '.claude' / 'skills'
-    synced = 0
-    if skills_dir.is_dir():
-        for child in skills_dir.iterdir():
-            if child.is_dir() and (child / '.electronics-ai-managed.json').is_file():
-                synced += 1
+    user_home = Path(home or Path.home())
+    codex_home = Path(os.environ['CODEX_HOME']) if (home is None and os.environ.get('CODEX_HOME')) else (user_home / '.codex')
     bundled_root = Path(plugin_root).resolve() / 'skills'
     bundled = sum(1 for c in bundled_root.iterdir() if c.is_dir() and (c / 'SKILL.md').is_file()) if bundled_root.is_dir() else 0
-    report['claude_skills'] = {'synced': synced, 'bundled': bundled, 'target_root': str(skills_dir)}
+
+    def _count_managed(skills_dir: Path, *, exclude_command_skills: bool = False) -> dict:
+        synced = 0
+        command_skills = 0
+        if skills_dir.is_dir():
+            for child in skills_dir.iterdir():
+                marker = child / '.electronics-ai-managed.json'
+                if child.is_dir() and marker.is_file():
+                    try:
+                        meta = json.loads(marker.read_text(encoding='utf-8'))
+                    except (OSError, json.JSONDecodeError):
+                        meta = {}
+                    if meta.get('kind') == 'command_skill':
+                        command_skills += 1
+                        if exclude_command_skills:
+                            continue
+                    synced += 1
+        out = {'synced': synced, 'bundled': bundled, 'target_root': str(skills_dir)}
+        if exclude_command_skills:
+            out['command_skills'] = command_skills
+        return out
+
+    report['claude_skills'] = _count_managed(user_home / '.claude' / 'skills')
+    report['codex_skills'] = _count_managed(codex_home / 'skills')
+    report['antigravity_skills'] = _count_managed(user_home / '.gemini' / 'config' / 'skills', exclude_command_skills=True)
     return report
 
 
@@ -526,7 +546,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data-dir', type=Path)
     parser.add_argument('--plugin-root', type=Path, default=ROOT)
-    parser.add_argument('--client', choices=('codex', 'claude-desktop', 'claude-code', 'cursor', 'windsurf', 'vscode', 'all'),
+    parser.add_argument('--client', choices=('codex', 'claude-desktop', 'claude-code', 'antigravity', 'cursor', 'windsurf', 'vscode', 'all'),
                         help='Configure clients after successful setup (otherwise no client files change)')
     sub = parser.add_subparsers(dest='operation', required=True)
     diagnose = sub.add_parser('doctor')

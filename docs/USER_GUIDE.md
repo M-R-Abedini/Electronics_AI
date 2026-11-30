@@ -9,15 +9,29 @@
 ## 1. One-Minute Quickstart (KiCad 10 — No Altium Required)
 
 ```powershell
-# 1. Configure KiCad backend + register MCP + sync unified skill & 7 slash commands for Claude Code (or codex / all)
+# 1. Configure KiCad backend + register MCP + sync unified skill & 7 commands for Claude Code, Codex, or Antigravity
 pixi run python scripts/plugin_runtime.py --client claude-code setup-kicad
+pixi run python scripts/plugin_runtime.py --client codex setup-kicad
+pixi run python scripts/plugin_runtime.py --client antigravity setup-kicad
+# Or configure all supported clients at once:
+pixi run python scripts/plugin_runtime.py --client all setup-kicad
 
-# 2. Verify KiCad 10.0.8, Freerouting 2.5.0 (SHA-256), Java, Rust placer_core, and Claude Code skills
+# 2. Verify KiCad 10.0.8, Freerouting 2.5.0 (SHA-256), Java, Rust placer_core, and skill sync across all 3 clients
 pixi run python scripts/plugin_runtime.py doctor
 
-# 3. (Optional) Re-sync MCP + unified skill + slash commands for Claude Code or all clients
+# 3. (Optional) Re-sync MCP + unified skill + 7 commands for any client
+pixi run python configure_suite.py --client antigravity --apply
+pixi run python configure_suite.py --client codex --apply
 pixi run python configure_suite.py --client claude-code --apply
 ```
+
+### Multi-Client Paths (Claude Code, Antigravity & Codex)
+
+| Client | MCP Config | Unified Skill (`electronics-ai`) | 7 Commands Path & Invocation |
+| :--- | :--- | :--- | :--- |
+| **Claude Code** | `~/.claude.json` | `~/.claude/skills/electronics-ai/` | `~/.claude/commands/*.md` — `/design-pcb`, etc. |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/electronics-ai/` | `~/.gemini/config/skills/<cmd>/SKILL.md` — native `/design-pcb`, etc. |
+| **Codex** | `~/.codex/config.toml` (+ plugin cache) | `~/.codex/skills/electronics-ai/` | `~/.codex/prompts/*.md` — `/prompts:design-pcb` or `$electronics-ai` |
 
 Restart your AI client (Claude Code, Codex, or Antigravity) after applying configuration changes. Switch backends at any time via:
 - `pixi run python scripts/plugin_runtime.py set-backend --backend kicad`
