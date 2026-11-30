@@ -69,6 +69,8 @@ python3 scripts/design_spec.py validate specs/design.json
 python3 scripts/generate_with_footprints.py specs/design.json --assembly through-hole --out out/
 ```
 
+The KiCad schematic is drawn **wires first**: parts connected by real wires with junction dots, ground as a standard `power:GND` symbol, and labels only where a wire cannot be drawn cleanly. The generator uses the Electronics AI wire router (`eda_agent.core.kicad_schematic_wired`, loaded from the installed engine or the plugin's `eda-agent/src`). If the sheet comes out with one global label per pin, the engine was not found: fix that rather than delivering the labelled sheet. `placement` (`x_mm`, `y_mm`) on components is a layout hint for the router.
+
 Choose assembly preference from the user; if unspecified and safe, ask or explicitly choose a common assembly style. The wrapper's automatic assignments are provisional passives-only starting points. The circuit generator emits SPICE, LTspice, KiCad schematic/netlist, BOM, report, and (when requested) PCB handoff data. It does **not** create a KiCad project (`.kicad_pro`) or actual PCB (`.kicad_pcb`). Use the sibling `pcb-design-skill` to create those artifacts and validate that they open in KiCad. Never treat handoff JSON as a board. If the sibling skill is unavailable, report both board and project as blocked.
 
 Footprint assignment rules:

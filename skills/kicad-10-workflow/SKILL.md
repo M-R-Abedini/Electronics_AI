@@ -70,6 +70,15 @@ When creating or modifying project files, ensure exact compatibility with KiCad 
 )
 ```
 
+#### Schematic Drawing Rule: Wires First (applies to every schematic)
+* **Wires, not labels.** Connect parts with real wires as an engineer would draw them. When converting an existing drawing (PDF, image, EAGLE/Altium export), keep its placement and wiring (pass coordinates as `placement` hints).
+* **Clean geometry.** Junction dots where three or more wires meet. No wire overlaps another net's wire, ends or bends on it, or crosses a symbol body, field text or label.
+* **Power and ground** use standard power symbols (`power:GND`, `power:GNDA`, `power:+12V`, `power:VCC`, …) with the net name as the symbol's value, one per local cluster of pins joined by wires.
+* **Labels and ports only where needed:** nets that continue on another sheet (global or hierarchical labels, one per sheet where possible); genuinely complex connections where a wire would be confusing; a named net with a single pin on the sheet. Never one label per pin. An optional name tag (one local label on a net's own wire) may show an important net name.
+* **Multi-sheet:** one sub-sheet per functional block under a root sheet.
+* **Generator:** Electronics AI `kicad_generate_schematic` / `kicad_generate_project` default to `style="wires"` (`eda_agent.core.kicad_schematic_wired`); `style="labels"` is legacy and is not used for deliverables.
+* **Proof:** export the KiCad netlist and compare it with the intended netlist, run ERC, and run the geometry audit before presenting a schematic.
+
 #### Hierarchical Sub-Sheets
 ```lisp
 (sheet

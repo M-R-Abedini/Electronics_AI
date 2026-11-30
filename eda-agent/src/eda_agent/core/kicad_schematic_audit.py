@@ -281,7 +281,9 @@ def audit_schematic_geometry(
                     pat = find(prop, "at")
                     if pat:
                         px, py = float(pat[1]), float(pat[2])
-                        pang = float(pat[3]) if len(pat) > 3 else 0.0
+                        # KiCad draws a symbol field at its angle *relative to the
+                        # symbol*: field 90 on a symbol rotated 90 reads horizontally.
+                        pang = ((float(pat[3]) if len(pat) > 3 else 0.0) - ang) % 360
                         just = "center"
                         if eff:
                             jn = find(eff, "justify")
@@ -293,7 +295,14 @@ def audit_schematic_geometry(
                         items.append(("text", sym_key, tname, tb, (px, py)))
                         text_boxes.append((sym_key, tname, tb))
 
+            mirror = value(node, "mirror")
+
             def _xform_box(lb: BBox) -> BBox:
+                # (mirror y) flips left-right, (mirror x) top-bottom, in symbol space.
+                if mirror == "y":
+                    lb = (-lb[2], lb[1], -lb[0], lb[3])
+                elif mirror == "x":
+                    lb = (lb[0], -lb[3], lb[2], -lb[1])
                 corners = [
                     _rot_sym_pt(lb[0], lb[1], ang),
                     _rot_sym_pt(lb[2], lb[1], ang),
@@ -621,6 +630,9 @@ def repair_schematic_text_overlaps(source: str, *, max_passes: int = 4) -> str:
                 continue
             ref = m_ref.group(1)
             sx, sy = float(m_at.group(1)), float(m_at.group(2))
+            # KiCad draws a field at (field angle - symbol angle): to show text
+            # horizontally on a rotated symbol, store the symbol's own angle.
+            sym_ang = float(m_at.group(3)) if m_at.group(3) else 0.0
             if not any(r == ref for r, _ in bad_texts):
                 continue
             nblk = blk
@@ -638,22 +650,24 @@ def repair_schematic_text_overlaps(source: str, *, max_passes: int = 4) -> str:
                 ox, oy, oang = float(m.group(3)), float(m.group(4)), float(m.group(5))
 
                 def _score_pos(cx: float, cy: float, cang: float) -> int:
-                    tb = _text_bbox(val_str, cx, cy, cang, "center", 0.85)
+                    # ``cang`` is the stored field angle; score what KiCad displays.
+                    tb = _text_bbox(val_str, cx, cy, (cang - sym_ang) % 360, "center", 0.85)
                     hits = sum(1 for x1, y1, x2, y2 in wires if _seg_intersects_bbox(x1, y1, x2, y2, tb, pad=0.2))
                     hits += sum(1 for oref, ob in obstacles if oref != ref and _bbox_intersect(tb, ob, tol=0.2))
                     return hits
 
                 best_score = _score_pos(ox, oy, oang)
                 chosen = (ox, oy, oang)
+                horiz = sym_ang % 360   # stored angle that displays horizontally
                 candidates = [
-                    (sx, sy - 2.54 if pname == "Reference" else sy + 2.54, 0.0),
-                    (sx, sy - 3.81 if pname == "Reference" else sy + 3.81, 0.0),
-                    (sx, sy + 2.54 if pname == "Reference" else sy - 2.54, 0.0),
-                    (sx, sy - 5.08 if pname == "Reference" else sy + 5.08, 0.0),
-                    (sx + 3.81, sy - 2.54, 0.0),
-                    (sx - 3.81, sy + 2.54, 0.0),
-                    (sx + 3.81, sy + 2.54, 0.0),
-                    (sx - 3.81, sy - 2.54, 0.0),
+                    (sx, sy - 2.54 if pname == "Reference" else sy + 2.54, horiz),
+                    (sx, sy - 3.81 if pname == "Reference" else sy + 3.81, horiz),
+                    (sx, sy + 2.54 if pname == "Reference" else sy - 2.54, horiz),
+                    (sx, sy - 5.08 if pname == "Reference" else sy + 5.08, horiz),
+                    (sx + 3.81, sy - 2.54, horiz),
+                    (sx - 3.81, sy + 2.54, horiz),
+                    (sx + 3.81, sy + 2.54, horiz),
+                    (sx - 3.81, sy - 2.54, horiz),
                 ]
                 for cx, cy, cang in candidates:
                     sc = _score_pos(cx, cy, cang)

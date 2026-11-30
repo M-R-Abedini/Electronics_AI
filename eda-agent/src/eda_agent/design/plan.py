@@ -92,6 +92,22 @@ class Part(BaseModel):
         "Optional, may also come from the matching BomLine.",
     )
     status: PartStatus = PartStatus.EXISTING
+    unit: Optional[int] = Field(
+        default=None, ge=1,
+        description="Symbol unit for multi-unit parts (e.g. one channel of a quad "
+        "optocoupler). Repeat the refdes once per placed unit.",
+    )
+    x_mm: Optional[float] = Field(
+        default=None,
+        description="Placement hint: sheet X in mm (for example taken from a "
+        "source drawing). The wired schematic generator keeps hinted parts near "
+        "these coordinates.",
+    )
+    y_mm: Optional[float] = Field(default=None, description="Placement hint: sheet Y in mm.")
+    rotation: Optional[int] = Field(
+        default=None,
+        description="Placement hint: symbol rotation in degrees (0, 90, 180, 270).",
+    )
     sheet: str = Field(default="main", description="Sheet name (matches Sheet.name)")
     zone: Optional[str] = Field(
         default=None,
@@ -338,11 +354,14 @@ class DesignPlan(BaseModel):
     @field_validator("parts")
     @classmethod
     def _unique_refdes(cls, parts: list[Part]) -> list[Part]:
-        seen: set[str] = set()
+        # A refdes may repeat only as distinct units of one multi-unit part.
+        seen: set[tuple[str, int]] = set()
         for p in parts:
-            if p.refdes in seen:
-                raise ValueError(f"duplicate refdes {p.refdes}")
-            seen.add(p.refdes)
+            key = (p.refdes, p.unit or 1)
+            if key in seen:
+                raise ValueError(f"duplicate refdes {p.refdes}"
+                                 + (f" unit {p.unit}" if p.unit else ""))
+            seen.add(key)
         return parts
 
     @field_validator("nets")

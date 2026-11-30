@@ -2,9 +2,10 @@
 """Generate LTspice, SPICE and KiCad deliverables from a design spec.
 
 The *generated SPICE netlist is the simulation source of truth*.  The LTspice
-``.asc`` and KiCad schematic are drawn from the same component list, using
-net labels at every pin instead of fragile autorouted wires, so the pictures
-cannot silently disagree with the netlist.
+``.asc`` and KiCad schematic are drawn from the same component list. The KiCad
+schematic is drawn wires first by the Electronics AI router (real wires,
+junctions, a power symbol for ground; labels only where a wire cannot be drawn
+cleanly), and ``verify.py`` resolves its connectivity against the netlist.
 
 Outputs
 -------
@@ -57,6 +58,7 @@ from design_spec import (  # noqa: E402
 from symbols import (  # noqa: E402
     ASC_SYMBOLS,
     KICAD_PINS,
+    _lib_symbol,
     asc_pins,
     kicad_lib_symbols,
     kicad_pins,
@@ -553,7 +555,111 @@ def _kicad_layout(components: list[dict[str, Any]]) -> dict[str, tuple[float, fl
     return out
 
 
+#: KiCad's standard power:GND, used when no KiCad installation can be read.
+_POWER_GND = """(symbol "power:GND" (power) (pin_numbers (hide yes)) (pin_names (offset 0) (hide yes))
+  (exclude_from_sim no) (in_bom yes) (on_board yes)
+  (property "Reference" "#PWR" (at 0 -6.35 0) (effects (font (size 1.27 1.27)) (hide yes)))
+  (property "Value" "GND" (at 0 -3.81 0) (effects (font (size 1.27 1.27))))
+  (property "Footprint" "" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+  (property "Datasheet" "" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+  (symbol "GND_0_1"
+    (polyline (pts (xy 0 0) (xy 0 -1.27) (xy 1.27 -1.27) (xy 0 -2.54) (xy -1.27 -1.27) (xy 0 -1.27))
+      (stroke (width 0) (type default)) (fill (type none))))
+  (symbol "GND_1_1"
+    (pin power_in line (at 0 0 270) (length 0) (name "~" (effects (font (size 1.27 1.27))))
+      (number "1" (effects (font (size 1.27 1.27)))))))"""
+
+
+def _wired_builder():
+    """The Electronics AI wire-first schematic builder, from the installed engine or
+    the plugin's own ``eda-agent/src`` (it needs only the Python standard library)."""
+    try:
+        from eda_agent.core.kicad_schematic_wired import build_wired_schematic
+        return build_wired_schematic
+    except ImportError:
+        pass
+    import os
+    roots = [os.environ.get("ELECTRONICS_AI_ROOT"), str(Path(__file__).resolve().parents[3])]
+    # Skills copied out of the plugin (e.g. into ~/.claude/skills or ~/.gemini/config/plugins)
+    # discover the installed Electronics AI engine across Codex, Claude Code, Antigravity, and Windows installs.
+    candidate_caches = [
+        Path.home() / ".codex" / "plugins" / "cache" / "electronics-ai" / "mcp-electronics-ai",
+        Path.home() / ".claude" / "plugins" / "cache" / "electronics-ai" / "mcp-electronics-ai",
+        Path.home() / ".gemini" / "config" / "plugins" / "electronics-ai",
+    ]
+    for cache in candidate_caches:
+        if cache.is_dir():
+            roots.append(str(cache))
+            roots += [str(p) for p in sorted(cache.iterdir(), reverse=True) if p.is_dir()]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        roots.append(str(Path(local_app) / "Electronics_AI"))
+        roots.append(str(Path(local_app) / "ElectronicsAI"))
+    for root in roots:
+        src = Path(root) / "eda-agent" / "src" if root else None
+        if src is not None and (src / "eda_agent").is_dir():
+            sys.path.insert(0, str(src))
+            try:
+                from eda_agent.core.kicad_schematic_wired import build_wired_schematic
+                return build_wired_schematic
+            except ImportError:
+                sys.path.remove(str(src))
+    return None
+
+
+def _ground_symbol() -> str:
+    try:
+        from eda_agent.core.kicad_symbol import extract_symbol, standard_symbol_dirs
+        from eda_agent.tools.kicad import _kicad_cli_path  # noqa: PLC0415
+        block = extract_symbol("power:GND", standard_symbol_dirs(_kicad_cli_path()))
+        if block:
+            return block
+    except Exception:
+        pass
+    return _POWER_GND
+
+
 def kicad_schematic(spec: dict[str, Any], *, version: str = "20250114") -> str:
+    """KiCad schematic drawn with real wires (house rule: wires first; labels only
+    between sheets or where a wire cannot be drawn cleanly; ground as a power symbol).
+
+    Falls back to one global label per pin only when the Electronics AI engine is
+    not available at all.
+    """
+    builder = _wired_builder()
+    if builder is not None:
+        return _wired_kicad_schematic(spec, builder)
+    return _labelled_kicad_schematic(spec, version=version)
+
+
+def _wired_kicad_schematic(spec: dict[str, Any], builder) -> str:
+    norm = spec
+    ground = str(norm.get("ground", "GND"))
+    types = list(dict.fromkeys(c["type"] for c in norm["components"]))
+    symbols = {f"circuit:{t}": _lib_symbol(t) for t in types}
+    symbols["power:GND"] = _ground_symbol()
+    parts = [{"refdes": c["ref"], "value": _bom_value(c), "footprint": c.get("footprint", "")}
+             for c in norm["components"]]
+    part_symbol = {c["ref"]: f"circuit:{c['type']}" for c in norm["components"]}
+    nets: dict[str, list[dict[str, str]]] = {}
+    for comp in norm["components"]:
+        for pin, net in comp["pins"].items():
+            nets.setdefault(net, []).append({"refdes": comp["ref"], "pin": str(pin)})
+    placement = {}
+    for comp in norm["components"]:
+        p = comp.get("placement") or {}
+        if p:
+            placement[comp["ref"]] = {"x": float(p["x_mm"]), "y": float(p["y_mm"])}
+    _kicad_layout(norm["components"])            # keeps the placement validation rules
+    text, _ = builder(parts, [{"name": n, "nodes": v} for n, v in nets.items()],
+                      symbols=symbols, part_symbol=part_symbol, project=norm["name"],
+                      root_uuid=uid(norm["name"], "root"), title=norm["name"],
+                      placement=placement or None, power_nets={ground: "power:GND"},
+                      uid=lambda _c=iter(range(1, 1 << 30)): uid(norm["name"], "wired", str(next(_c))))
+    return text
+
+
+def _labelled_kicad_schematic(spec: dict[str, Any], *, version: str = "20250114") -> str:
     norm = spec
     root = uid(norm["name"], "root")
     positions = _kicad_layout(norm["components"])
