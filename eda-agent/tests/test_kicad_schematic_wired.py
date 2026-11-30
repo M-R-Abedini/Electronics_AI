@@ -208,6 +208,17 @@ def test_plan_accepts_units_and_placement_hints():
                                                     {"refdes": "IC1", "lib_ref": "X:Y"}]))
 
 
+def _kicad_erc(cli: Path, sch: Path, tmp: Path) -> list[dict]:
+    import json
+
+    out = tmp / f"{sch.stem}.erc.json"
+    subprocess.run([str(cli), "sch", "erc", "--format", "json", "--severity-all", "-o", str(out), str(sch)],
+                   capture_output=True, text=True, timeout=180)
+    assert out.is_file(), "kicad-cli wrote no ERC report"
+    data = json.loads(out.read_text(encoding="utf-8"))
+    return [v for sheet in data.get("sheets", []) for v in sheet.get("violations", [])]
+
+
 def test_default_power_symbol_keeps_net_semantics():
     from eda_agent.core.kicad_schematic_wired import default_power_symbol
 
@@ -219,3 +230,50 @@ def test_default_power_symbol_keeps_net_semantics():
     assert default_power_symbol("12V") == "power:+12V"
     assert default_power_symbol("VBAT") == "power:VCC"
     assert default_power_symbol("RETURN", ground=True) == "power:GND"
+
+
+def test_wired_schematic_and_hierarchy_pass_structural_kicad_erc(kicad_cli, libs, tmp_path):
+    """Real KiCad ERC must find zero wiring, off-grid, dangling, or duplicate-ref errors."""
+    from eda_agent.core.kicad_schematic_audit import repair_hierarchical_sheet_instances
+    from eda_agent.core.kicad_schematic_wired import build_wired_hierarchy, build_wired_schematic
+
+    structural_bad = {
+        "pin_not_connected",
+        "wire_dangling",
+        "label_dangling",
+        "endpoint_off_grid",
+        "duplicate_reference",
+        "unannotated",
+        "multiple_net_names",
+        "global_label_dangling",
+        "hier_label_mismatch",
+    }
+    # 1. Single-sheet wired schematic
+    parts = [{"refdes": r, "value": r} for r in PART_LIBS]
+    text, _ = build_wired_schematic(
+        parts, _nets(NETS), symbols=dict(libs), part_symbol=PART_LIBS, project="erc1",
+        power_nets={"+12V": "power:+12V", "GND": "power:GND"},
+    )
+    single_sch = tmp_path / "erc1.kicad_sch"
+    single_sch.write_text(text, encoding="utf-8")
+    viols_single = _kicad_erc(kicad_cli, single_sch, tmp_path)
+    bad_single = [v for v in viols_single if v.get("type") in structural_bad]
+    assert not bad_single, f"Single-sheet ERC structural violations: {bad_single}"
+
+    # 2. Multi-sheet wired hierarchy
+    h_dir = tmp_path / "hier"
+    h_dir.mkdir()
+    h_parts = [
+        {"refdes": r, "value": r, "sheet": "input" if r in ("J1", "R1", "R2", "R3") else "amp"}
+        for r in PART_LIBS
+    ]
+    files, _ = build_wired_hierarchy(
+        h_parts, _nets(NETS), symbols=dict(libs), part_symbol=PART_LIBS, project="erc_h",
+        power_nets={"+12V": "power:+12V", "GND": "power:GND"}, sheet_order=["input", "amp"],
+    )
+    for name, content in files.items():
+        (h_dir / name).write_text(content, encoding="utf-8")
+    repair_hierarchical_sheet_instances(h_dir / "erc_h.kicad_sch", project_name="erc_h")
+    viols_hier = _kicad_erc(kicad_cli, h_dir / "erc_h.kicad_sch", h_dir)
+    bad_hier = [v for v in viols_hier if v.get("type") in structural_bad]
+    assert not bad_hier, f"Hierarchy ERC structural violations: {bad_hier}"

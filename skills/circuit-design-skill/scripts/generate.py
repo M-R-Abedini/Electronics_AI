@@ -580,10 +580,21 @@ def _wired_builder():
         pass
     import os
     roots = [os.environ.get("ELECTRONICS_AI_ROOT"), str(Path(__file__).resolve().parents[3])]
-    # Skills copied out of the plugin (e.g. into ~/.claude/skills) find the installed plugin.
-    cache = Path.home() / ".codex" / "plugins" / "cache" / "electronics-ai" / "mcp-electronics-ai"
-    if cache.is_dir():
-        roots += [str(p) for p in sorted(cache.iterdir(), reverse=True) if p.is_dir()]
+    # Skills copied out of the plugin (e.g. into ~/.claude/skills or ~/.gemini/config/plugins)
+    # discover the installed Electronics AI engine across Codex, Claude Code, Antigravity, and Windows installs.
+    candidate_caches = [
+        Path.home() / ".codex" / "plugins" / "cache" / "electronics-ai" / "mcp-electronics-ai",
+        Path.home() / ".claude" / "plugins" / "cache" / "electronics-ai" / "mcp-electronics-ai",
+        Path.home() / ".gemini" / "config" / "plugins" / "electronics-ai",
+    ]
+    for cache in candidate_caches:
+        if cache.is_dir():
+            roots.append(str(cache))
+            roots += [str(p) for p in sorted(cache.iterdir(), reverse=True) if p.is_dir()]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        roots.append(str(Path(local_app) / "Electronics_AI"))
+        roots.append(str(Path(local_app) / "ElectronicsAI"))
     for root in roots:
         src = Path(root) / "eda-agent" / "src" if root else None
         if src is not None and (src / "eda_agent").is_dir():
