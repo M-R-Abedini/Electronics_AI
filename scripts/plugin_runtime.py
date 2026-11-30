@@ -43,23 +43,33 @@ def install_runtime(python, root):
     _try_install_placer_core(python, root)
 
 
+def _safe_which(cmd: str) -> str | None:
+    try:
+        return shutil.which(cmd)
+    except (AttributeError, OSError):
+        return None
+
+
 def _try_install_placer_core(python, root: Path) -> bool:
     """Install Rust placer_core acceleration if a wheel or Cargo+maturin is available (non-fatal)."""
-    wheel_dir = root / 'wheels'
-    if wheel_dir.is_dir():
-        wheels = sorted(wheel_dir.glob('placer_core-*.whl'), reverse=True)
-        if wheels:
-            res = subprocess.run([str(python), '-m', 'pip', 'install', '--no-deps', str(wheels[0])],
-                                 cwd=root, check=False, stdout=sys.stderr)
-            return res.returncode == 0
-    cargo_toml = root / 'crates' / 'placer-core' / 'Cargo.toml'
-    if cargo_toml.is_file() and shutil.which('cargo'):
-        maturin = shutil.which('maturin')
-        if maturin:
-            env = dict(os.environ, VIRTUAL_ENV=str(Path(python).resolve().parents[1]))
-            res = subprocess.run([maturin, 'develop', '--release', '-m', str(cargo_toml)],
-                                 cwd=root, env=env, check=False, stdout=sys.stderr)
-            return res.returncode == 0
+    try:
+        wheel_dir = root / 'wheels'
+        if wheel_dir.is_dir():
+            wheels = sorted(wheel_dir.glob('placer_core-*.whl'), reverse=True)
+            if wheels:
+                res = subprocess.run([str(python), '-m', 'pip', 'install', '--no-deps', str(wheels[0])],
+                                     cwd=root, check=False, stdout=sys.stderr)
+                return res.returncode == 0
+        cargo_toml = root / 'crates' / 'placer-core' / 'Cargo.toml'
+        if cargo_toml.is_file() and _safe_which('cargo'):
+            maturin = _safe_which('maturin')
+            if maturin:
+                env = dict(os.environ, VIRTUAL_ENV=str(Path(python).resolve().parents[1]))
+                res = subprocess.run([maturin, 'develop', '--release', '-m', str(cargo_toml)],
+                                     cwd=root, env=env, check=False, stdout=sys.stderr)
+                return res.returncode == 0
+    except OSError:
+        return False
     return False
 
 
@@ -266,7 +276,7 @@ def _allowed_backends_for_state(state: dict) -> tuple[str, ...]:
     return ('altium', 'kicad') if state.get('backend') == 'kicad' else ('altium',)
 
 
-def doctor_placer(plugin_root=ROOT, *, home=None) -> dict:
+def doctor_placer(plugin_root=ROOT, *, home=None, probe: bool = True) -> dict:
     """Read-only diagnostic of KiCad placer prerequisites and Claude Code skills sync."""
     src_dir = Path(plugin_root).resolve() / 'eda-agent' / 'src'
     if src_dir.is_dir() and str(src_dir) not in sys.path:
@@ -274,7 +284,7 @@ def doctor_placer(plugin_root=ROOT, *, home=None) -> dict:
     report: dict = {}
     try:
         from eda_agent.placer.toolchain import readiness_report
-        report = readiness_report()
+        report = readiness_report(probe=probe)
     except Exception as exc:
         report = {'overall': 'unknown', 'ready_for_routing': False, 'checks': {}, 'remediation': [str(exc)]}
     skills_dir = Path(home or Path.home()) / '.claude' / 'skills'
@@ -317,7 +327,7 @@ def doctor(data, plugin_root=ROOT, probe=True):
             output['issues'].append('Cloud cache is outside the library worker allowlist')
         if probe:
             output['python_runtime'] = probe_python(state['python'])
-        output['placer'] = doctor_placer(plugin_root)
+        output['placer'] = doctor_placer(plugin_root, probe=probe)
         output['ready'] = not output['issues']
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         output['issues'].append(str(error))

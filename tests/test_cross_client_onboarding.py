@@ -104,3 +104,15 @@ def test_setup_kicad_and_backend_switch_without_altium(tmp_path):
     switched = plugin_runtime.set_backend(data, "altium", root, altium_exe=fake_altium)
     assert switched["backend"] == "altium"
     assert switched["altium_executable_exists"] is True
+
+
+def test_try_install_placer_core_survives_broken_shutil_which(tmp_path, monkeypatch):
+    cargo = tmp_path / "crates" / "placer-core" / "Cargo.toml"
+    cargo.parent.mkdir(parents=True)
+    cargo.write_text("[package]\nname = 'placer-core'\n", encoding="utf-8")
+
+    def boom(_cmd):
+        raise AttributeError("'NoneType' object has no attribute 'NeedCurrentDirectoryForExePath'")
+
+    monkeypatch.setattr(plugin_runtime.shutil, "which", boom)
+    assert plugin_runtime._try_install_placer_core(Path(sys.executable), tmp_path) is False
