@@ -3055,9 +3055,11 @@ def macro_apply(board_path, spec_json, out_board, out_json):
     if keep is not None:
         keep = set(keep)
         removed += [fp for fp in board.GetFootprints() if fp.m_Uuid.AsString() not in keep]
-    strip = spec.get("strip", "none")  # none | tracks | all
+    strip = spec.get("strip", "none")  # none | tracks | unlocked | all
     if strip in ("tracks", "all"):
         removed += list(board.GetTracks())
+    elif strip == "unlocked":
+        removed += [t for t in board.GetTracks() if not t.IsLocked()]
     if strip == "all":
         removed += [z for z in board.Zones() if not z.GetIsRuleArea()]
     for item in removed:

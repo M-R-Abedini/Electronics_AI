@@ -98,7 +98,12 @@ def score_verdict(before_unrouted: int, after_unrouted: int, old_score: float, n
         and no_new_critical
         and new_score >= old_score - 0.15
     )
-    completion_win = before_unrouted > 0 and after_unrouted == 0 and no_new_critical
+    completion_win = (
+        before_unrouted > 0
+        and after_unrouted == 0
+        and no_new_critical
+        and new_score >= old_score - 5.0
+    )
     reject = None
     if not (pareto_lint_win or completion_win) and (
             (before_unrouted == 0 and new_score <= old_score + 1e-6) or new_score < old_score):

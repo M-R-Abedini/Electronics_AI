@@ -47,3 +47,26 @@ def test_keep_locked_routing_keeps_only_locked_copper(tmp_path):
     stripped = read_board(write_board(src, board, tmp_path / "stripped.kicad_pcb", strip_routing=True,
                                       unfill_zones=True))
     assert not stripped.routing.get("tracks", ())
+
+
+def test_macro_apply_strip_unlocked_and_s6a_preserve_locked_copper(tmp_path):
+    """S6a's apply_instance(..., strip='unlocked') must keep designer pre-route locked copper."""
+    from eda_agent.placer.macro import Instance, MTrack
+    from eda_agent.placer.macro_proof import apply_instance
+    from eda_agent.placer.route.s6a import _existing_locked_copper
+
+    src = tmp_path / "stickhub.kicad_pcb"
+    src.write_text(_lock_first_segments(_STICKHUB_PATH.read_text(encoding="utf-8"), 3), encoding="utf-8")
+    board = read_board(src)
+    locked_pre = _existing_locked_copper(board)
+    assert len(locked_pre) == 3
+
+    # Add 1 synthetic S6a locked track with strip="unlocked" -> all 3 pre-locked tracks + 1 new track survive.
+    extra = MTrack(net=locked_pre[0]["net"], layer=locked_pre[0]["layer"], width=0.25,
+                   points=((100.0, 60.0), (102.0, 60.0)))
+    out = tmp_path / "s6a_kept.kicad_pcb"
+    apply_instance(src, Instance({}, [extra], [], [], [], False), out, keep_only=None, strip="unlocked")
+    after = read_board(out)
+    tracks_after = after.routing.get("tracks", ())
+    assert len(tracks_after) == 4
+    assert all(t.get("locked") for t in tracks_after)

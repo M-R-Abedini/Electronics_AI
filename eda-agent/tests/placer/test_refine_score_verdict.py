@@ -9,6 +9,11 @@ def test_closing_the_last_open_connection_wins_despite_lower_pro_score():
     assert v["completion_win"] and v["reject"] is None
 
 
+def test_completion_win_rejects_catastrophic_pro_score_drop():
+    v = score_verdict(1, 0, 75.0, 65.0, OK, OK)
+    assert not v["completion_win"] and v["reject"] == "Pro Score regressed"
+
+
 def test_completion_that_adds_a_critical_lint_finding_is_still_rejected():
     v = score_verdict(1, 0, 56.6, 54.3, OK, {"score": 44.0, "critical_errors": 1})
     assert not v["completion_win"] and v["reject"] == "Pro Score regressed"
