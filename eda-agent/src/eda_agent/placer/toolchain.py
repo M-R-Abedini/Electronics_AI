@@ -246,7 +246,7 @@ def readiness_report(*, probe: bool = True) -> dict[str, object]:
     try:
         import placer_core  # noqa: F401
         checks["placer_core"] = {"ok": True, "backend": "rust"}
-    except Exception:
+    except (ImportError, OSError):
         checks["placer_core"] = {"ok": False, "backend": "python_fallback"}
         remediation.append("Build Rust acceleration: maturin develop --release -m crates/placer-core/Cargo.toml")
 

@@ -116,3 +116,43 @@ def test_try_install_placer_core_survives_broken_shutil_which(tmp_path, monkeypa
 
     monkeypatch.setattr(plugin_runtime.shutil, "which", boom)
     assert plugin_runtime._try_install_placer_core(Path(sys.executable), tmp_path) is False
+
+
+def test_sync_prunes_stale_managed_skills_and_syncs_claude_commands(tmp_path):
+    root = tmp_path / "pkg"
+    (root / "skills" / "electronics-ai").mkdir(parents=True)
+    (root / "skills" / "electronics-ai" / "SKILL.md").write_text("# unified\n", encoding="utf-8")
+    (root / ".claude" / "commands").mkdir(parents=True)
+    (root / ".claude" / "commands" / "design-pcb.md").write_text("# design\n", encoding="utf-8")
+    (root / ".claude" / "commands" / "audit-pcb.md").write_text("# audit\n", encoding="utf-8")
+
+    home = tmp_path / "home"
+    # Stale managed legacy skill -> should be pruned
+    stale = home / ".claude" / "skills" / "kicad-core"
+    stale.mkdir(parents=True)
+    (stale / "SKILL.md").write_text("# old\n", encoding="utf-8")
+    (stale / configure_suite.MANAGED_SKILL_MARKER).write_text(
+        json.dumps({"managed_by": configure_suite.SERVER_NAME, "skill": "kicad-core", "sha256": "0"}),
+        encoding="utf-8",
+    )
+    # Unmanaged user skill -> must NEVER be pruned
+    user_skill = home / ".claude" / "skills" / "my-private-skill"
+    user_skill.mkdir(parents=True)
+    (user_skill / "SKILL.md").write_text("# keep me\n", encoding="utf-8")
+    # Unmanaged user command -> must NEVER be overwritten
+    (home / ".claude" / "commands").mkdir(parents=True)
+    (home / ".claude" / "commands" / "audit-pcb.md").write_text("# custom audit\n", encoding="utf-8")
+
+    sres = configure_suite.sync_claude_skills(root, home=home, apply=True)
+    assert sres["synced"] == 1
+    assert [p["skill"] for p in sres["pruned"]] == ["kicad-core"]
+    assert not stale.exists()
+    assert (user_skill / "SKILL.md").is_file()
+    assert (home / ".claude" / "skills" / "electronics-ai" / "SKILL.md").is_file()
+
+    cres = configure_suite.sync_claude_commands(root, home=home, apply=True)
+    by_cmd = {r["command"]: r for r in cres["commands"]}
+    assert by_cmd["design-pcb"]["status"] == "synced"
+    assert by_cmd["audit-pcb"]["status"] == "skipped_unmanaged"
+    assert (home / ".claude" / "commands" / "design-pcb.md").read_text(encoding="utf-8") == "# design\n"
+    assert (home / ".claude" / "commands" / "audit-pcb.md").read_text(encoding="utf-8") == "# custom audit\n"

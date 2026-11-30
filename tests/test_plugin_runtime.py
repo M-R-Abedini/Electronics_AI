@@ -277,7 +277,7 @@ def test_unconfigured_launcher_status_needs_no_python_and_preserves_unicode(tmp_
                 assert [tool.name for tool in listed.tools] == ['suite_status']
                 status = await client.call_tool('suite_status', {})
                 assert status.structuredContent['setup_required'] is True
-                assert status.structuredContent['setup_skill'] == 'electronics-ai-setup'
+                assert status.structuredContent['setup_skill'] == 'electronics-ai'
                 assert status.structuredContent['configured'] is False
                 assert not status.structuredContent['native_editor_probed']
                 name = 'شماتیک_日本語'

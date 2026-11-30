@@ -54,6 +54,7 @@ TREE_RULES = {
     'eda-agent/src': {'.py', '.html', '.css', '.js', '.json'},
     'eda-agent/scripts/altium': {'.pas', '.dfm', '.prjscr'},
     'skills': {'.md', '.yaml', '.yml', '.json', '.py', '.svg', '.png'},
+    '.claude/commands': {'.md'},
     'docs': {'.md'},
 }
 SKIP_PARTS = {'.git', '.venv', '__pycache__', '.pytest_cache', 'target', 'dist',
@@ -68,7 +69,9 @@ def json_bytes(value):
 
 def _safe_source(path, root):
     relative = path.relative_to(root)
-    if any(part in SKIP_PARTS or part.startswith('.') for part in relative.parts) and relative.as_posix() != '.gitignore':
+    rel_posix = relative.as_posix()
+    allowed_dot = rel_posix == '.gitignore' or rel_posix.startswith('.claude/commands/')
+    if any(part in SKIP_PARTS or part.startswith('.') for part in relative.parts) and not allowed_dot:
         return False
     if path.name.lower() in PRIVATE_NAMES or path.name.lower().startswith('.env'):
         return False
@@ -102,8 +105,9 @@ def package_inputs(root=ROOT):
                                for line in project.read_text(encoding='utf-8-sig').splitlines()):
                         continue  # Unreferenced generated build output is not source.
                 paths[path.relative_to(root).as_posix()] = path
-    for needed in ('skills/electronics-ai-circuit-design/SKILL.md', 'skills/electronics-ai-setup/SKILL.md',
-                   'docs/PLUGIN_PACKAGE.md', 'suite_libraries_native.py',                    'contracts/libraries-v0.3.0.json', 'suite_json_guard.py'):
+    for needed in ('skills/electronics-ai/SKILL.md', '.claude/commands/design-pcb.md',
+                   'docs/USER_GUIDE.md', 'docs/USER_GUIDE.fa.md',
+                   'docs/PLUGIN_PACKAGE.md', 'suite_libraries_native.py', 'contracts/libraries-v0.3.0.json', 'suite_json_guard.py'):
         if needed not in paths:
             raise ValueError(f'Package is incomplete: {needed}')
     return dict(sorted(paths.items()))

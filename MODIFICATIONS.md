@@ -1,5 +1,11 @@
 # Local changes
 
+## Unified progressive-disclosure skill (`skills/electronics-ai/`) & user command guide — 2026-11-30
+
+- Consolidated all 12 fragmented skills into one progressive-disclosure skill (`skills/electronics-ai/SKILL.md` + modular `references/{kicad-pcb,altium-pcb,circuit-design,domains,setup}/`, `scripts/`, `tools/`, `schemas/`, `catalog/`, `templates/`), preserving all upstream MIT/Apache-2.0 notices (`notices/kicad-skills-MIT.txt`, `notices/circuit-design-skill-MIT.txt`, `UPSTREAM.json`, `THIRD_PARTY_NOTICES.md`).
+- Enforced Precedence Law (`placer__*` primary KiCad engine, `assembly_only` `F.Fab`/`B.Fab` legend offload, wires-first schematics, Rules 1–20, `S6a` locked pre-route copper preservation, `center_board_on_sheet()`, and `P1–P9` visual QA) across all references without conflicting legacy router/model directives.
+- Added 7 slash commands in `.claude/commands/` (`/design-pcb`, `/audit-pcb`, `/refine-pcb`, `/design-circuit`, `/new-part`, `/fab-release`, `/setup-eai`), bilingual user guides (`docs/USER_GUIDE.md`, `docs/USER_GUIDE.fa.md`), Claude Code command syncing + stale managed skill pruning in `configure_suite.py`, and automated anti-conflict/single-skill contract tests.
+
 ## Bundled companion skills & core skill synchronization — 2026-11-28
 
 - Synchronized core Electronics AI skills (`skills/electronics-ai-pcb-layout/references/profiles/` and `skills/electronics-ai-pro-pcb-designer/references/`) with engine Rules 10–20 (IEC/EN 61010-1 outer-layer HV power routing, `S6a` mains-first pre-routing, compound `.kicad_dru` compilation, precision instrumentation thermal-EMF & AFE crosstalk enforcement, `assembly_only` silkscreen offload, and `center_board_on_sheet()`).
