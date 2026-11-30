@@ -49,7 +49,9 @@ ROOT_FILES = (
 )
 TREE_RULES = {
     'installer': {'.py', '.iss', '.ps1', '.md'},
-    'eda-agent/src': {'.py', '.html', '.css', '.js'},
+    # .json: package data read at run time (placer/intent/design_intent.schema.json; without
+    # it placer__intent_validate fails in the installed plugin).
+    'eda-agent/src': {'.py', '.html', '.css', '.js', '.json'},
     'eda-agent/scripts/altium': {'.pas', '.dfm', '.prjscr'},
     'skills': {'.md', '.yaml', '.yml', '.json', '.py', '.svg', '.png'},
     'docs': {'.md'},

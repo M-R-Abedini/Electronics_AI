@@ -674,3 +674,24 @@ def test_traps_pads_detects_closed_in_pad_for_power_link():
     ring_b = {"net": "+3V3", "layer": "B.Cu", "width": 0.3,
               "points": [(5.0, 5.0), (7.0, 5.0), (7.0, 7.0), (5.0, 7.0), (5.0, 5.0)]}
     assert traps_pads(board, [ring_b], [ring_f], [], {"+3V3"}) == ["R1-1"]
+
+
+def test_power_link_joins_tht_decap_to_smd_pin_on_the_smd_layer(monkeypatch):
+    """A through-hole decap reaches an SMD supply pin by a surface track on that pin's layer."""
+    core = SimpleNamespace(grid_astar=lambda _nx, _ny, _nl, _blocked, _via, starts, ends, *_: starts + ends)
+    monkeypatch.setitem(sys.modules, "placer_core", core)
+    pin = Pad("1", "12V", (0, 0), (0.6, 1.9), layers=("F.Cu",))
+    tht = Pad("1", "12V", (0, 0), (1.6, 1.6), kind="thru_hole", layers=("*.Cu",))
+    chip = Footprint("IC1", "", "", 2, 2, 0, side="F", pads=[pin])
+    cap = Footprint("C3", "", "", 5, 2, 0, side="F", pads=[tht])
+    board = Board("tht-decap", [chip, cap], outline=[Outline([(0, 0), (8, 0), (8, 6), (0, 6)])],
+                  copper_layers=[CopperLayer("F.Cu", "F.Cu", 0), CopperLayer("B.Cu", "B.Cu", 1)],
+                  nets=[Net("12V", "Power", 2)], netclasses=[NetClass("Power", 0.15, 0.2, 0.5, 0.3)])
+
+    track, = plan_power_link(board, (chip, pin), (cap, tht), fixed=[])
+    assert track["layer"] == "F.Cu"
+    bottom_pin = Pad("1", "12V", (0, 0), (0.6, 1.9), layers=("B.Cu",))
+    chip_b = Footprint("IC2", "", "", 2, 2, 0, side="B", pads=[bottom_pin])
+    board.footprints.append(chip_b)
+    track_b, = plan_power_link(board, (chip_b, bottom_pin), (cap, tht), fixed=[])
+    assert track_b["layer"] == "B.Cu"

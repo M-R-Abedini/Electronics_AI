@@ -232,10 +232,15 @@ def read_board(path: str | Path, *, include_fill: bool = False) -> Board:
 # --------------------------------------------------------------------------
 def write_board(src: str | Path, board: Board, dst: str | Path, *, strip_routing: bool = False,
                 strip_zones: bool = False, unfill_zones: bool = False,
-                preserve_outside_routing: bool = False,
+                preserve_outside_routing: bool = False, keep_locked_routing: bool = False,
                 clean_silkscreen: bool = False, silkscreen_config: dict | None = None,
                 result_out: dict | None = None) -> Path:
-    """Write ``board``'s placement into a new file ``dst`` (never ``src``) with its project sidecars."""
+    """Write ``board``'s placement into a new file ``dst`` (never ``src``) with its project sidecars.
+
+    ``keep_locked_routing`` drops only unlocked tracks and vias: locked copper is designer
+    pre-route copper (for example a high-current path laid before routing) and stays as fixed
+    wiring for the router. Zone fills are invalidated as with ``unfill_zones``.
+    """
     src, dst = Path(src).resolve(), Path(dst).resolve()
     if src == dst:
         raise KiCadAdapterError("refusing to overwrite the source board (principle P8)")
@@ -249,6 +254,7 @@ def write_board(src: str | Path, board: Board, dst: str | Path, *, strip_routing
         result_path = Path(tmp) / "result.json"
         mode = (
             "4" if preserve_outside_routing
+            else "5" if keep_locked_routing and not strip_zones
             else "2" if strip_zones
             else "3" if unfill_zones
             else "1" if strip_routing

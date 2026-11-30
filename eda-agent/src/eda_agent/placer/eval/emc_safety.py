@@ -87,9 +87,14 @@ _PRECISION_ANALOG_PART_RE = re.compile(
 )
 
 _HOT_POWER_PART_RE = re.compile(
-    r"(INN3\d|LNK\d|TNY\d|TOP\d|UC38\d|UCC28\d|LM25\d|LM78\d|MB6S|MB10S|DF06|GBU|KBP|Bridge|Transformer|Flyback|EE16|EF20)",
+    r"(INN3\d|LNK\d|TNY\d|TOP\d|UC38\d|UCC28\d|LM25\d|LM78\d|MB6S|MB10S|DF06|GBU|KBP|Diode_Bridge|Bridge[ _-]?Rect"
+    r"|Transformer|Flyback|EE16|EF20)",
     re.IGNORECASE,
 )
+# Passives are never "hot" by name: a value such as "100 (bridge zero)" on a trimmer or
+# "47u transformer bypass" on a capacitor describes the circuit, not the part. Hot
+# resistors are found by the geometry/HV test below instead.
+_PASSIVE_PREFIXES = ("R", "RV", "VR", "C", "L", "FB")
 
 _PRECISION_AFE_NET_RE = re.compile(
     r"(?:^|[/_-])(AIN_?[PN\d]*|RTD_?.*|PT100_?.*|REF_?[PN]|VREF\w*|LOADCELL\w*|BRIDGE_?[PN]|THERM\w*|SHUNT_?[PN]|KELVIN\w*)(?:$|[/_-])",
@@ -139,7 +144,7 @@ def classify_instrumentation_thermal_parts(
         is_hot_power = (
             fp.prefix in ("T", "TR", "BR")
             or role_val in ("converter_ic", "power_switch", "transformer", "bridge_rectifier")
-            or bool(_HOT_POWER_PART_RE.search(desc))
+            or (fp.prefix not in _PASSIVE_PREFIXES and bool(_HOT_POWER_PART_RE.search(desc)))
             or (
                 fp.prefix == "R"
                 and any(p.kind == "thru_hole" for p in fp.pads)

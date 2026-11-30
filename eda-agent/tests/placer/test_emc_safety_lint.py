@@ -623,3 +623,38 @@ def test_center_board_on_sheet_wrapper_delegates_cleanly(tmp_path, monkeypatch):
     assert meta["after_center_mm"] == [148.5, 105.0]
     assert (tmp_path / "centered.kicad_pro").is_file()
     assert captured[0][0] == "center_on_sheet"
+
+
+def test_analog_thermal_ignores_passives_named_after_their_circuit():
+    """A bridge-zero trimmer ("100 (bridge zero)") is not a bridge rectifier."""
+    trimmer = Footprint(
+        ref="R10", value="100 (bridge zero)", lib_id="Potentiometer_THT:Potentiometer_Bourns_3296W_Vertical",
+        x=20.0, y=30.0, rotation=0.0,
+        pads=[Pad("1", "BRIDGE_ZERO", (0.0, 0.0), (1.2, 1.2), kind="thru_hole", layers=["F.Cu", "B.Cu"])],
+        courtyard=Courtyard("drawn", [_rect_poly(-2.5, -5.0, 2.5, 5.0)]),
+    )
+    rectifier = Footprint(
+        ref="D9", value="Bridge rectifier 4A", lib_id="Diode_THT:Diode_Bridge_DIP-4",
+        x=60.0, y=30.0, rotation=0.0,
+        pads=[Pad("1", "AC1", (0.0, 0.0), (1.2, 1.2), kind="thru_hole", layers=["F.Cu", "B.Cu"])],
+        courtyard=Courtyard("drawn", [_rect_poly(-4.0, -4.0, 4.0, 4.0)]),
+    )
+    ina_near_trimmer = Footprint(
+        ref="U3", value="INA126P", lib_id="Package_DIP:DIP-8_W7.62mm",
+        x=27.0, y=30.0, rotation=0.0,
+        pads=[Pad("1", "BRIDGE_ZERO", (0.0, 0.0), (1.2, 1.2), kind="thru_hole", layers=["F.Cu", "B.Cu"])],
+        courtyard=Courtyard("drawn", [_rect_poly(-2.0, -2.0, 2.0, 2.0)]),
+    )
+    ina_near_rectifier = Footprint(
+        ref="U4", value="INA126P", lib_id="Package_DIP:DIP-8_W7.62mm",
+        x=67.0, y=30.0, rotation=0.0,
+        pads=[Pad("1", "AIN1_P", (0.0, 0.0), (1.2, 1.2), kind="thru_hole", layers=["F.Cu", "B.Cu"])],
+        courtyard=Courtyard("drawn", [_rect_poly(-2.0, -2.0, 2.0, 2.0)]),
+    )
+    board = _make_board(
+        footprints=[trimmer, rectifier, ina_near_trimmer, ina_near_rectifier],
+        nets=[Net("BRIDGE_ZERO", "Default", 1), Net("AC1", "Default", 2), Net("AIN1_P", "Default", 3)],
+    )
+    hits = _rules(lint.audit(board)).get("analog_thermal_proximity", [])
+    assert not any("R10" in h["refs"] for h in hits)
+    assert any("D9" in h["refs"] and "U4" in h["refs"] and h["severity"] == "critical" for h in hits)

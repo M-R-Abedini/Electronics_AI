@@ -1262,6 +1262,8 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
                                     fab_profile=fab_profile, dru_rules=dru_rules)
         path = write_board(src, candidate, target, strip_routing=not eco_preserve, strip_zones=cold is not None,
                            unfill_zones=not eco_preserve, preserve_outside_routing=eco_preserve,
+                           # keep_placement routes around locked pre-route copper instead of deleting it
+                           keep_locked_routing=keep_placement,
                            clean_silkscreen=silkscreen_policy != "off", silkscreen_config=cfg, result_out=stats)
         return path, stats
 

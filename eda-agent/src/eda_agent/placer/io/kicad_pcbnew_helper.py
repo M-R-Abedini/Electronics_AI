@@ -348,9 +348,18 @@ def prepare(board_path, keep_json, out_board, out_dsn, out_json):
     clamped_vias = _clamp_illegal_netclass_vias(board)
     obstacles = _obstacles(board)
     pcbnew.SaveBoard(out_board, board)
+    # KiCad's Specctra exporter writes every rule area as a full (keepout ...), even one that
+    # allows tracks and vias (a placement region, or an area named only by a custom DRC rule).
+    # Those areas never restrict copper, so they are left out of the DSN; the saved board and
+    # its DRC keep them.
+    placement_only = [z for z, row in zip(zones, zone_rows) if row["role"] == "rule_area"
+                      and not (row.get("keepout", {}).get("tracks") or row.get("keepout", {}).get("vias"))]
+    for zone in placement_only:
+        board.Remove(zone)
     exported = bool(pcbnew.ExportSpecctraDSN(board, out_dsn))
     report = {
         "denominator": denominator,
+        "rule_areas_not_exported": len(placement_only),
         "footprints": len(board.GetFootprints()),
         "pads": sum(len(fp.Pads()) for fp in board.GetFootprints()),
         "copper_layers": board.GetCopperLayerCount(),
@@ -2915,10 +2924,12 @@ def place(board_path, placement_json, out_board, strip_routing, out_json, clean_
         removed, preserved_routing = _eco_strip_routing(board, moved_fps, old_pad_polys)
     else:
         removed = list(board.GetTracks()) if strip_routing in ("1", "2", "3") else []
+        if strip_routing == "5":                      # keep locked pre-route copper as fixed wiring
+            removed = [t for t in board.GetTracks() if not t.IsLocked()]
     unfilled = 0
     if strip_routing == "2":
         removed.extend(zone for zone in board.Zones() if not zone.GetIsRuleArea())
-    elif moved_fps or removed or strip_routing in ("3", "4"):
+    elif moved_fps or removed or strip_routing in ("3", "4", "5"):
         teardrops, unfilled = _invalidate_zone_fill(board)
         removed.extend(teardrops)
     for item in removed:
@@ -3044,9 +3055,11 @@ def macro_apply(board_path, spec_json, out_board, out_json):
     if keep is not None:
         keep = set(keep)
         removed += [fp for fp in board.GetFootprints() if fp.m_Uuid.AsString() not in keep]
-    strip = spec.get("strip", "none")  # none | tracks | all
+    strip = spec.get("strip", "none")  # none | tracks | unlocked | all
     if strip in ("tracks", "all"):
         removed += list(board.GetTracks())
+    elif strip == "unlocked":
+        removed += [t for t in board.GetTracks() if not t.IsLocked()]
     if strip == "all":
         removed += [z for z in board.Zones() if not z.GetIsRuleArea()]
     for item in removed:

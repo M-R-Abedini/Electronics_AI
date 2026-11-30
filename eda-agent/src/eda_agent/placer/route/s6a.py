@@ -42,6 +42,7 @@ from .bga_escape import plan_bga_escapes
 from .check import route_check
 from .copper import pad_layers
 from .fanout import (
+    common_surface_layer,
     plan_cross_link,
     plan_plane_stitching,
     plan_power_link,
@@ -188,12 +189,72 @@ def _route_pairs(board: Board, pairs: list[tuple[str, str]], *, fixed: list[dict
     return {"copper": best["copper"], "rows": best["rows"], "rounds": rounds}
 
 
+def _existing_locked_copper(board: Board) -> list[dict]:
+    """Extract designer pre-route locked tracks and vias in S6a fixed-obstacle format."""
+    by_name = {cl.name: cl.canonical for cl in board.copper_layers}
+    by_name.update({cl.canonical: cl.canonical for cl in board.copper_layers})
+    out: list[dict] = []
+    for t in (board.routing or {}).get("tracks", ()):
+        if not t.get("locked"):
+            continue
+        pts = [tuple(float(c) for c in p) for p in (t.get("points") or ())]
+        if len(pts) < 2:
+            continue
+        out.append({
+            "net": t.get("net") or "",
+            "layer": by_name.get(t.get("layer", ""), t.get("layer", "")),
+            "width": float(t.get("width") or 0.2),
+            "points": pts,
+        })
+    for v in (board.routing or {}).get("vias", ()):
+        if not v.get("locked"):
+            continue
+        vlayers = [by_name.get(ln, ln) for ln in (v.get("layers") or ())]
+        out.append({
+            "net": v.get("net") or "",
+            "x": float(v["x"]),
+            "y": float(v["y"]),
+            "diameter": float(v.get("diameter") or 0.6),
+            "drill": float(v.get("drill") or 0.3),
+            "layers": vlayers or ["F.Cu", "B.Cu"],
+        })
+    return out
+
+
+def _pad_touches_locked_copper(fp, pad, locked_pre: list[dict], pad_lyrs: list[str]) -> bool:
+    """True when an SMD pad already lands on a same-net locked pre-route track or via."""
+    if not locked_pre or not pad.net:
+        return False
+    px, py = fp.pad_world(pad)
+    reach = 0.5 * max(pad.size[0], pad.size[1]) + 0.15
+    lyr_set = set(pad_lyrs)
+    for item in locked_pre:
+        if item.get("net") != pad.net:
+            continue
+        if "points" in item:
+            if item.get("layer") not in lyr_set:
+                continue
+            hw = 0.5 * float(item.get("width") or 0.2) + reach
+            for a, b in itertools.pairwise(item["points"]):
+                dx, dy = b[0] - a[0], b[1] - a[1]
+                l2 = dx * dx + dy * dy
+                t = 0.0 if l2 < 1e-12 else max(0.0, min(1.0, ((px - a[0]) * dx + (py - a[1]) * dy) / l2))
+                if math.hypot(px - (a[0] + t * dx), py - (a[1] + t * dy)) <= hw:
+                    return True
+        else:
+            if math.hypot(px - item["x"], py - item["y"]) <= 0.5 * float(item.get("diameter") or 0.6) + reach:
+                return True
+    return False
+
+
 def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, taps: bool = True,
          escapes: bool = True, escape_signals: bool = False, microvia: str = "auto",
          power_first: bool = False, retry_coarse: bool = False,
          mains_highways: bool = True,
          dru_eff: dict[str, float] | None = None) -> dict:
-    fixed: list[dict] = []
+    locked_pre = _existing_locked_copper(board)
+    fixed: list[dict] = list(locked_pre)
+    n_pre = len(locked_pre)
     report: dict = {"pairs": [], "links": [], "taps": [], "escapes": [], "mains_highways": []}
     layers = [cl.canonical for cl in board.copper_layers]
     board_refs = {fp.ref for fp in board.footprints}
@@ -268,7 +329,9 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
             if not cands:
                 row["failed"] = "target has no pin on the net"
                 continue
-            same_side = pad_layers(cap, src, layers) == pad_layers(chip, cands[0], layers)
+            # A shared surface layer (through-hole pads are on every layer) needs no via.
+            same_side = common_surface_layer(cap, pad_layers(cap, src, layers),
+                                             pad_layers(chip, cands[0], layers)) is not None
             if not same_side and taps and net in pours:
                 # opposite sides of a board with a plane on the net: each end taps the plane (decided after the taps)
                 plane_links.append((row, (ref, str(src.number)), (target["ref"], str(cands[0].number))))
@@ -352,6 +415,9 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
                     if tgt is not None and tgt in tapped_pads:
                         continue
                 here = pad_layers(fp, pad, layers)
+                if _pad_touches_locked_copper(fp, pad, locked_pre, here):
+                    tapped_pads.add((ref, str(pad.number)))
+                    continue
                 here_idx = layers.index(here[0]) if here and here[0] in layers else 0
                 targets = sorted(
                     {by_canon.get(n, n) for n in pours[pad.net]} - set(here),
@@ -445,7 +511,7 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
     settle_plane_links(report, plane_links)
     if pairs and power_first:
         route_confirmed_pairs()
-    return {"copper": fixed, "report": report, "taps": tap_items, "plane_links": plane_links}
+    return {"copper": fixed[n_pre:], "report": report, "taps": tap_items, "plane_links": plane_links}
 
 
 def settle_plane_links(report: dict, plane_links: list) -> None:
@@ -625,7 +691,9 @@ def _drop_nets_from_s6a(copper: list[dict], report: dict, live_taps: list, bad_n
 
 def _write_and_verify_taps(src: Path, out: Path, copper: list[dict], live_taps: list,
                            report: dict, plane_links: list) -> tuple[list[dict], list]:
-    apply_instance(src, _instance(copper), out, keep_only=None, strip="tracks")
+    # strip="unlocked" preserves designer pre-route locked copper (e.g. 12.5 A power bars
+    # and thermal vias) while clearing unlocked tracks before writing locked S6a copper.
+    apply_instance(src, _instance(copper), out, keep_only=None, strip="unlocked")
     while live_taps:
         hits = _filled(out, live_taps)
         dead = [(row, track, via) for (row, track, via), ok in zip(live_taps, hits, strict=True) if not ok]
@@ -645,7 +713,7 @@ def _write_and_verify_taps(src: Path, out: Path, copper: list[dict], live_taps: 
                 or abs(c["x"] - vx) > 1e-4 or abs(c["y"] - vy) > 1e-4
             ]
         live_taps = [item for item in live_taps if item[0]["routed"]]
-        apply_instance(src, _instance(copper), out, keep_only=None, strip="tracks")
+        apply_instance(src, _instance(copper), out, keep_only=None, strip="unlocked")
     settle_plane_links(report, plane_links)
     return copper, live_taps
 
