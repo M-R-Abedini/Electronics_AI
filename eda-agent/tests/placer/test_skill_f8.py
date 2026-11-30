@@ -25,23 +25,36 @@ from eda_agent.placer.mcp import PlacerService
 from eda_agent.placer.place.pipeline import solve
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-SKILL_DIR = REPO_ROOT / "skills" / "electronics-ai-pro-pcb-designer"
+SKILL_DIR = REPO_ROOT / "skills" / "electronics-ai"
 SCHEMA_PATH = REPO_ROOT / "eda-agent" / "src" / "eda_agent" / "placer" / "intent" / "design_intent.schema.json"
+EXPECTED_COMMANDS = (
+    "design-pcb",
+    "audit-pcb",
+    "refine-pcb",
+    "design-circuit",
+    "new-part",
+    "fab-release",
+    "setup-eai",
+)
 
 
 def test_pro_pcb_designer_skill_frontmatter_and_reference_links():
     skill_md = SKILL_DIR / "SKILL.md"
     assert skill_md.is_file()
+    # Exactly one unified skill directory must exist under skills/
+    skill_dirs = sorted(p.name for p in (REPO_ROOT / "skills").iterdir() if p.is_dir() and (p / "SKILL.md").is_file())
+    assert skill_dirs == ["electronics-ai"], f"Expected single unified skill, found: {skill_dirs}"
+
     text = skill_md.read_text(encoding="utf-8")
     assert text.startswith("---\n")
     frontmatter = text.split("---", 2)[1]
-    assert "name: electronics-ai-pro-pcb-designer" in frontmatter
+    assert "name: electronics-ai" in frontmatter
     assert "description:" in frontmatter
 
     links = re.findall(r"\]\((references/[^)]+\.md)\)", text)
-    assert len(links) >= 6
-    assert "references/routing-silkscreen-and-visual-qa.md" in links
-    assert "references/schematic-review-eco-and-fab-release.md" in links
+    assert len(links) >= 15
+    assert "references/kicad-pcb/routing-silkscreen-and-visual-qa.md" in links
+    assert "references/kicad-pcb/schematic-review-eco-and-fab-release.md" in links
     for rel in links:
         target = SKILL_DIR / rel
         assert target.is_file(), f"broken reference link in SKILL.md: {rel}"
@@ -50,9 +63,9 @@ def test_pro_pcb_designer_skill_frontmatter_and_reference_links():
 
 def test_skill_silkscreen_enums_and_mandatory_visual_qa_gate():
     skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
-    checklist_md = (SKILL_DIR / "references" / "review-and-signoff-checklist.md").read_text(encoding="utf-8")
-    qa_md = (SKILL_DIR / "references" / "routing-silkscreen-and-visual-qa.md").read_text(encoding="utf-8")
-    fab_md = (SKILL_DIR / "references" / "schematic-review-eco-and-fab-release.md").read_text(encoding="utf-8")
+    checklist_md = (SKILL_DIR / "references" / "kicad-pcb" / "review-and-signoff-checklist.md").read_text(encoding="utf-8")
+    qa_md = (SKILL_DIR / "references" / "kicad-pcb" / "routing-silkscreen-and-visual-qa.md").read_text(encoding="utf-8")
+    fab_md = (SKILL_DIR / "references" / "kicad-pcb" / "schematic-review-eco-and-fab-release.md").read_text(encoding="utf-8")
     combined = f"{skill_md}\n{checklist_md}\n{qa_md}\n{fab_md}"
 
     # Every live silkscreen_policy and fab_profile enum must stay documented in the skill.
@@ -66,6 +79,36 @@ def test_skill_silkscreen_enums_and_mandatory_visual_qa_gate():
     assert "P9" in checklist_md and "include_images=true" in checklist_md
     assert "F.Fab" in combined and "B.Fab" in combined and "15" in combined and "25 um" in combined
     assert "--schematic-parity" in fab_md and "WAIVERS.md" in fab_md and "fiducials" in fab_md.lower()
+
+
+def test_unified_skill_commands_and_anti_conflict_guards():
+    skill_md = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    guide_en = (REPO_ROOT / "docs" / "USER_GUIDE.md").read_text(encoding="utf-8")
+    guide_fa = (REPO_ROOT / "docs" / "USER_GUIDE.fa.md").read_text(encoding="utf-8")
+    commands_dir = REPO_ROOT / ".claude" / "commands"
+
+    # Every command must exist in SKILL.md, both user guides, and .claude/commands/
+    for cmd in EXPECTED_COMMANDS:
+        assert f"/{cmd}" in skill_md, f"/{cmd} missing from SKILL.md"
+        assert f"/{cmd}" in guide_en, f"/{cmd} missing from docs/USER_GUIDE.md"
+        assert f"/{cmd}" in guide_fa, f"/{cmd} missing from docs/USER_GUIDE.fa.md"
+        assert (commands_dir / f"{cmd}.md").is_file(), f".claude/commands/{cmd}.md missing"
+
+    # Protected engineering invariants must stay intact
+    assert "PRECEDENCE LAW" in skill_md
+    assert 'silkscreen_policy="assembly_only"' in skill_md
+    assert "center_board_on_sheet()" in skill_md
+    assert 'style="wires"' in skill_md
+
+    # Anti-conflict guard: no markdown in skills/electronics-ai/ may instruct replacing placer__*
+    # with legacy scripts or hardcode proprietary model tiers or author-local Windows paths.
+    for md in sorted(SKILL_DIR.rglob("*.md")):
+        txt = md.read_text(encoding="utf-8")
+        assert "d:\\github\\kicad-skills" not in txt.lower(), f"Hardcoded author path in {md}"
+        assert "gemini 4 argon" not in txt.lower(), f"Hardcoded model directive in {md}"
+        assert "python scripts/run_fastroute.py" not in txt, f"Conflicting primary router directive in {md}"
+        assert "python scripts/route_pcb.py" not in txt, f"Conflicting primary router directive in {md}"
+        assert "tools/pcb_solver/pcb_solver.py" not in txt, f"Conflicting primary placer directive in {md}"
 
 
 def test_skill_tool_names_and_intent_schema_enums_match_live_code():
@@ -83,7 +126,7 @@ def test_skill_tool_names_and_intent_schema_enums_match_live_code():
             )
 
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-    contract_md = (SKILL_DIR / "references" / "intent-and-tool-contract.md").read_text(encoding="utf-8")
+    contract_md = (SKILL_DIR / "references" / "kicad-pcb" / "intent-and-tool-contract.md").read_text(encoding="utf-8")
     for role in schema["$defs"]["role"]["enum"]:
         assert f"`{role}`" in contract_md, f"role missing from skill contract: {role}"
     for net_cls in schema["$defs"]["net"]["properties"]["class"]["allOf"][1]["properties"]["value"]["enum"]:

@@ -2,9 +2,11 @@
 
 [![Tests](https://github.com/M-R-Abedini/Electronics_AI/actions/workflows/tests.yml/badge.svg)](.github/workflows/tests.yml)
 
-[English](README.md) · [فارسی](docs/README.fa.md) · [简体中文](docs/README.zh-CN.md) · [العربية](docs/README.ar.md)
+[English](README.md) · [User Guide](docs/USER_GUIDE.md) · [راهنمای کاربری فارسی](docs/USER_GUIDE.fa.md) · [فارسی](docs/README.fa.md) · [简体中文](docs/README.zh-CN.md) · [العربية](docs/README.ar.md)
 
-**Electronics AI** is a desktop Codex plugin that packages one MCP connection, circuit-design, PCB-layout and setup skills, and coordinated Altium automation. It lets an AI read and edit schematics, PCBs and library files while you keep Altium open. This repository remains the source of truth for both the plugin and standalone MCP installation.
+**Electronics AI** is a unified local hardware engineering suite for **KiCad 10**, **Altium Designer**, and **SPICE circuit design**. It packages one MCP connection (`mcp-electronics-ai`), one unified progressive-disclosure engineering skill ([`skills/electronics-ai/SKILL.md`](skills/electronics-ai/SKILL.md)), and 7 chat slash commands (`/design-pcb`, `/audit-pcb`, `/refine-pcb`, `/design-circuit`, `/new-part`, `/fab-release`, `/setup-eai`) that work identically across **Claude Code**, **Codex**, and **Antigravity**.
+
+> **Quickstart & Command Reference:** See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) ([راهنمای فارسی](docs/USER_GUIDE.fa.md)) for all 7 chat commands, all 11 `placer__*` MCP tools, and all `pixi run ...` CLI commands.
 
 **Windows · Python 3.12 · Tested live on Altium Designer 26**
 
@@ -16,10 +18,10 @@
 - Check connectivity with four read-only tools: snapshot pin-to-net assignments (SHA-256 digest), per-pin contracts (expected net, or intentional NC with a reason), before/after diffs, and schematic↔PCB pad parity in both directions.
 - Calculate trace width, impedance, and length budgets. These are calculators, not a signal-integrity proof.
 - Inspect saved or live PCB copper with the `si_pi__` tools: classify net intent, audit actual 2D routing and reference coverage, preview physical design rules, and cross-probe stored violations. Missing stackup, topology or qualified current data remains explicit unknown evidence. See [copper SI/PI workflow](docs/COPPER_SI_PI.md).
-- Review PCB placement with `layout__`: explicit circuit intent, composable profiles, transformed pad geometry, baseline comparison and a stored, validated move plan. Apply uses checkpoints, live freshness and readback. Unsupported electrical, mechanical or recovery evidence remains unknown. See the [adaptive layout skill](skills/electronics-ai-pcb-layout/SKILL.md) and [implementation report](PCB_PLACEMENT_REPORT.fa.md).
+- Review PCB placement with `layout__` (Altium) or `placer__*` (KiCad 10): explicit circuit intent, composable profiles, transformed pad geometry, baseline comparison and a stored, validated move plan. Apply uses checkpoints, live freshness and readback. Unsupported electrical, mechanical or recovery evidence remains unknown. See the [unified Electronics AI skill](skills/electronics-ai/SKILL.md) and [implementation report](PCB_PLACEMENT_REPORT.fa.md).
 - Read and write `.SchLib` / `.PcbLib` library files.
 - Search ChilaBoard's public catalog and download revision-pinned libraries with source/hash/license receipts. Stage authorized SnapMagic/SamacSys downloads without executing archive contents. Native geometry and pin mapping still need verification. See [unified suite and cloud workflow](docs/review/UNIFIED_SUITE_2026-10-27.md).
-- Use the researched [electronics-ai-circuit-design skill](skills/electronics-ai-circuit-design/SKILL.md) for requirements, model verification, structured schematic plans and design-check evidence.
+- Use the unified [Electronics AI skill](skills/electronics-ai/SKILL.md) (`/design-circuit` & `/design-pcb`) for requirements, SPICE simulation, model verification, structured schematic plans and design-check evidence.
 - Generate KiCad schematics drawn wires first: parts joined by real wires with junctions, power symbols for supplies, and labels only between sheets or where a wire cannot be drawn cleanly. Multi-sheet plans become a root sheet plus one wired sub-sheet per block; placement hints carry a source drawing's layout. See the [schematic drawing rule](docs/SCHEMATIC_STYLE.md).
 - Manage native assembly variants by GUID, bulk-update fitted states, and export their component matrix. Changes use project backups and native readback; see the [variant workflow](docs/review/STORAGE_VARIANTS_2026-10-08.md).
 - One native transport: EDA operations share a serialized script engine; every request carries an ID so a late answer to an old request is never accepted.
@@ -59,7 +61,7 @@ $installedPlugin = codex plugin add mcp-electronics-ai@electronics-ai --json | C
 $pluginRoot = $installedPlugin.installedPath
 ```
 
-Run the bundled **Electronics AI Setup** skill (`$electronics-ai-setup`), or
+Run the bundled **Electronics AI** skill (`$electronics-ai` / `/setup-eai`), or
 select the installed path returned by `codex plugin add` and run:
 
 ```powershell

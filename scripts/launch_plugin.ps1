@@ -44,7 +44,7 @@ if (Test-Path -LiteralPath $statePath -PathType Leaf) {
 
 $statusTool = @{
     name = 'suite_status'
-    description = 'Report missing plugin setup. Run the bundled electronics-ai-setup skill to configure the local runtime.'
+    description = 'Report missing plugin setup. Run the bundled electronics-ai skill (/setup-eai) to configure the local runtime.'
     inputSchema = @{ type = 'object'; properties = @{}; additionalProperties = $false }
     annotations = @{ readOnlyHint = $true; destructiveHint = $false; openWorldHint = $false }
 }
@@ -68,7 +68,7 @@ while ($null -ne ($line = [Console]::ReadLine())) {
                     protocolVersion = $protocol
                     capabilities = @{ tools = @{} }
                     serverInfo = @{ name = 'mcp-electronics-ai'; version = '1.0.0' }
-                    instructions = 'Runtime setup is incomplete. Use the bundled electronics-ai-setup skill; this status server does not inspect Altium or designs.'
+                    instructions = 'Runtime setup is incomplete. Use the bundled electronics-ai skill (/setup-eai); this status server does not inspect Altium or designs.'
                 }
             }
             'ping' { $response.result = @{} }
@@ -80,7 +80,7 @@ while ($null -ne ($line = [Console]::ReadLine())) {
                     $value = @{
                         server = 'mcp-electronics-ai'; configured = $false; ready = $false
                         setup_required = $true; issue = $setupIssue
-                        setup_skill = 'electronics-ai-setup'
+                        setup_skill = 'electronics-ai'
                         setup_script = (Join-Path $PSScriptRoot 'plugin_runtime.py')
                         data_directory = $DataDir; native_editor_probed = $false
                     }

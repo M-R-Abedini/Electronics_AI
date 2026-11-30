@@ -42,12 +42,12 @@ REQUIRED_PACKAGES: tuple[tuple[str, str], ...] = (
     ("olefile", "olefile"),
 )
 
-SKILL_REL = Path("skills") / "electronics-ai-pro-pcb-designer"
+SKILL_REL = Path("skills") / "electronics-ai"
 SKILL_REFERENCES = (
-    "references/feranec-floorplan-methodology.md",
-    "references/hartley-return-path-si-pi.md",
-    "references/intent-and-tool-contract.md",
-    "references/review-and-signoff-checklist.md",
+    "references/kicad-pcb/feranec-floorplan-methodology.md",
+    "references/kicad-pcb/hartley-return-path-si-pi.md",
+    "references/kicad-pcb/intent-and-tool-contract.md",
+    "references/kicad-pcb/review-and-signoff-checklist.md",
 )
 SERVER_NAME = "electronics-ai-placer"
 

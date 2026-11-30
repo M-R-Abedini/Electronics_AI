@@ -97,6 +97,7 @@ def render_client(text, client, definition):
 
 
 MANAGED_SKILL_MARKER = '.electronics-ai-managed.json'
+MANAGED_COMMANDS_MANIFEST = '.electronics-ai-managed-commands.json'
 _SKILL_SKIP_PARTS = {'__pycache__', '.git', '.pytest_cache', '.tmp'}
 
 
@@ -105,7 +106,8 @@ def sync_claude_skills(destination, *, home=None, apply=False):
 
     Claude Code MCP registration (~/.claude.json) only exposes MCP tools; skills are
     loaded from ~/.claude/skills/<skill-name>/SKILL.md. Existing user-authored skills
-    without our marker file are never overwritten.
+    without our marker file are never overwritten or deleted. Stale Electronics AI-managed
+    skill directories removed during skill consolidation are pruned safely.
     """
     src_root = (Path(destination).resolve() / 'skills')
     target_root = Path(home or Path.home()) / '.claude' / 'skills'
@@ -116,6 +118,7 @@ def sync_claude_skills(destination, *, home=None, apply=False):
         for child in sorted(src_root.iterdir()):
             if child.is_dir() and not child.is_symlink() and (child / 'SKILL.md').is_file():
                 discovered.append(child)
+    discovered_names = {d.name for d in discovered}
     rows = []
     for src_dir in discovered:
         dst_dir = target_root / src_dir.name
@@ -166,12 +169,79 @@ def sync_claude_skills(destination, *, home=None, apply=False):
         rows.append({'skill': src_dir.name, 'target': str(dst_dir),
                      'status': 'synced' if (apply and changed) else ('up_to_date' if not changed else 'pending'),
                      'changed': changed})
+    pruned = []
+    if target_root.is_dir():
+        for existing in sorted(target_root.iterdir()):
+            if not existing.is_dir() or existing.is_symlink() or existing.name in discovered_names:
+                continue
+            marker = existing / MANAGED_SKILL_MARKER
+            if not marker.is_file():
+                continue
+            try:
+                meta = json.loads(marker.read_text(encoding='utf-8'))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if meta.get('managed_by') != SERVER_NAME:
+                continue
+            if apply:
+                shutil.rmtree(existing)
+            pruned.append({'skill': existing.name, 'target': str(existing),
+                           'status': 'pruned' if apply else 'pending_prune'})
     return {
         'target_root': str(target_root),
         'discovered': len(discovered),
         'applied': bool(apply),
         'synced': sum(1 for r in rows if r['status'] in ('synced', 'up_to_date')),
+        'pruned': pruned,
         'skills': rows,
+    }
+
+
+def sync_claude_commands(destination, *, home=None, apply=False):
+    """Sync bundled .claude/commands/*.md slash commands into ~/.claude/commands safely."""
+    src_root = Path(destination).resolve() / '.claude' / 'commands'
+    target_root = Path(home or Path.home()) / '.claude' / 'commands'
+    if target_root.is_symlink():
+        raise ValueError('Refusing a linked Claude commands directory: ' + str(target_root))
+    discovered = sorted(p for p in src_root.glob('*.md') if p.is_file() and not p.is_symlink()) if src_root.is_dir() else []
+    manifest_path = target_root / MANAGED_COMMANDS_MANIFEST
+    managed = {}
+    if manifest_path.is_file():
+        try:
+            data = json.loads(manifest_path.read_text(encoding='utf-8'))
+            if isinstance(data, dict) and data.get('managed_by') == SERVER_NAME and isinstance(data.get('commands'), dict):
+                managed = dict(data['commands'])
+        except (OSError, json.JSONDecodeError):
+            managed = {}
+    rows = []
+    new_managed = dict(managed)
+    for src_file in discovered:
+        dst_file = target_root / src_file.name
+        if dst_file.is_symlink():
+            raise ValueError('Refusing a linked Claude command file: ' + str(dst_file))
+        raw = src_file.read_bytes()
+        src_hash = hashlib.sha256(raw).hexdigest()
+        if dst_file.exists() and src_file.name not in managed:
+            rows.append({'command': src_file.stem, 'target': str(dst_file), 'status': 'skipped_unmanaged'})
+            continue
+        existing_hash = hashlib.sha256(dst_file.read_bytes()).hexdigest() if dst_file.is_file() else None
+        changed = existing_hash != src_hash
+        if apply and changed:
+            _atomic_write(dst_file, raw)
+            new_managed[src_file.name] = src_hash
+        elif apply:
+            new_managed[src_file.name] = src_hash
+        rows.append({'command': src_file.stem, 'target': str(dst_file),
+                     'status': 'synced' if (apply and changed) else ('up_to_date' if not changed else 'pending'),
+                     'changed': changed})
+    if apply and discovered:
+        _atomic_write(manifest_path, (json.dumps({'managed_by': SERVER_NAME, 'commands': new_managed}, indent=2) + '\n').encode('utf-8'))
+    return {
+        'target_root': str(target_root),
+        'discovered': len(discovered),
+        'applied': bool(apply),
+        'synced': sum(1 for r in rows if r['status'] in ('synced', 'up_to_date')),
+        'commands': rows,
     }
 
 
@@ -204,6 +274,7 @@ def configure_clients(client, destination, python, data_directory, *, apply=Fals
     wants_claude_skills = bool(sync_skills and 'claude-code' in selected)
     if wants_claude_skills and not apply:
         summary['claude_skills'] = sync_claude_skills(destination, home=home, apply=False)
+        summary['claude_commands'] = sync_claude_commands(destination, home=home, apply=False)
     if not apply:
         return summary
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8]
@@ -231,6 +302,7 @@ def configure_clients(client, destination, python, data_directory, *, apply=Fals
         raise
     if wants_claude_skills:
         summary['claude_skills'] = sync_claude_skills(destination, home=home, apply=True)
+        summary['claude_commands'] = sync_claude_commands(destination, home=home, apply=True)
     summary.update(applied=True, backup=str(backup))
     (backup / 'manifest.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
     return summary

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Electronics AI"
+  short_description: "Unified KiCad 10, Altium & SPICE circuit/PCB engineering skill"
+  default_prompt: "Use $electronics-ai to design, audit, place, route, verify, or configure my KiCad/Altium electronics project."

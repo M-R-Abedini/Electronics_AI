@@ -80,17 +80,36 @@ def test_all_runtime_sources_and_license_material_are_present(source):
                  'notices/batch-safety-MIT.txt',
                  'notices/kicad-skills-MIT.txt',
                  'notices/circuit-design-skill-MIT.txt',
-                 'skills/electronics-ai-pro-pcb-designer/SKILL.md',
-                 'skills/electronics-ai-pcb-layout/SKILL.md',
-                 'skills/kicad-core/SKILL.md',
-                 'skills/kicad-10-workflow/SKILL.md',
-                 'skills/kicad-highcurrent/SKILL.md',
-                 'skills/kicad-highspeed/SKILL.md',
-                 'skills/kicad-rf-lowpower/SKILL.md',
-                 'skills/kicad-newpart/SKILL.md',
-                 'skills/pcb-routing-best-practices/SKILL.md',
-                 'skills/circuit-design-skill/SKILL.md'):
+                 'skills/electronics-ai/SKILL.md',
+                 'skills/electronics-ai/references/kicad-pcb/feranec-floorplan-methodology.md',
+                 'skills/electronics-ai/references/kicad-pcb/hartley-return-path-si-pi.md',
+                 'skills/electronics-ai/references/kicad-pcb/routing-silkscreen-and-visual-qa.md',
+                 'skills/electronics-ai/references/kicad-pcb/schematic-review-eco-and-fab-release.md',
+                 'skills/electronics-ai/references/kicad-pcb/intent-and-tool-contract.md',
+                 'skills/electronics-ai/references/kicad-pcb/review-and-signoff-checklist.md',
+                 'skills/electronics-ai/references/kicad-pcb/kicad-10-toolchain.md',
+                 'skills/electronics-ai/references/altium-pcb/altium-workflow.md',
+                 'skills/electronics-ai/references/circuit-design/workflow.md',
+                 'skills/electronics-ai/references/domains/power-hv.md',
+                 'skills/electronics-ai/references/domains/precision-analog.md',
+                 'skills/electronics-ai/references/domains/highspeed-digital.md',
+                 'skills/electronics-ai/references/domains/rf-lowpower.md',
+                 'skills/electronics-ai/references/domains/isolation-overlay.md',
+                 'skills/electronics-ai/references/domains/new-part-ipc7351.md',
+                 'skills/electronics-ai/references/domains/routing-best-practices.md',
+                 'skills/electronics-ai/references/setup/setup-and-doctor.md',
+                 '.claude/commands/design-pcb.md',
+                 '.claude/commands/audit-pcb.md',
+                 '.claude/commands/refine-pcb.md',
+                 '.claude/commands/design-circuit.md',
+                 '.claude/commands/new-part.md',
+                 '.claude/commands/fab-release.md',
+                 '.claude/commands/setup-eai.md',
+                 'docs/USER_GUIDE.md',
+                 'docs/USER_GUIDE.fa.md'):
         assert name in payload
+    bundled_skills = sorted(n for n in payload if re.fullmatch(r'skills/[^/]+/SKILL\.md', n))
+    assert bundled_skills == ['skills/electronics-ai/SKILL.md']
     for root_document in ('.gitignore', 'CONTRIBUTING.md', 'CONNECTIVITY_VERIFICATION.md'):
         assert root_document in payload
     assert 'eda-agent/scripts/altium/Altium_MCP.pas' not in payload
@@ -105,7 +124,7 @@ def test_onboarding_skill_links_and_portable_launch_resolve(source):
     payload = builder.package_payload(source)
     identity = json.loads(payload['plugin.json'])
     server = json.loads(payload['mcp.json'])['mcpServers']['mcp-electronics-ai']
-    assert identity['extensions']['com.openai']['onboardingSkill'] == './skills/electronics-ai-setup/SKILL.md'
+    assert identity['extensions']['com.openai']['onboardingSkill'] == './skills/electronics-ai/SKILL.md'
     assert server['cwd'] == '${PLUGIN_ROOT}'
     assert '${PLUGIN_ROOT}/scripts/launch_plugin.ps1' in server['args']
     for name, data in payload.items():

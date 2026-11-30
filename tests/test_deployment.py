@@ -28,9 +28,10 @@ def test_deployment_discovers_each_bundled_skill_and_excludes_caches():
                 (deploy.ROOT / 'skills').glob('*/SKILL.md')}
     assert expected and expected <= files
     assert not any('__pycache__' in path for path in files)
-    if 'skills/electronics-ai-setup/SKILL.md' in expected:
+    if 'skills/electronics-ai/SKILL.md' in expected:
         assert {'scripts/plugin_runtime.py', 'scripts/launch_plugin.ps1',
-                'docs/PLUGIN_PACKAGE.md', 'requirements-runtime.txt', 'mcp.json',
+                'docs/PLUGIN_PACKAGE.md', 'docs/USER_GUIDE.md', 'docs/USER_GUIDE.fa.md',
+                '.claude/commands/design-pcb.md', 'requirements-runtime.txt', 'mcp.json',
                 'plugin.json'} <= files
 
 
