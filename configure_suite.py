@@ -96,8 +96,87 @@ def render_client(text, client, definition):
     return json.dumps(original, ensure_ascii=False, indent=2) + '\n', True
 
 
+MANAGED_SKILL_MARKER = '.electronics-ai-managed.json'
+_SKILL_SKIP_PARTS = {'__pycache__', '.git', '.pytest_cache', '.tmp'}
+
+
+def sync_claude_skills(destination, *, home=None, apply=False):
+    """Sync bundled Electronics AI skills into ~/.claude/skills for Claude Code.
+
+    Claude Code MCP registration (~/.claude.json) only exposes MCP tools; skills are
+    loaded from ~/.claude/skills/<skill-name>/SKILL.md. Existing user-authored skills
+    without our marker file are never overwritten.
+    """
+    src_root = (Path(destination).resolve() / 'skills')
+    target_root = Path(home or Path.home()) / '.claude' / 'skills'
+    if target_root.is_symlink():
+        raise ValueError('Refusing a linked Claude skills directory: ' + str(target_root))
+    discovered = []
+    if src_root.is_dir():
+        for child in sorted(src_root.iterdir()):
+            if child.is_dir() and not child.is_symlink() and (child / 'SKILL.md').is_file():
+                discovered.append(child)
+    rows = []
+    for src_dir in discovered:
+        dst_dir = target_root / src_dir.name
+        if dst_dir.is_symlink():
+            raise ValueError('Refusing a linked Claude skill directory: ' + str(dst_dir))
+        marker = dst_dir / MANAGED_SKILL_MARKER
+        if dst_dir.exists() and not marker.is_file():
+            rows.append({'skill': src_dir.name, 'target': str(dst_dir), 'status': 'skipped_unmanaged'})
+            continue
+        files = [
+            p for p in sorted(src_dir.rglob('*'))
+            if p.is_file() and not p.is_symlink()
+            and not any(part in _SKILL_SKIP_PARTS for part in p.relative_to(src_dir).parts)
+            and p.suffix.lower() != '.pyc'
+        ]
+        digest = hashlib.sha256()
+        for f in files:
+            rel = f.relative_to(src_dir).as_posix()
+            digest.update(rel.encode('utf-8') + b'\0' + f.read_bytes() + b'\0')
+        src_hash = digest.hexdigest()
+        existing_hash = None
+        if marker.is_file():
+            try:
+                existing_hash = json.loads(marker.read_text(encoding='utf-8')).get('sha256')
+            except (OSError, json.JSONDecodeError):
+                existing_hash = None
+        changed = existing_hash != src_hash
+        if apply and changed:
+            target_root.mkdir(parents=True, exist_ok=True)
+            staging = target_root / (f'.{src_dir.name}.{uuid.uuid4().hex}.tmp')
+            try:
+                staging.mkdir(parents=True, exist_ok=False)
+                for f in files:
+                    rel_path = f.relative_to(src_dir)
+                    out_f = staging / rel_path
+                    out_f.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, out_f)
+                (staging / MANAGED_SKILL_MARKER).write_text(
+                    json.dumps({'managed_by': SERVER_NAME, 'skill': src_dir.name, 'sha256': src_hash}, indent=2) + '\n',
+                    encoding='utf-8',
+                )
+                if dst_dir.exists():
+                    shutil.rmtree(dst_dir)
+                os.replace(staging, dst_dir)
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging, ignore_errors=True)
+        rows.append({'skill': src_dir.name, 'target': str(dst_dir),
+                     'status': 'synced' if (apply and changed) else ('up_to_date' if not changed else 'pending'),
+                     'changed': changed})
+    return {
+        'target_root': str(target_root),
+        'discovered': len(discovered),
+        'applied': bool(apply),
+        'synced': sum(1 for r in rows if r['status'] in ('synced', 'up_to_date')),
+        'skills': rows,
+    }
+
+
 def configure_clients(client, destination, python, data_directory, *, apply=False,
-                      config=None, home=None, appdata=None):
+                      config=None, home=None, appdata=None, sync_skills=True):
     """Preflight all clients, then atomically write each with byte-exact backups.
 
     --all means all supported clients, not automatic installation of those apps.
@@ -122,6 +201,9 @@ def configure_clients(client, destination, python, data_directory, *, apply=Fals
         prepared.append((name, path, old, rendered.encode('utf-8'), changed))
     summary = {'applied': False, 'clients': [{'client': n, 'config': str(p), 'changed': c}
                 for n, p, _, _, c in prepared], 'reconnect_required': True}
+    wants_claude_skills = bool(sync_skills and 'claude-code' in selected)
+    if wants_claude_skills and not apply:
+        summary['claude_skills'] = sync_claude_skills(destination, home=home, apply=False)
     if not apply:
         return summary
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8]
@@ -147,6 +229,8 @@ def configure_clients(client, destination, python, data_directory, *, apply=Fals
                 else:
                     _atomic_write(path, old)
         raise
+    if wants_claude_skills:
+        summary['claude_skills'] = sync_claude_skills(destination, home=home, apply=True)
     summary.update(applied=True, backup=str(backup))
     (backup / 'manifest.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
     return summary
@@ -222,6 +306,8 @@ def main():
     parser.add_argument('--data-dir', type=Path)
     parser.add_argument('--destination', type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument('--python', type=Path)
+    parser.add_argument('--no-sync-skills', action='store_true',
+                        help='Do not copy bundled skills into ~/.claude/skills when configuring claude-code')
     parser.add_argument('--apply', action='store_true', help='otherwise print a read-only configuration plan')
     args = parser.parse_args()
     destination = args.destination.resolve()
@@ -230,7 +316,7 @@ def main():
         parser.error('--client is required')
     data = args.data_dir or Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')) / 'plugins/data/mcp-electronics-ai'
     output = configure_clients(args.client, destination, python, data.resolve(),
-                               apply=args.apply, config=args.config)
+                               apply=args.apply, config=args.config, sync_skills=not args.no_sync_skills)
     print(json.dumps(output, indent=2))
 
 
