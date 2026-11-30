@@ -13,17 +13,31 @@
 </div>
 
 ```powershell
-# 1. راه‌اندازی بک‌اند KiCad + ثبت MCP + همگام‌سازی خودکار اسکیل واحد و ۷ دستور برای Claude Code (یا codex / all)
+# 1. راه‌اندازی بک‌اند KiCad + ثبت MCP + همگام‌سازی خودکار اسکیل واحد و ۷ دستور برای کلاد، کدکس و آنتی‌گرویتی
 pixi run python scripts/plugin_runtime.py --client claude-code setup-kicad
+pixi run python scripts/plugin_runtime.py --client codex setup-kicad
+pixi run python scripts/plugin_runtime.py --client antigravity setup-kicad
+# یا همه‌ی کلاینت‌ها به‌صورت یکجا:
+pixi run python scripts/plugin_runtime.py --client all setup-kicad
 
-# 2. بررسی آمادگی محیط (KiCad 10.0.8، Freerouting 2.5.0، Java، Rust placer_core و اسکیل‌های Claude Code)
+# 2. بررسی آمادگی محیط (KiCad 10.0.8، Freerouting 2.5.0، Java، Rust placer_core و اسکیل‌های هر ۳ کلاینت)
 pixi run python scripts/plugin_runtime.py doctor
 
-# 3. (اختیاری) همگام‌سازی مجدد اسکیل واحد و دستورات چت برای Claude Code یا همه کلاینت‌ها
+# 3. (اختیاری) همگام‌سازی مجدد اسکیل واحد و ۷ دستور چت برای یک کلاینت خاص یا همه کلاینت‌ها
+pixi run python configure_suite.py --client antigravity --apply
+pixi run python configure_suite.py --client codex --apply
 pixi run python configure_suite.py --client claude-code --apply
 ```
 
 <div dir="rtl">
+
+### نگاشت مسیرها در هر ۳ کلاینت (Claude Code، Codex و Antigravity)
+
+| کلاینت | فایل MCP | مسیر اسکیل واحد (`electronics-ai`) | مسیر و نحوه فراخوانی ۷ دستور |
+| :--- | :--- | :--- | :--- |
+| **Claude Code** | `~/.claude.json` | `~/.claude/skills/electronics-ai/` | `~/.claude/commands/*.md` — اجرا با `/design-pcb` و ... |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/electronics-ai/` | `~/.gemini/config/skills/<cmd>/SKILL.md` — اجرای بومی با `/design-pcb` و ... |
+| **Codex** | `~/.codex/config.toml` (+ کش پلاگین) | `~/.codex/skills/electronics-ai/` | `~/.codex/prompts/*.md` — اجرا با `/prompts:design-pcb` یا `$electronics-ai` |
 
 > **نکته:** پس از اجرای دستور بالا، کلاینت هوش مصنوعی خود (Claude Code / Codex / Antigravity) را یک‌بار ریستارت کنید.
 > برای جابه‌جایی بین KiCad و Altium در هر زمان:

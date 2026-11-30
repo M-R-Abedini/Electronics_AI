@@ -81,3 +81,12 @@ def test_check_clients_detects_all_three_clients(tmp_path: Path):
     assert configured_state["claude-code"]["configured"] is True
     assert configured_state["codex"]["configured"] is True
     assert configured_state["antigravity"]["configured"] is True
+
+    # Modern Antigravity global path (~/.gemini/config/mcp_config.json) is also detected
+    ag_home = tmp_path / "ag_modern"
+    (ag_home / ".gemini" / "config").mkdir(parents=True)
+    (ag_home / ".gemini" / "config" / "mcp_config.json").write_text(
+        manifests["antigravity"]["content"], encoding="utf-8"
+    )
+    modern_state = doctor.check_clients(home=ag_home, repo_root=fake_repo)
+    assert modern_state["antigravity"]["configured"] is True

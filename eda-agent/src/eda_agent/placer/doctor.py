@@ -283,7 +283,7 @@ def render_client_manifests(
         },
         "antigravity": {
             "filename": "antigravity.mcp_config.json",
-            "target_hint": "~/.gemini/antigravity/mcp_config.json",
+            "target_hint": "~/.gemini/config/mcp_config.json (or ~/.gemini/antigravity/mcp_config.json)",
             "format": "json",
             "skill_path": skill_path,
             "content": antigravity_json,
@@ -366,7 +366,8 @@ def check_clients(home: Path | None = None, repo_root: Path | None = None) -> di
     )
     claude_project = root / ".mcp.json"
     claude_user = user_home / ".claude.json"
-    ag_cfg = user_home / ".gemini" / "antigravity" / "mcp_config.json"
+    ag_cfg = user_home / ".gemini" / "config" / "mcp_config.json"
+    ag_legacy_cfg = user_home / ".gemini" / "antigravity" / "mcp_config.json"
 
     return {
         "claude-code": {
@@ -381,7 +382,12 @@ def check_clients(home: Path | None = None, repo_root: Path | None = None) -> di
         "antigravity": {
             "project_config": str(claude_project),
             "user_config": str(ag_cfg),
-            "configured": _json_has_server(ag_cfg) or _json_has_server(claude_project),
+            "legacy_user_config": str(ag_legacy_cfg),
+            "configured": (
+                _json_has_server(ag_cfg)
+                or _json_has_server(ag_legacy_cfg)
+                or _json_has_server(claude_project)
+            ),
         },
     }
 

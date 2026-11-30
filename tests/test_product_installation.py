@@ -23,7 +23,8 @@ spec.loader.exec_module(installer)
 
 
 @pytest.mark.parametrize('client,key', [('claude-desktop', 'mcpServers'), ('claude-code', 'mcpServers'),
-                                     ('cursor', 'mcpServers'), ('windsurf', 'mcpServers'), ('vscode', 'servers')])
+                                     ('antigravity', 'mcpServers'), ('cursor', 'mcpServers'),
+                                     ('windsurf', 'mcpServers'), ('vscode', 'servers')])
 def test_json_clients_preserve_unrelated_and_are_idempotent(client, key):
     before = {key: {'other': {'command': 'unchanged', 'env': {'KEY': 'private'}}},
               'projects': {'unrelated': {'data': 1}}, 'feature': [1, 2]}

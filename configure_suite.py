@@ -12,21 +12,28 @@ import tomllib
 import uuid
 
 SERVER_NAME = 'mcp-electronics-ai'
-CLIENTS = ('codex', 'claude-desktop', 'claude-code', 'cursor', 'windsurf', 'vscode')
+CLIENTS = ('codex', 'claude-desktop', 'claude-code', 'antigravity', 'cursor', 'windsurf', 'vscode')
+
+
+def _codex_root(home=None):
+    explicit_home = home is not None
+    base = Path(home or Path.home())
+    if not explicit_home and os.environ.get('CODEX_HOME'):
+        return Path(os.environ['CODEX_HOME'])
+    return base / '.codex'
 
 
 def client_config_paths(home=None, appdata=None):
     """Known Windows user-scope files; explicit --config overrides profile variants."""
-    explicit_home = home is not None
-    home = Path(home or Path.home())
-    roaming = Path(appdata or os.environ.get('APPDATA', home / 'AppData/Roaming'))
+    base = Path(home or Path.home())
+    roaming = Path(appdata or os.environ.get('APPDATA', base / 'AppData/Roaming'))
     devin = roaming / 'devin/mcp_config.json'
     return {
-        'codex': (Path(os.environ['CODEX_HOME']) / 'config.toml'
-                  if not explicit_home and os.environ.get('CODEX_HOME') else home / '.codex/config.toml'),
+        'codex': _codex_root(home) / 'config.toml',
         'claude-desktop': roaming / 'Claude/claude_desktop_config.json',
-        'claude-code': home / '.claude.json',
-        'cursor': home / '.cursor/mcp.json',
+        'claude-code': base / '.claude.json',
+        'antigravity': base / '.gemini/config/mcp_config.json',
+        'cursor': base / '.cursor/mcp.json',
         'windsurf': devin,
         'vscode': roaming / 'Code/User/mcp.json',
     }
@@ -101,29 +108,28 @@ MANAGED_COMMANDS_MANIFEST = '.electronics-ai-managed-commands.json'
 _SKILL_SKIP_PARTS = {'__pycache__', '.git', '.pytest_cache', '.tmp'}
 
 
-def sync_claude_skills(destination, *, home=None, apply=False):
-    """Sync bundled Electronics AI skills into ~/.claude/skills for Claude Code.
+def sync_client_skills(destination, target_root, *, apply=False, keep_managed_names=()):
+    """Atomically sync bundled Electronics AI skills into a client skills directory.
 
-    Claude Code MCP registration (~/.claude.json) only exposes MCP tools; skills are
-    loaded from ~/.claude/skills/<skill-name>/SKILL.md. Existing user-authored skills
-    without our marker file are never overwritten or deleted. Stale Electronics AI-managed
-    skill directories removed during skill consolidation are pruned safely.
+    Existing user-authored skills without our marker file are never overwritten or deleted.
+    Stale Electronics AI-managed skill directories removed during skill consolidation are
+    pruned safely unless listed in ``keep_managed_names``.
     """
-    src_root = (Path(destination).resolve() / 'skills')
-    target_root = Path(home or Path.home()) / '.claude' / 'skills'
+    src_root = Path(destination).resolve() / 'skills'
+    target_root = Path(target_root)
     if target_root.is_symlink():
-        raise ValueError('Refusing a linked Claude skills directory: ' + str(target_root))
+        raise ValueError('Refusing a linked client skills directory: ' + str(target_root))
     discovered = []
     if src_root.is_dir():
         for child in sorted(src_root.iterdir()):
             if child.is_dir() and not child.is_symlink() and (child / 'SKILL.md').is_file():
                 discovered.append(child)
-    discovered_names = {d.name for d in discovered}
+    keep_names = {d.name for d in discovered} | set(keep_managed_names)
     rows = []
     for src_dir in discovered:
         dst_dir = target_root / src_dir.name
         if dst_dir.is_symlink():
-            raise ValueError('Refusing a linked Claude skill directory: ' + str(dst_dir))
+            raise ValueError('Refusing a linked client skill directory: ' + str(dst_dir))
         marker = dst_dir / MANAGED_SKILL_MARKER
         if dst_dir.exists() and not marker.is_file():
             rows.append({'skill': src_dir.name, 'target': str(dst_dir), 'status': 'skipped_unmanaged'})
@@ -172,7 +178,7 @@ def sync_claude_skills(destination, *, home=None, apply=False):
     pruned = []
     if target_root.is_dir():
         for existing in sorted(target_root.iterdir()):
-            if not existing.is_dir() or existing.is_symlink() or existing.name in discovered_names:
+            if not existing.is_dir() or existing.is_symlink() or existing.name in keep_names:
                 continue
             marker = existing / MANAGED_SKILL_MARKER
             if not marker.is_file():
@@ -197,13 +203,80 @@ def sync_claude_skills(destination, *, home=None, apply=False):
     }
 
 
-def sync_claude_commands(destination, *, home=None, apply=False):
-    """Sync bundled .claude/commands/*.md slash commands into ~/.claude/commands safely."""
+def _render_antigravity_command_skill(cmd_name: str, raw_text: str) -> str:
+    """Convert a .claude/commands/<cmd>.md file into a native Antigravity slash-command SKILL.md."""
+    description = f'Run Electronics AI /{cmd_name} workflow.'
+    body = raw_text
+    if raw_text.startswith('---\n') or raw_text.startswith('---\r\n'):
+        parts = raw_text.split('---', 2)
+        if len(parts) == 3:
+            fm, body = parts[1], parts[2].lstrip('\r\n')
+            for line in fm.splitlines():
+                if line.strip().lower().startswith('description:'):
+                    desc = line.split(':', 1)[1].strip().strip('"').strip("'")
+                    if desc:
+                        description = desc
+                    break
+    body = (
+        body.replace('skills/electronics-ai/SKILL.md', '../electronics-ai/SKILL.md')
+            .replace('skills/electronics-ai/references/', '../electronics-ai/references/')
+    )
+    return f'---\nname: {cmd_name}\ndescription: {json.dumps(description, ensure_ascii=False)}\n---\n\n# /{cmd_name}\n\n{body.rstrip()}\n'
+
+
+def sync_client_commands(destination, target_root, *, mode='markdown', apply=False):
+    """Sync bundled .claude/commands/*.md into a client's commands/prompts/skills directory safely."""
     src_root = Path(destination).resolve() / '.claude' / 'commands'
-    target_root = Path(home or Path.home()) / '.claude' / 'commands'
+    target_root = Path(target_root)
     if target_root.is_symlink():
-        raise ValueError('Refusing a linked Claude commands directory: ' + str(target_root))
+        raise ValueError('Refusing a linked client commands directory: ' + str(target_root))
     discovered = sorted(p for p in src_root.glob('*.md') if p.is_file() and not p.is_symlink()) if src_root.is_dir() else []
+    if mode == 'antigravity_skills':
+        rows = []
+        for src_file in discovered:
+            cmd = src_file.stem
+            dst_dir = target_root / cmd
+            if dst_dir.is_symlink():
+                raise ValueError('Refusing a linked Antigravity command skill directory: ' + str(dst_dir))
+            marker = dst_dir / MANAGED_SKILL_MARKER
+            if dst_dir.exists() and not marker.is_file():
+                rows.append({'command': cmd, 'target': str(dst_dir), 'status': 'skipped_unmanaged'})
+                continue
+            rendered = _render_antigravity_command_skill(cmd, src_file.read_text(encoding='utf-8')).encode('utf-8')
+            src_hash = hashlib.sha256(rendered).hexdigest()
+            existing_hash = None
+            if marker.is_file():
+                try:
+                    existing_hash = json.loads(marker.read_text(encoding='utf-8')).get('sha256')
+                except (OSError, json.JSONDecodeError):
+                    existing_hash = None
+            changed = existing_hash != src_hash or not (dst_dir / 'SKILL.md').is_file()
+            if apply and changed:
+                target_root.mkdir(parents=True, exist_ok=True)
+                staging = target_root / (f'.{cmd}.{uuid.uuid4().hex}.tmp')
+                try:
+                    staging.mkdir(parents=True, exist_ok=False)
+                    (staging / 'SKILL.md').write_bytes(rendered)
+                    (staging / MANAGED_SKILL_MARKER).write_text(
+                        json.dumps({'managed_by': SERVER_NAME, 'skill': cmd, 'kind': 'command_skill', 'sha256': src_hash}, indent=2) + '\n',
+                        encoding='utf-8',
+                    )
+                    if dst_dir.exists():
+                        shutil.rmtree(dst_dir)
+                    os.replace(staging, dst_dir)
+                finally:
+                    if staging.exists():
+                        shutil.rmtree(staging, ignore_errors=True)
+            rows.append({'command': cmd, 'target': str(dst_dir / 'SKILL.md'),
+                         'status': 'synced' if (apply and changed) else ('up_to_date' if not changed else 'pending'),
+                         'changed': changed})
+        return {
+            'target_root': str(target_root),
+            'discovered': len(discovered),
+            'applied': bool(apply),
+            'synced': sum(1 for r in rows if r['status'] in ('synced', 'up_to_date')),
+            'commands': rows,
+        }
     manifest_path = target_root / MANAGED_COMMANDS_MANIFEST
     managed = {}
     if manifest_path.is_file():
@@ -218,7 +291,7 @@ def sync_claude_commands(destination, *, home=None, apply=False):
     for src_file in discovered:
         dst_file = target_root / src_file.name
         if dst_file.is_symlink():
-            raise ValueError('Refusing a linked Claude command file: ' + str(dst_file))
+            raise ValueError('Refusing a linked client command file: ' + str(dst_file))
         raw = src_file.read_bytes()
         src_hash = hashlib.sha256(raw).hexdigest()
         if dst_file.exists() and src_file.name not in managed:
@@ -243,6 +316,36 @@ def sync_claude_commands(destination, *, home=None, apply=False):
         'synced': sum(1 for r in rows if r['status'] in ('synced', 'up_to_date')),
         'commands': rows,
     }
+
+
+def sync_claude_skills(destination, *, home=None, apply=False):
+    """Sync bundled Electronics AI skills into ~/.claude/skills for Claude Code."""
+    return sync_client_skills(destination, Path(home or Path.home()) / '.claude' / 'skills', apply=apply)
+
+
+def sync_claude_commands(destination, *, home=None, apply=False):
+    """Sync bundled .claude/commands/*.md slash commands into ~/.claude/commands safely."""
+    return sync_client_commands(destination, Path(home or Path.home()) / '.claude' / 'commands', mode='markdown', apply=apply)
+
+
+def sync_codex_skills(destination, *, home=None, apply=False):
+    """Sync bundled Electronics AI skills into $CODEX_HOME/skills (or ~/.codex/skills)."""
+    return sync_client_skills(destination, _codex_root(home) / 'skills', apply=apply)
+
+
+def sync_codex_prompts(destination, *, home=None, apply=False):
+    """Sync bundled slash commands as Codex custom prompts into $CODEX_HOME/prompts."""
+    return sync_client_commands(destination, _codex_root(home) / 'prompts', mode='markdown', apply=apply)
+
+
+def sync_antigravity_skills_and_commands(destination, *, home=None, apply=False):
+    """Sync unified Electronics AI skill + native /<cmd> slash-command skills into ~/.gemini/config/skills."""
+    target_root = Path(home or Path.home()) / '.gemini' / 'config' / 'skills'
+    cmd_root = Path(destination).resolve() / '.claude' / 'commands'
+    cmd_names = [p.stem for p in sorted(cmd_root.glob('*.md')) if p.is_file()] if cmd_root.is_dir() else []
+    skills_res = sync_client_skills(destination, target_root, apply=apply, keep_managed_names=cmd_names)
+    cmds_res = sync_client_commands(destination, target_root, mode='antigravity_skills', apply=apply)
+    return {'skills': skills_res, 'commands': cmds_res}
 
 
 def configure_clients(client, destination, python, data_directory, *, apply=False,
@@ -271,11 +374,22 @@ def configure_clients(client, destination, python, data_directory, *, apply=Fals
         prepared.append((name, path, old, rendered.encode('utf-8'), changed))
     summary = {'applied': False, 'clients': [{'client': n, 'config': str(p), 'changed': c}
                 for n, p, _, _, c in prepared], 'reconnect_required': True}
-    wants_claude_skills = bool(sync_skills and 'claude-code' in selected)
-    if wants_claude_skills and not apply:
-        summary['claude_skills'] = sync_claude_skills(destination, home=home, apply=False)
-        summary['claude_commands'] = sync_claude_commands(destination, home=home, apply=False)
+    def _sync_selected(do_apply):
+        if not sync_skills:
+            return
+        if 'claude-code' in selected:
+            summary['claude_skills'] = sync_claude_skills(destination, home=home, apply=do_apply)
+            summary['claude_commands'] = sync_claude_commands(destination, home=home, apply=do_apply)
+        if 'codex' in selected:
+            summary['codex_skills'] = sync_codex_skills(destination, home=home, apply=do_apply)
+            summary['codex_prompts'] = sync_codex_prompts(destination, home=home, apply=do_apply)
+        if 'antigravity' in selected:
+            ag = sync_antigravity_skills_and_commands(destination, home=home, apply=do_apply)
+            summary['antigravity_skills'] = ag['skills']
+            summary['antigravity_commands'] = ag['commands']
+
     if not apply:
+        _sync_selected(False)
         return summary
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8]
     backup = Path(data_directory) / 'client-config-backups' / stamp
@@ -300,9 +414,7 @@ def configure_clients(client, destination, python, data_directory, *, apply=Fals
                 else:
                     _atomic_write(path, old)
         raise
-    if wants_claude_skills:
-        summary['claude_skills'] = sync_claude_skills(destination, home=home, apply=True)
-        summary['claude_commands'] = sync_claude_commands(destination, home=home, apply=True)
+    _sync_selected(True)
     summary.update(applied=True, backup=str(backup))
     (backup / 'manifest.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
     return summary
