@@ -298,3 +298,22 @@ def test_smoke_counts_match_live_placer_catalog():
         f"Update tests/smoke_suite_stdio.py COUNTS['placer'] from {smoke.COUNTS['placer']} "
         f"to {len(PlacerService.list_tools())}"
     )
+
+
+def test_preload_native_extensions_skips_missing_and_oserror(monkeypatch):
+    import suite_stdio
+
+    seen = []
+
+    def fake_import(name):
+        seen.append(name)
+        if name == "fake_missing":
+            raise ImportError(name)
+        if name == "fake_broken_dll":
+            raise OSError("DLL load failed")
+        return object()
+
+    monkeypatch.setattr(suite_stdio.importlib, "import_module", fake_import)
+    loaded = suite_stdio._preload_native_extensions(("fake_ok", "fake_missing", "fake_broken_dll"))
+    assert seen == ["fake_ok", "fake_missing", "fake_broken_dll"]
+    assert loaded == ["fake_ok"]
