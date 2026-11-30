@@ -40,6 +40,37 @@ def install_runtime(python, root):
         requirements.write_text('\n'.join(lines) + '\n', encoding='utf-8')
         subprocess.run([str(python), '-m', 'pip', 'install', '-r', str(requirements)],
                        cwd=root, check=True, stdout=sys.stderr)
+    _try_install_placer_core(python, root)
+
+
+def _safe_which(cmd: str) -> str | None:
+    try:
+        return shutil.which(cmd)
+    except (AttributeError, OSError):
+        return None
+
+
+def _try_install_placer_core(python, root: Path) -> bool:
+    """Install Rust placer_core acceleration if a wheel or Cargo+maturin is available (non-fatal)."""
+    try:
+        wheel_dir = root / 'wheels'
+        if wheel_dir.is_dir():
+            wheels = sorted(wheel_dir.glob('placer_core-*.whl'), reverse=True)
+            if wheels:
+                res = subprocess.run([str(python), '-m', 'pip', 'install', '--no-deps', str(wheels[0])],
+                                     cwd=root, check=False, stdout=sys.stderr)
+                return res.returncode == 0
+        cargo_toml = root / 'crates' / 'placer-core' / 'Cargo.toml'
+        if cargo_toml.is_file() and _safe_which('cargo'):
+            maturin = _safe_which('maturin')
+            if maturin:
+                env = dict(os.environ, VIRTUAL_ENV=str(Path(python).resolve().parents[1]))
+                res = subprocess.run([maturin, 'develop', '--release', '-m', str(cargo_toml)],
+                                     cwd=root, env=env, check=False, stdout=sys.stderr)
+                return res.returncode == 0
+    except OSError:
+        return False
+    return False
 
 
 def data_directory(explicit=None):
@@ -97,7 +128,10 @@ def probe_python(python):
     return info
 
 
-def validate_template(template):
+SUPPORTED_BACKENDS = ('altium', 'kicad')
+
+
+def validate_template(template, *, allowed_backends=('altium',)):
     backends = template.get('backends')
     if not isinstance(backends, dict) or set(backends) != {'eda', 'libraries'}:
         raise ValueError('Electronics AI requires exactly eda and libraries backends')
@@ -121,17 +155,20 @@ def validate_template(template):
         for key in ('timeout_seconds', 'startup_timeout_seconds'):
             if key in spec and (isinstance(spec[key], bool) or not isinstance(spec[key], (float, int)) or not 0 < spec[key] <= 86400):
                 raise ValueError(f'{name} invalid {key}')
+    allowed_set = set(allowed_backends)
+    err_msg = ('This plugin requires the Altium backend' if allowed_set == {'altium'}
+               else f"Unsupported EDA backend; expected one of {sorted(allowed_set)}")
     for name, filenames in (('eda', {'eda_stdio.py'}),):
         args = backends[name]['args']
         if not args or Path(args[0]).name not in filenames:
             raise ValueError(f'{name}: the coordinated eda_stdio.py wrapper is required')
-        if backends[name].get('env', {}).get('EDA_AGENT_BACKEND', 'altium') != 'altium':
-            raise ValueError('This plugin requires the Altium backend')
+        if backends[name].get('env', {}).get('EDA_AGENT_BACKEND', 'altium') not in allowed_set:
+            raise ValueError(err_msg)
         for index, argument in enumerate(args):
-            if argument.startswith('--backend=') and argument != '--backend=altium':
-                raise ValueError('This plugin requires the Altium backend')
-            if argument == '--backend' and (index + 1 == len(args) or args[index + 1] != 'altium'):
-                raise ValueError('This plugin requires the Altium backend')
+            if argument.startswith('--backend=') and argument.split('=', 1)[1] not in allowed_set:
+                raise ValueError(err_msg)
+            if argument == '--backend' and (index + 1 == len(args) or args[index + 1] not in allowed_set):
+                raise ValueError(err_msg)
     env = backends['eda'].get('env', {})
     for key in ('ELECTRONICS_AI_RUNTIME', 'EDA_AGENT_WORKSPACE'):
         if not isinstance(env.get(key), str) or not Path(env[key]).is_absolute():
@@ -235,29 +272,62 @@ def checked_state(data):
     return state, template
 
 
+def _allowed_backends_for_state(state: dict) -> tuple[str, ...]:
+    return ('altium', 'kicad') if state.get('backend') == 'kicad' else ('altium',)
+
+
+def doctor_placer(plugin_root=ROOT, *, home=None, probe: bool = True) -> dict:
+    """Read-only diagnostic of KiCad placer prerequisites and Claude Code skills sync."""
+    src_dir = Path(plugin_root).resolve() / 'eda-agent' / 'src'
+    if src_dir.is_dir() and str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
+    report: dict = {}
+    try:
+        from eda_agent.placer.toolchain import readiness_report
+        report = readiness_report(probe=probe)
+    except Exception as exc:
+        report = {'overall': 'unknown', 'ready_for_routing': False, 'checks': {}, 'remediation': [str(exc)]}
+    skills_dir = Path(home or Path.home()) / '.claude' / 'skills'
+    synced = 0
+    if skills_dir.is_dir():
+        for child in skills_dir.iterdir():
+            if child.is_dir() and (child / '.electronics-ai-managed.json').is_file():
+                synced += 1
+    bundled_root = Path(plugin_root).resolve() / 'skills'
+    bundled = sum(1 for c in bundled_root.iterdir() if c.is_dir() and (c / 'SKILL.md').is_file()) if bundled_root.is_dir() else 0
+    report['claude_skills'] = {'synced': synced, 'bundled': bundled, 'target_root': str(skills_dir)}
+    return report
+
+
 def doctor(data, plugin_root=ROOT, probe=True):
     output = {'configured': False, 'ready': False, 'data_directory': str(data),
               'platform': sys.platform, 'native_editor_probed': False,
               'altium_is_separate_prerequisite': True, 'issues': []}
     try:
         state, template = checked_state(data)
+        backend = state.get('backend', 'altium')
         output['configured'] = True
-        library_settings = validate_template(template)
+        output['backend'] = backend
+        library_settings = validate_template(template, allowed_backends=_allowed_backends_for_state(state))
         resolved = remap_template(template, plugin_root)
         output['backends'] = {name: {'enabled': spec.get('enabled', True),
                                      'executable_exists': Path(spec['command']).is_file()}
                               for name, spec in resolved['backends'].items()}
-        output['altium_executable_exists'] = Path(state['altium_exe']).is_file()
-        if not output['altium_executable_exists']:
-            output['issues'].append('The configured Altium executable is missing')
+        if backend == 'altium':
+            output['altium_executable_exists'] = Path(state['altium_exe']).is_file()
+            if not output['altium_executable_exists']:
+                output['issues'].append('The configured Altium executable is missing')
+            if sys.platform != 'win32':
+                output['issues'].append('Native Altium automation requires Windows')
+        else:
+            output['altium_is_separate_prerequisite'] = False
         cloud = Path(state['cloud_cache'])
         output['cloud_cache_allowed'] = any(cloud.resolve().is_relative_to(Path(path).resolve()) for path in library_settings['allowed_paths'])
         if not output['cloud_cache_allowed']:
             output['issues'].append('Cloud cache is outside the library worker allowlist')
         if probe:
             output['python_runtime'] = probe_python(state['python'])
-        if sys.platform != 'win32':
-            output['issues'].append('Native Altium automation requires Windows')
+        output['placer'] = doctor_placer(plugin_root, probe=probe)
         output['ready'] = not output['issues']
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         output['issues'].append(str(error))
@@ -300,7 +370,7 @@ def probe_backend_initialization(manifest, *, timeout_seconds=30, plugin_root=RO
 
 def launch_configuration(data, plugin_root=ROOT):
     state, template = checked_state(data)
-    validate_template(template)
+    validate_template(template, allowed_backends=_allowed_backends_for_state(state))
     resolved = remap_template(template, plugin_root)
     encoded = json.dumps(resolved, sort_keys=True, indent=2).encode()
     digest = hashlib.sha256(encoded).hexdigest()
@@ -311,6 +381,61 @@ def launch_configuration(data, plugin_root=ROOT):
     else:
         atomic_json(manifest, resolved)
     return state, manifest
+
+
+def set_backend(data, backend: str, plugin_root=ROOT, *, altium_exe: Path | None = None) -> dict:
+    """Switch the configured EDA backend cleanly between 'altium' and 'kicad'."""
+    if backend not in SUPPORTED_BACKENDS:
+        raise ValueError(f"Unsupported backend {backend!r}; choose from {SUPPORTED_BACKENDS}")
+    state, template = checked_state(data)
+    eda_env = template['backends']['eda'].setdefault('env', {})
+    eda_env['EDA_AGENT_BACKEND'] = backend
+    state['backend'] = backend
+    if backend == 'altium':
+        exe = Path(altium_exe) if altium_exe else (Path(state['altium_exe']) if state.get('altium_exe') else None)
+        if exe is None or not exe.is_file():
+            raise ValueError('Switching to altium backend requires an existing --altium-exe')
+        state['altium_exe'] = str(exe.resolve())
+        eda_env['ALTIUM_EXE'] = str(exe.resolve())
+    validate_template(template, allowed_backends=_allowed_backends_for_state(state))
+    persist(data, state, template)
+    return doctor(data, plugin_root, probe=False)
+
+
+def setup_kicad(data, plugin_root=ROOT, *, python: Path | None = None,
+                runtime_dir: Path | None = None, workspace: Path | None = None, probe=True) -> dict:
+    """Configure Electronics AI for KiCad without requiring Altium Designer."""
+    root = Path(plugin_root).resolve()
+    py_exe = existing_file(python or Path(sys.executable), 'Python runtime')
+    runtime = Path(runtime_dir or Path(os.environ.get('LOCALAPPDATA', Path.home() / '.local/share')) / 'ElectronicsAI').resolve()
+    work = Path(workspace or (runtime / 'workspace')).resolve()
+    validate_workspace(runtime, work)
+    cloud = (Path(data) / 'cloud-libraries').resolve()
+    cloud.mkdir(parents=True, exist_ok=True)
+    library_config = Path(data) / 'libraries.json'
+    library_settings = read_object(library_config) if library_config.is_file() else {'allowed_paths': []}
+    library_settings['allowed_paths'] = list(dict.fromkeys(library_settings.get('allowed_paths', []) + [str(cloud)]))
+    atomic_json(library_config, library_settings)
+    if probe:
+        probe_python(py_exe)
+    common = {
+        'ELECTRONICS_AI_RUNTIME': str(runtime),
+        'EDA_AGENT_WORKSPACE': str(work),
+        'EDA_AGENT_NO_DASHBOARD': '1',
+        'EDA_AGENT_BACKEND': 'kicad',
+    }
+    template = {'backends': {
+        'eda': {'command': str(py_exe), 'args': [str(root / 'eda_stdio.py'), '--toolset', 'full', '--no-dashboard'],
+                'env': common, 'timeout_seconds': 900},
+        'libraries': {'command': str(py_exe), 'args': [str(root / 'suite_libraries_native.py'), str(library_config)],
+                      'timeout_seconds': 180},
+    }}
+    state = {'schema': STATE_SCHEMA, 'python': str(py_exe), 'cloud_cache': str(cloud),
+             'backend': 'kicad', 'mode': 'kicad',
+             'configured_at_utc': datetime.now(timezone.utc).isoformat()}
+    validate_template(template, allowed_backends=('altium', 'kicad'))
+    persist(Path(data), state, template)
+    return doctor(Path(data), root, probe=probe)
 
 
 def bootstrap(args, data, plugin_root=ROOT):
@@ -412,6 +537,13 @@ def main(argv=None):
     fresh.add_argument('--library-dir', type=Path, action='append', default=[])
     fresh.add_argument('--runtime-dir', type=Path)
     fresh.add_argument('--workspace', type=Path)
+    kicad_cmd = sub.add_parser('setup-kicad', help='Configure Electronics AI for KiCad without requiring Altium')
+    kicad_cmd.add_argument('--python', type=Path)
+    kicad_cmd.add_argument('--runtime-dir', type=Path)
+    kicad_cmd.add_argument('--workspace', type=Path)
+    backend_cmd = sub.add_parser('set-backend', help='Switch the configured EDA backend between altium and kicad')
+    backend_cmd.add_argument('--backend', choices=SUPPORTED_BACKENDS, required=True)
+    backend_cmd.add_argument('--altium-exe', type=Path)
     sub.add_parser('serve')
     clients = sub.add_parser('configure-clients')
     clients.add_argument('--apply', action='store_true')
@@ -421,6 +553,11 @@ def main(argv=None):
     try:
         if args.operation == 'bootstrap':
             output = bootstrap(args, data, args.plugin_root)
+        elif args.operation == 'setup-kicad':
+            output = setup_kicad(data, args.plugin_root, python=args.python,
+                                 runtime_dir=args.runtime_dir, workspace=args.workspace)
+        elif args.operation == 'set-backend':
+            output = set_backend(data, args.backend, args.plugin_root, altium_exe=args.altium_exe)
         elif args.operation == 'doctor':
             output = doctor(data, args.plugin_root)
             if args.probe_backends and output['ready']:
@@ -446,14 +583,14 @@ def main(argv=None):
                                         '--toolset', 'minimal', '--backend-config', str(manifest)],
                                        cwd=args.plugin_root, env=env, check=False)
             return completed.returncode
-        if args.client and args.operation == 'bootstrap':
+        if args.client and args.operation in {'bootstrap', 'setup-kicad'}:
             if output.get('ready', output.get('configured', False)):
                 sys.path.insert(0, str(args.plugin_root))
                 from configure_suite import configure_clients
                 state, _ = checked_state(data)
                 output['client_configuration'] = configure_clients(args.client, args.plugin_root, state['python'], data, apply=True)
         print(json.dumps(output, indent=2))
-        return 1 if args.operation in {'doctor', 'bootstrap'} and not output['ready'] else 0
+        return 1 if args.operation in {'doctor', 'bootstrap', 'setup-kicad'} and not output['ready'] else 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print('Electronics AI setup: ' + str(error), file=sys.stderr)
         return 2

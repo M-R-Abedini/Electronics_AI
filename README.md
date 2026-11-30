@@ -90,11 +90,37 @@ py -3.12 -m venv .venv
 # Review the configuration plan, then repeat with --apply.
 ```
 
-Use `--client` and optional `--config` for the intended client only. The Codex
-plugin installs MCP plus skills; a standalone registration supplies MCP tools.
+Use `--client` and optional `--config` for the intended client only. When
+configuring `claude-code` (or `all`), `configure-clients --apply` registers the
+MCP server in `~/.claude.json` **and** automatically syncs all bundled skills
+into `~/.claude/skills/` (leaving unrelated user-authored skills untouched).
 Keep the configured modern native runtime/workspace identity during subsequent
 updates and do not clear ownership markers to force setup. See [desktop and
 client setup](docs/INSTALLER.md).
+
+### KiCad-first setup (Claude Code, Codex, and Antigravity — no Altium required)
+
+To run the KiCad 10 placer, wire-first schematic generator, and all bundled
+KiCad/circuit-design skills without Altium Designer:
+
+```powershell
+# 1. Configure KiCad backend and register MCP + skills for Claude Code (or codex / all)
+pixi run python scripts/plugin_runtime.py --client claude-code setup-kicad
+
+# 2. Switch between KiCad and Altium backends at any time
+pixi run python scripts/plugin_runtime.py set-backend --backend kicad
+
+# 3. Verify KiCad 10, Freerouting 2.5.0, Java, Rust placer_core, and Claude skills
+pixi run python scripts/plugin_runtime.py doctor
+```
+
+Freerouting (`freerouting-2.5.0.jar`, SHA-256 verified) and Java (JDK 21+ / OpenJDK 25)
+are auto-discovered across `ELECTRONICS_AI_FREEROUTING_JAR` / `ELECTRONICS_AI_JAVA`,
+`.runtime/tools/freerouting/`, `~/.electronics_ai/tools/freerouting/`,
+`%LOCALAPPDATA%/Electronics_AI/tools/freerouting/`, `JAVA_HOME`, `CONDA_PREFIX`, and
+standard JDK directories — so Claude Code, Codex, and Antigravity share one setup with
+zero per-client environment hacks. Optional Rust acceleration builds via
+`maturin develop --release -m crates/placer-core/Cargo.toml`.
 
 The default `--toolset minimal` exposes `suite_catalog`, `suite_invoke` and
 `suite_status`. Discover exact schemas through
