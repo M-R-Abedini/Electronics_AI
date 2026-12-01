@@ -396,6 +396,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 heal_mask_bridges: bool = True, allow_router_microvias: bool = False,
                 reroute_after_sanitize: bool = True, prune_dangling: bool = True,
                 inject_gnd_return_vias: bool = True, restrict_hv_power_outer: bool = True,
+                fast_net_layer_lock: str = "auto", closed_loop_repair: str = "auto",
                 postprocess=None) -> dict:
     """Route-check ``board``.  ``reference_board`` is the original input whose DRC
     findings count as pre-existing (architecture 8.1.3); it defaults to ``board``
@@ -509,7 +510,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     text = dsn.restore_wiring_precision(text, ir)
     text, stacked_vias_merged = dsn.merge_stacked_fixed_vias(text, ordered_layer_names)
     text, vippo_attached = dsn.enable_vippo_attach(text, layer_count=len(ir.copper_layers))
-    text, fast_layer_nets = dsn.restrict_fast_net_layers(text, ir, intent)
+    text, fast_layer_nets = dsn.restrict_fast_net_layers(text, ir, intent, mode=fast_net_layer_lock)
     power_outer_nets: list[str] = []
     mains_width_nets: list[str] = []
     if restrict_hv_power_outer:

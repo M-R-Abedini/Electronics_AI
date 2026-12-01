@@ -59,10 +59,75 @@ NEAR_SATURATION_UTIL = 0.85  # trigger mild cell inflation on hotspots >= 85% ut
 PARALLEL_MIN_MOVABLE = 15  # skip Windows process-spawn overhead on tiny boards
 PARALLEL_MAX_WORKERS = 5  # run up to 5 floorplan variants in 1 parallel wave on multi-core CPUs
 
+DEFAULT_STRATEGY: dict = {
+    "placement_mode": "best",
+    "regularity_weight": None,
+    "crossing_weight": None,
+    "restarts": None,
+    "soft_overlap_phase": True,
+    "s6a_mains_highways": True,
+    "s6a_power_first": False,
+    "s6a_escape_signals": False,
+    "s6a_microvia": "auto",
+    "hv_outer_only": "auto",
+    "fast_net_layer_lock": "auto",
+    "closed_loop_repair": "auto",
+    "stackup_policy": "locked",
+    "compact_outline": False,
+    "center_on_sheet": False,
+}
+
+
+def normalize_strategy(strategy: dict | None) -> dict:
+    """Validate and normalize a Bounded Freedom strategy dictionary."""
+    out = dict(DEFAULT_STRATEGY)
+    if not strategy:
+        return out
+    if not isinstance(strategy, dict):
+        raise ValueError("strategy must be a dictionary")
+    unknown = sorted(set(strategy) - set(DEFAULT_STRATEGY))
+    if unknown:
+        raise ValueError(f"unsupported strategy key(s): {unknown}")
+    out.update(strategy)
+    if out["placement_mode"] == "sa":
+        out["placement_mode"] = "sa_only"
+    if out["placement_mode"] not in ("best", "analytical", "sa_only"):
+        raise ValueError(f"unsupported strategy.placement_mode: {out['placement_mode']!r}")
+    if out["regularity_weight"] is not None:
+        rw = float(out["regularity_weight"])
+        if not (0.0 <= rw <= 20.0):
+            raise ValueError("strategy.regularity_weight must be between 0.0 and 20.0")
+        out["regularity_weight"] = rw
+    if out["crossing_weight"] is not None:
+        cw = float(out["crossing_weight"])
+        if not (0.0 <= cw <= 25.0):
+            raise ValueError("strategy.crossing_weight must be between 0.0 and 25.0")
+        out["crossing_weight"] = cw
+    if out["restarts"] is not None:
+        rs = int(out["restarts"])
+        if not (1 <= rs <= 8):
+            raise ValueError("strategy.restarts must be between 1 and 8")
+        out["restarts"] = rs
+    if out["s6a_microvia"] not in ("auto", "on", "off"):
+        raise ValueError(f"unsupported strategy.s6a_microvia: {out['s6a_microvia']!r}")
+    if out["hv_outer_only"] not in ("auto", "on", "off"):
+        raise ValueError(f"unsupported strategy.hv_outer_only: {out['hv_outer_only']!r}")
+    if out["fast_net_layer_lock"] not in ("auto", "strict", "off"):
+        raise ValueError(f"unsupported strategy.fast_net_layer_lock: {out['fast_net_layer_lock']!r}")
+    if out["closed_loop_repair"] not in ("auto", "off"):
+        raise ValueError(f"unsupported strategy.closed_loop_repair: {out['closed_loop_repair']!r}")
+    if out["stackup_policy"] not in ("locked", "propose"):
+        raise ValueError(f"unsupported strategy.stackup_policy: {out['stackup_policy']!r}")
+    for bkey in ("soft_overlap_phase", "s6a_mains_highways", "s6a_power_first",
+                 "s6a_escape_signals", "compact_outline", "center_on_sheet"):
+        out[bkey] = bool(out[bkey])
+    return out
+
 
 def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | None = None,
                floorplan: bool = False, reserve: bool = False, rigid_blocks: bool = False,
-               budget_divisor: int = 1, _allow_domain_split: bool = True) -> tuple:
+               budget_divisor: int = 1, w_reg: float | None = None, w_cross_override: float | None = None,
+               soft_overlap_phase: bool = True, _allow_domain_split: bool = True) -> tuple:
     """S1 to S5 on the IR with one global stage; returns (placed board, stage report)."""
     t0 = time.monotonic()
     timings: dict[str, float] = {}
@@ -144,8 +209,12 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
         s3_info["block_seeded_parts"] = seeded
     timings["s3"] = round(time.monotonic() - t, 2)
     diag = problem.board_diag(pb)
-    w_cross = W_CROSS * max(1.0, min(2.5, diag / 90.0))
-    core = problem.rust_problem(solver_pb, w_cross=w_cross)
+    w_cross = (
+        float(w_cross_override)
+        if w_cross_override is not None
+        else W_CROSS * max(1.0, min(2.5, diag / 90.0))
+    )
+    core = problem.rust_problem(solver_pb, w_cross=w_cross, w_reg=w_reg)
     core.set_positions([pose if not part[5] else (part[7], part[8], part[9]) for pose, part in zip(start, solver_pb.parts,
                                                                                                 strict=True)])
     t = time.monotonic()
@@ -531,7 +600,9 @@ def _resolve_silk_graphic_overlaps(placed, pb, solver_pb, core, retained, macros
 
 
 def _solve(board, *, side_policy: str, mode: str, seed: int, intent: dict | None, floorplan: bool,
-           reserve: bool = False, rigid_blocks: bool = False, budget_divisor: int = 1) -> tuple:
+           reserve: bool = False, rigid_blocks: bool = False, budget_divisor: int = 1,
+           w_reg: float | None = None, w_cross_override: float | None = None,
+           soft_overlap_phase: bool = True) -> tuple:
     """S1 to S5.  ``best`` (default) runs both global stages and keeps the legal result of lower cost.
 
     DG-F1 evidence: the analytical start won on ecc83 and pic_programmer, the
@@ -540,11 +611,14 @@ def _solve(board, *, side_policy: str, mode: str, seed: int, intent: dict | None
     """
     if mode != "best":
         return _solve_one(board, side_policy=side_policy, mode=mode, seed=seed, intent=intent,
-                          floorplan=floorplan, reserve=reserve, rigid_blocks=rigid_blocks, budget_divisor=budget_divisor)
+                          floorplan=floorplan, reserve=reserve, rigid_blocks=rigid_blocks,
+                          budget_divisor=budget_divisor, w_reg=w_reg,
+                          w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase)
     t0 = time.monotonic()
     results = [(m, *_solve_one(board, side_policy=side_policy, mode=m, seed=seed, intent=intent,
                                floorplan=floorplan, reserve=reserve, rigid_blocks=rigid_blocks,
-                               budget_divisor=budget_divisor))
+                               budget_divisor=budget_divisor, w_reg=w_reg,
+                               w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase))
                for m in MODES]
 
     def rank(item):
@@ -586,7 +660,8 @@ _ORIGINAL_SOLVE = _solve
 
 def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int = 0,
           intent: dict | None = None, floorplan: bool = False, parallel: bool = True,
-          restarts: int | None = None) -> tuple:
+          restarts: int | None = None, w_reg: float | None = None,
+          w_cross_override: float | None = None, soft_overlap_phase: bool = True) -> tuple:
     """Place the board, comparing independent floorplan candidates when requested."""
     t0 = time.monotonic()
     original = board
@@ -619,6 +694,12 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
     else:
         divisor = 1
     budget = {"budget_divisor": divisor}
+    if w_reg is not None:
+        budget["w_reg"] = w_reg
+    if w_cross_override is not None:
+        budget["w_cross_override"] = w_cross_override
+    if not soft_overlap_phase:
+        budget["soft_overlap_phase"] = False
 
     def blocked_exits(escape_audit):
         return {(r["ref"], r["pin"], r["net"]) for r in escape_audit.get("blocked", [])}
@@ -1117,11 +1198,18 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
                 cluster_refs: list[str] | None = None, s6a: bool = True,
                 preserve_routing: str = "none", silkscreen_policy: str = "assembly_only",
                 fab_profile: str = "ipc_standard", keep_placement: bool = False,
-                restarts: int | None = None, monotonic: bool = False) -> dict:
+                restarts: int | None = None, monotonic: bool = False,
+                strategy: dict | None = None) -> dict:
     """Inputs that decide the output (P7): the board, the intent (file or netlist draft), the seed, the config."""
     from .. import silkscreen as silk_mod
     from ..intent.resolve import resolve
     from ..intent.resolve import side_policy as policy_of
+
+    eff_strategy = normalize_strategy(strategy)
+    if strategy and "placement_mode" in strategy:
+        mode = eff_strategy["placement_mode"]
+    if restarts is None and eff_strategy["restarts"] is not None:
+        restarts = eff_strategy["restarts"]
 
     if preserve_routing not in ("none", "outside_cluster"):
         raise ValueError(f"unsupported preserve_routing mode: {preserve_routing!r}")
@@ -1189,6 +1277,12 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
         }
         if restarts is not None:
             solve_kwargs["restarts"] = restarts
+        if eff_strategy["regularity_weight"] is not None:
+            solve_kwargs["w_reg"] = eff_strategy["regularity_weight"]
+        if eff_strategy["crossing_weight"] is not None:
+            solve_kwargs["w_cross_override"] = eff_strategy["crossing_weight"]
+        if not eff_strategy["soft_overlap_phase"]:
+            solve_kwargs["soft_overlap_phase"] = False
         placed, info = solve(board, **solve_kwargs)
         if monotonic and cold is None and cluster_refs is None and intent:
             ref_fixed = set(info["fixed"])
@@ -1342,11 +1436,21 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
             if eco_preserve:
                 route_input = lock_routing_copy(artifact, root / f"{board.name}.eco_locked.kicad_pcb")
             elif s6a:
-                stage = s6a_mod.apply_to_board(artifact, intent, root / "s6a")
+                stage = s6a_mod.apply_to_board(
+                    artifact,
+                    intent,
+                    root / "s6a",
+                    escape_signals=eff_strategy["s6a_escape_signals"],
+                    microvia=eff_strategy["s6a_microvia"],
+                    power_first=eff_strategy["s6a_power_first"],
+                )
                 if stage["applied"] and stage["s6a_board"]:
                     route_input = Path(stage["s6a_board"])
             result = route_check(route_input, out_dir=root / "route", reference_board=src,
                                  router_timeout_s=router_timeout_s, intent=intent,
+                                 restrict_hv_power_outer=(eff_strategy["hv_outer_only"] != "off"),
+                                 fast_net_layer_lock=eff_strategy["fast_net_layer_lock"],
+                                 closed_loop_repair=eff_strategy["closed_loop_repair"],
                                  **({"postprocess": finish_legend} if reviewer and silkscreen_policy != "off" else {}))
             routed_path = Path(result["artifacts"]["routed_board"])
             if reviewer is None and silkscreen_policy != "off":
@@ -1409,6 +1513,19 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
         artifacts["s6a_board"] = s6a_summary["s6a_board"]
     if routed and reviewer:
         artifacts["routed_board"] = routed["artifacts"]["routed_board"]
+    sheet_centering_info = None
+    if eff_strategy["center_on_sheet"] and reference.source.get("eda") == "kicad":
+        from ..io.kicad import center_board_on_sheet
+        from ..route import drc as _drc_mod
+
+        center_target = Path(artifacts.get("routed_board") or out_board)
+        sheet_centering_info = center_board_on_sheet(center_target, center_target)
+        post_drc = _drc_mod.run(center_target, run_dir / "post_center.drc.json")
+        sheet_centering_info["post_center_drc_errors"] = sum(
+            1 for v in post_drc.get("violations", []) if v.get("severity") == "error"
+        )
+        sheet_centering_info["post_center_unconnected"] = len(post_drc.get("unconnected_items", []))
+        info["sheet_centering"] = sheet_centering_info
     rep = run_report.build(
         kind="place_cluster" if cluster_refs is not None else "place_board",
         inputs={"board": board.source, "intent": intent_info, **({"board_artifact": source_identity} if source_identity else {})},
@@ -1416,7 +1533,8 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
                 "sa_moves_per_part": SA_MOVES_PER_PART, "floorplan": floorplan, "cluster_refs": cluster_refs,
                 "s6a": s6a, "preserve_routing": preserve_routing, "keep_placement": keep_placement,
                 "router_timeout_s": router_timeout_s,
-                "silkscreen_policy": silkscreen_policy, "fab_profile": fab_profile},
+                "silkscreen_policy": silkscreen_policy, "fab_profile": fab_profile,
+                "strategy": eff_strategy},
         stages={"place": info, "s6a": s6a_summary,
                 "route_check": {"run_report": str(route_root / "route" / "run_report.json")} if routed else None},
         metrics={**evaluation["metrics"], "pro_score": evaluation["pro_score"], "fanout_escape": info["floorplan"]["escape"],

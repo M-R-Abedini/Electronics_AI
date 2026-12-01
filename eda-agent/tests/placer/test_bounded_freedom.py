@@ -311,3 +311,102 @@ def test_g4_fail_fast_validation_and_problem_dsn_integration():
     assert applied == ["SIG1"]
     assert "(use_layer F.Cu)" in out_dsn
     assert "(width 350)" in out_dsn
+
+
+def test_g5_batch_refine_strategy_and_safe_eco_guards(tmp_path, monkeypatch):
+    import json
+    import pytest
+    from eda_agent.placer import mcp, refine
+    from eda_agent.placer.place import pipeline
+
+    # 1. Strategy normalization & strict range checks
+    st = pipeline.normalize_strategy({"placement_mode": "sa", "regularity_weight": 4.5, "restarts": 3})
+    assert st["placement_mode"] == "sa_only"
+    assert st["regularity_weight"] == 4.5
+    assert st["center_on_sheet"] is False
+    assert st["fast_net_layer_lock"] == "auto"
+    assert st["closed_loop_repair"] == "auto"
+    with pytest.raises(ValueError, match="unsupported strategy"):
+        pipeline.normalize_strategy({"bogus": 1})
+    with pytest.raises(ValueError, match="regularity_weight"):
+        pipeline.normalize_strategy({"regularity_weight": 99.0})
+
+    # 2. _baseline_cache_key distinguishes different strategies
+    f1 = tmp_path / "b.kicad_pcb"
+    f1.write_text("(kicad_pcb)\n", encoding="utf-8")
+    k1 = refine._baseline_cache_key(f1, f1, 60, strategy={"hv_outer_only": "auto"})
+    k2 = refine._baseline_cache_key(f1, f1, 60, strategy={"hv_outer_only": "off"})
+    assert k1 != k2
+
+    # 3. place_cluster(route=True) requires preserve_routing='outside_cluster'
+    svc = mcp.PlacerService(data_dir=tmp_path)
+    with pytest.raises(ValueError, match="outside_cluster"):
+        svc.place_cluster(str(f1), ["R1"], route=True, preserve_routing="none")
+
+    # 4. Batch refine: atomic rejection on duplicate ref, protected ref, depth=12, and preview on step=10mm
+    b, intent = _make_board_and_base_intent()
+    b.source = {"path": str(f1), "sha256": refine.sha256_file(f1), "eda": "synthetic"}
+    intent["board"]["sha256"] = b.source["sha256"]
+    intent_file = tmp_path / "intent.json"
+    model.dump(intent, intent_file)
+    rep_file = tmp_path / "run_report.json"
+
+    def _write_rep(round_num: int):
+        rep_file.write_text(json.dumps({
+            "inputs": {
+                "board": {"path": str(f1), "sha256": b.source["sha256"]},
+                "intent": {"path": str(intent_file), "sha256": model.intent_hash(intent)},
+            },
+            "config": {"side_policy": "expert"},
+            "stages": {"place": {"fixed": {"J1": "edge"}, "mechanical_anchors": []}},
+            "artifacts": {"placed_board": str(f1)},
+            "refinement_round": round_num,
+        }), encoding="utf-8")
+
+    monkeypatch.setattr(refine, "read_board", lambda _p, **_kw: b.copy())
+
+    # Depth 11 is allowed in preview with 2-part atomic batch & step_mm=8.0
+    _write_rep(11)
+    prev = refine.refine(
+        str(rep_file),
+        out_root=tmp_path / "out",
+        changes=[
+            {"ref": "D1", "toward_ref": "U1", "step_mm": 8.0, "confidence": 0.9},
+            {"ref": "R1", "rotation_deg": 90, "confidence": 0.9},
+        ],
+        preview=True,
+    )
+    assert prev["status"] == "preview"
+    assert len(prev["changes"]) == 2
+
+    # Depth 12 must be rejected
+    _write_rep(12)
+    with pytest.raises(ValueError, match="12 refinement rounds"):
+        refine.refine(str(rep_file), {"ref": "R1", "rotation_deg": 90, "confidence": 0.9}, tmp_path / "out", preview=True)
+
+    # Duplicate ref in batch must fail fast
+    _write_rep(0)
+    with pytest.raises(ValueError, match="duplicate footprint"):
+        refine.refine(
+            str(rep_file),
+            out_root=tmp_path / "out",
+            changes=[
+                {"ref": "R1", "rotation_deg": 90, "confidence": 0.9},
+                {"ref": "R1", "rotation_deg": 180, "confidence": 0.9},
+            ],
+            preview=True,
+        )
+
+    # Protected ref in batch rejects the ENTIRE batch atomically
+    rej = refine.refine(
+        str(rep_file),
+        out_root=tmp_path / "out",
+        changes=[
+            {"ref": "R1", "rotation_deg": 90, "confidence": 0.9},
+            {"ref": "J1", "rotation_deg": 90, "confidence": 0.9},
+        ],
+        preview=True,
+    )
+    assert rej["status"] == "rejected"
+    assert "J1" in rej["reason"]
+
