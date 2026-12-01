@@ -223,7 +223,9 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
     core = problem.rust_problem(solver_pb, w_cross=w_cross, w_reg=w_reg)
     core.set_positions([pose if not part[5] else (part[7], part[8], part[9]) for pose, part in zip(start, solver_pb.parts,
                                                                                                 strict=True)])
-    # Phase-1 Soft-Overlap Tunneling SA (for dense/medium boards): untangle topology BEFORE strict legalization.
+    # Phase-1 Soft-Overlap Tunneling SA: untangles dense starts BEFORE strict legalization, with a
+    # strict pre-tunnel fallback so legalization can never regress on ultra-dense boards.
+    pre_tunnel_poses = core.positions()
     soft_tunnel_stats = None
     if soft_overlap_phase and movable >= 8 and hasattr(core, "anneal_soft_tunnel"):
         tunnel_iters = min(60_000, max(12_000, 600 * movable)) // budget_divisor
@@ -244,6 +246,21 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
             # On large boards, keep successful coarse poses and use a finer step when only a few parts remain.
             step = max(LEGALIZE_STEP_MM, 0.4) if len(failed) <= 8 else retry_step
         failed = core.legalize(step, diag, sorted(set(failed)))
+    if failed and soft_tunnel_stats is not None:
+        # Strict zero-regression fallback: if soft tunneling could not fully legalize, try pre-tunnel start.
+        tunnel_poses = core.positions()
+        tunnel_failed = list(failed)
+        core.set_positions(pre_tunnel_poses)
+        fb_failed = core.legalize(legalize_step, diag, priority)
+        if fb_failed:
+            core.set_positions(pre_tunnel_poses)
+            fb_failed = core.legalize(retry_step, diag, sorted(set(fb_failed)))
+        if len(fb_failed) < len(tunnel_failed):
+            failed = fb_failed
+            soft_tunnel_stats["fallback_used"] = 1.0
+        else:
+            core.set_positions(tunnel_poses)
+            failed = tunnel_failed
     after_legalize = core.cost()
     timings["s4"] = round(time.monotonic() - t, 2)
     t = time.monotonic()
