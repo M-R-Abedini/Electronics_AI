@@ -403,6 +403,7 @@ def diagnose(
              "offset": page_offset,
              "reported_findings": len(page),
              "suggested_actions": suggested_actions,
+             "utilization": metrics.board_utilization(board),
              "silkscreen": silk_audit,
              "route": {"status": ("settled" if settled else "inconclusive") if stop else "not_run",
                        "stop": stop, "unrouted": unrouted, "localized_open_links": localized,

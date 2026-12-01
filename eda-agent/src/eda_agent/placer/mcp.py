@@ -24,6 +24,7 @@ from typing import Any
 from mcp import types
 
 from . import report as run_report
+from .eval import metrics
 from .eval.score import evaluate
 from .io.kicad import read_board
 from .ir import Board
@@ -206,6 +207,7 @@ def _inspect_summary(board: Board) -> dict:
         "fixed_parts": sorted(board.fixed_refs()),
         "copper_layers": [cl.name for cl in board.copper_layers],
         "board_area_mm2": board.board_area_mm2,
+        "utilization": metrics.board_utilization(board),
         "outline_valid": board.outline_valid,
         "schematic_hierarchy": {"sheets": sheets, "sheet_count": len(sheets), "multi_unit_ics": multi_unit_ics},
         "bga_packages": bga_packages,
@@ -735,7 +737,8 @@ class PlacerService:
                         "lint": ({k: lint[k] for k in ("score", "critical_errors", "warnings", "has_copper")}
                                  if lint else None),
                         "critical_loops": evaluation["metrics"]["critical_loops"],
-                        "regularity": evaluation["metrics"]["regularity"]},
+                        "regularity": evaluation["metrics"]["regularity"],
+                        "utilization": evaluation["metrics"].get("utilization")},
             "pro_score": evaluation["pro_score"],
             "silkscreen": silk_mod.audit_board(routed_board if routed_board is not None else board),
             "route": ({k: routed["metrics"][k] for k in ("coverage", "unrouted", "vias", "track_length_mm",

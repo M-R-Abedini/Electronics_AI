@@ -68,6 +68,61 @@ ACTIVE_ROLES = ("ic", "converter_ic", "linear_regulator", "power_switch")
 CRITICAL_PASSIVE_TAP_ROLES = ("regulator_input_cap", "regulator_output_cap", "bulk_cap", "crystal_load_cap", "esd")
 
 
+def _orthogonalize_square_pth_exits(board: Board, tracks: list[dict]) -> list[dict]:
+    """Replace diagonal exits from square/rectangular PTH pads (e.g. Pin 1) with orthogonal L-bends.
+
+    A 45-deg track leaving a square PTH pad increases corner-to-neighbor copper proximity and can
+    violate tight pad-to-track clearance rules. Splitting into two orthogonal segments (picking
+    whichever elbow stays farther from foreign pads) preserves connectivity with zero extra vias.
+    """
+    sq_pads: dict[tuple[str, float, float], tuple[float, float, str]] = {}
+    foreign_pts_by_net: list[tuple[str, float, float]] = []
+    for fp in board.footprints:
+        for pad in fp.pads:
+            wx, wy = fp.pad_world(pad)
+            px, py = round(wx, 4), round(wy, 4)
+            foreign_pts_by_net.append((pad.net or "", px, py))
+            if pad.kind == "thru_hole" and pad.shape in ("rect", "roundrect"):
+                sq_pads[(pad.net or "", px, py)] = (px, py, pad.net or "")
+    if not sq_pads:
+        return tracks
+
+    def _min_foreign_dist2(net: str, mx: float, my: float) -> float:
+        best = 1e18
+        for pnet, fx, fy in foreign_pts_by_net:
+            if pnet == net:
+                continue
+            d2 = (mx - fx) ** 2 + (my - fy) ** 2
+            if d2 < best:
+                best = d2
+        return best
+
+    out: list[dict] = []
+    for seg in tracks:
+        pts = seg.get("points") or []
+        if len(pts) != 2:
+            out.append(seg)
+            continue
+        (x0, y0), (x1, y1) = pts[0], pts[1]
+        dx, dy = abs(x1 - x0), abs(y1 - y0)
+        if dx <= 0.05 or dy <= 0.05:
+            out.append(seg)
+            continue
+        net = seg.get("net") or ""
+        k0 = (net, round(x0, 4), round(y0, 4))
+        k1 = (net, round(x1, 4), round(y1, 4))
+        if k0 in sq_pads or k1 in sq_pads:
+            # Elbow candidate A: vertical-first from start (x0, y1); candidate B: horizontal-first (x1, y0)
+            cand_a = (x0, y1)
+            cand_b = (x1, y0)
+            mid = cand_a if _min_foreign_dist2(net, *cand_a) >= _min_foreign_dist2(net, *cand_b) else cand_b
+            out.append({**seg, "points": [(x0, y0), mid]})
+            out.append({**seg, "points": [mid, (x1, y1)]})
+        else:
+            out.append(seg)
+    return out
+
+
 def _deduplicate_collinear_segments(segs: list[dict]) -> list[dict]:
     """Merge overlapping collinear fixed segments of the same (net, layer, width).
 
@@ -529,9 +584,11 @@ def settle_plane_links(report: dict, plane_links: list) -> None:
                        shared_via=bool(ends["cap pad"].get("shared_via") or ends["IC pin"].get("shared_via")))
 
 
-def _instance(copper: list[dict]) -> Instance:
-    tracks = [MTrack(t["layer"], t["width"], t["net"], [tuple(p) for p in t["points"]])
-              for t in _segments([c for c in copper if "points" in c])]
+def _instance(copper: list[dict], board: Board | None = None) -> Instance:
+    segs = _segments([c for c in copper if "points" in c])
+    if board is not None and hasattr(board, "footprints"):
+        segs = _orthogonalize_square_pth_exits(board, segs)
+    tracks = [MTrack(t["layer"], t["width"], t["net"], [tuple(p) for p in t["points"]]) for t in segs]
     vias = [
         MVia(
             v["x"],
@@ -690,10 +747,11 @@ def _drop_nets_from_s6a(copper: list[dict], report: dict, live_taps: list, bad_n
 
 
 def _write_and_verify_taps(src: Path, out: Path, copper: list[dict], live_taps: list,
-                           report: dict, plane_links: list) -> tuple[list[dict], list]:
+                           report: dict, plane_links: list,
+                           board: Board | None = None) -> tuple[list[dict], list]:
     # strip="unlocked" preserves designer pre-route locked copper (e.g. 12.5 A power bars
     # and thermal vias) while clearing unlocked tracks before writing locked S6a copper.
-    apply_instance(src, _instance(copper), out, keep_only=None, strip="unlocked")
+    apply_instance(src, _instance(copper, board=board), out, keep_only=None, strip="unlocked")
     while live_taps:
         hits = _filled(out, live_taps)
         dead = [(row, track, via) for (row, track, via), ok in zip(live_taps, hits, strict=True) if not ok]
@@ -713,7 +771,7 @@ def _write_and_verify_taps(src: Path, out: Path, copper: list[dict], live_taps: 
                 or abs(c["x"] - vx) > 1e-4 or abs(c["y"] - vy) > 1e-4
             ]
         live_taps = [item for item in live_taps if item[0]["routed"]]
-        apply_instance(src, _instance(copper), out, keep_only=None, strip="unlocked")
+        apply_instance(src, _instance(copper, board=board), out, keep_only=None, strip="unlocked")
     settle_plane_links(report, plane_links)
     return copper, live_taps
 
@@ -783,7 +841,7 @@ def apply_to_board(
         }
 
     out = out_root / src.name
-    copper, live_taps = _write_and_verify_taps(src, out, copper, live_taps, report, planned["plane_links"])
+    copper, live_taps = _write_and_verify_taps(src, out, copper, live_taps, report, planned["plane_links"], board=board)
     if not copper:
         return {
             "applied": False,
@@ -804,7 +862,7 @@ def apply_to_board(
         copper, live_taps, removed_n = _prune_drc_items_from_s6a(copper, report, live_taps, touching)
         if removed_n > 0:
             if copper:
-                copper, live_taps = _write_and_verify_taps(src, out, copper, live_taps, report, planned["plane_links"])
+                copper, live_taps = _write_and_verify_taps(src, out, copper, live_taps, report, planned["plane_links"], board=board)
                 if copper:
                     rep = drc.run(out, out_root / "drc_after_surgical_prune.json")
                     touching = _drc_touching(rep, copper)
@@ -823,7 +881,7 @@ def apply_to_board(
                 pruned_nets = sorted(bad_nets)
                 copper, live_taps = _drop_nets_from_s6a(copper, report, live_taps, bad_nets)
                 if copper:
-                    copper, live_taps = _write_and_verify_taps(src, out, copper, live_taps, report, planned["plane_links"])
+                    copper, live_taps = _write_and_verify_taps(src, out, copper, live_taps, report, planned["plane_links"], board=board)
                     if copper:
                         rep = drc.run(out, out_root / "drc_after_prune.json")
                         touching = _drc_touching(rep, copper)
