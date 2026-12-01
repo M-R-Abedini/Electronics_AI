@@ -943,7 +943,18 @@ def restrict_power_hv_outer_layers(
             inner_plane_nets.add(znet)
 
     groups = hv_power_and_switch_nets(board, intent)
-    candidates = (groups["hv_power"] | groups["switch_nodes"]) - inner_plane_nets
+    waived_hv_nets: set[str] = set()
+    if intent:
+        from ..intent import model as _intent_model
+
+        for c in intent.get("waivers") or ():
+            if _intent_model.is_valid_waiver_claim(c) and c["value"]["rule"] == "hv_power_on_inner_layer":
+                tgt = c["value"]["target"]
+                if tgt == "*":
+                    waived_hv_nets |= groups["hv_power"]
+                else:
+                    waived_hv_nets.add(tgt)
+    candidates = ((groups["hv_power"] - waived_hv_nets) | groups["switch_nodes"]) - inner_plane_nets
     if not candidates:
         return dsn, []
 
@@ -1142,6 +1153,63 @@ def enforce_mains_trace_width_floor(
             buckets[eff_w],
             suffix=suf,
             min_width_val=eff_w * scale,
+        )
+        applied_all.extend(applied)
+    return dsn, sorted(set(applied_all))
+
+
+def apply_intent_net_layer_rules(
+    dsn: str,
+    board: Board,
+    intent: dict | None = None,
+) -> tuple[str, list[str]]:
+    """Enforce validated ``intent['net_layer_rules']`` at DSN ``(class ...)`` scope.
+
+    Never unlocks a net off its SMD pads or lowers width below existing board/mains rules.
+    """
+    if not intent or not intent.get("net_layer_rules"):
+        return dsn, []
+    from ..intent import model as _intent_model
+
+    ordered = [cl for cl in sorted(board.copper_layers, key=lambda c: c.index)]
+    by_canon = {cl.name: cl.canonical for cl in ordered}
+    name_by_canon = {cl.canonical: cl.name for cl in ordered}
+    unit = _UNIT.search(dsn)
+    scale = _SCALE.get(unit.group(1), 1000.0) if unit else 1000.0
+
+    applied_all: list[str] = []
+    for idx, c in enumerate(intent.get("net_layer_rules") or ()):
+        if not _intent_model.is_hard(c):
+            continue
+        val = c.get("value") or {}
+        nname = str(val.get("net") or "")
+        raw_layers = list(val.get("allowed_layers") or ())
+        if not nname or not raw_layers:
+            continue
+        allowed_canons = {by_canon.get(lyr, lyr) for lyr in raw_layers if lyr in by_canon or lyr in name_by_canon}
+        if not allowed_canons:
+            continue
+        # Safety check: never lock off any SMD pad of this net
+        ok = True
+        for fp in board.footprints:
+            for pad in fp.pads:
+                if pad.net == nname and pad.kind == "smd":
+                    if not ({by_canon.get(lyr, lyr) for lyr in pad.layers} <= allowed_canons):
+                        ok = False
+                        break
+            if not ok:
+                break
+        if not ok:
+            continue
+        ordered_names = [name_by_canon[cl.canonical] for cl in ordered if cl.canonical in allowed_canons]
+        mw = val.get("min_width_mm")
+        min_w_val = (float(mw) * scale) if mw is not None else None
+        dsn, applied = _apply_class_net_constraints(
+            dsn,
+            {nname},
+            suffix=f"nlr_{idx}",
+            use_layers=ordered_names,
+            min_width_val=min_w_val,
         )
         applied_all.extend(applied)
     return dsn, sorted(set(applied_all))

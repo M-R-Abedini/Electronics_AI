@@ -515,6 +515,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     if restrict_hv_power_outer:
         text, power_outer_nets = dsn.restrict_power_hv_outer_layers(text, ir, intent)
         text, mains_width_nets = dsn.enforce_mains_trace_width_floor(text, ir, intent)
+    text, intent_layer_rule_nets = dsn.apply_intent_net_layer_rules(text, ir, intent)
     text, restricted_vias = dsn.restrict_structure_vias(
         text,
         layer_count=len(ir.copper_layers),

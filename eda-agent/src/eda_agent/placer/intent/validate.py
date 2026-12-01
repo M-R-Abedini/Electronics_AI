@@ -106,6 +106,112 @@ def validate(intent: dict, board: Board) -> dict:
     for ref in intent.get("power_w", {}):
         if ref not in fps:
             errors.append(f"power_w/{ref}: no such reference")
+
+    # Bounded Freedom & general geometric intent fail-fast validation (< 10 ms)
+    valid_layers = {cl.name for cl in board.copper_layers} | {cl.canonical for cl in board.copper_layers}
+    plane_roles = {
+        layer_names.get(r.layer, r.layer): set(r.nets) | ({r.net} if r.net else set())
+        for r in board.stackup.roles
+        if r.role == "plane"
+    }
+    min_track_w = float(board.rules.get("min_track_width") or 0.0)
+    for idx, item in enumerate(intent.get("custom_repulsions", [])):
+        val = item["value"]
+        ra, rb = set(val["refs_a"]), set(val["refs_b"])
+        for r in sorted(ra | rb):
+            if r not in fps:
+                errors.append(f"custom_repulsions/{idx}: {r} is not on the board")
+        if ra & rb:
+            errors.append(f"custom_repulsions/{idx}: refs_a and refs_b overlap on {sorted(ra & rb)}")
+    for idx, item in enumerate(intent.get("custom_affinities", [])):
+        val = item["value"]
+        ra, rb = set(val["refs_a"]), set(val["refs_b"])
+        for r in sorted(ra | rb):
+            if r not in fps:
+                errors.append(f"custom_affinities/{idx}: {r} is not on the board")
+        if ra & rb:
+            errors.append(f"custom_affinities/{idx}: refs_a and refs_b overlap on {sorted(ra & rb)}")
+    for idx, item in enumerate(intent.get("net_layer_rules", [])):
+        val = item["value"]
+        nname = val["net"]
+        if nname not in nets:
+            errors.append(f"net_layer_rules/{idx}: no such net {nname}")
+            continue
+        allowed_raw = list(val["allowed_layers"])
+        bad_layers = [lyr for lyr in allowed_raw if lyr not in valid_layers]
+        if bad_layers:
+            errors.append(f"net_layer_rules/{nname}: unknown copper layer(s) {bad_layers}")
+            continue
+        allowed_canons = {layer_names.get(lyr, lyr) for lyr in allowed_raw}
+        for fp in board.footprints:
+            for pad in fp.pads:
+                if pad.net != nname or pad.kind != "smd":
+                    continue
+                pad_canons = {layer_names.get(lyr, lyr) for lyr in pad.layers}
+                if not (pad_canons <= allowed_canons):
+                    errors.append(
+                        f"net_layer_rules/{nname}: allowed_layers {sorted(allowed_canons)} "
+                        f"excludes SMD pad {fp.ref}.{pad.number} on {sorted(pad_canons)}"
+                    )
+                    break
+        for lyr_c in sorted(allowed_canons):
+            owners = plane_roles.get(lyr_c)
+            if owners and nname not in owners:
+                errors.append(
+                    f"net_layer_rules/{nname}: layer {lyr_c} is a dedicated plane for {sorted(owners)}"
+                )
+        mw = val.get("min_width_mm")
+        if mw is not None and min_track_w > 0.0 and float(mw) + 1e-6 < min_track_w:
+            errors.append(
+                f"net_layer_rules/{nname}: min_width_mm {mw} is below board min_track_width {min_track_w}"
+            )
+    for idx, item in enumerate(intent.get("waivers", [])):
+        val = item["value"]
+        rule = val["rule"]
+        if rule not in model.WAIVABLE_RULES:
+            errors.append(
+                f"waivers/{idx}: rule '{rule}' is non-waivable; only {sorted(model.WAIVABLE_RULES)} may be waived"
+            )
+        src_kind = (item.get("source") or {}).get("kind")
+        if not item.get("confirmed_by_user") and src_kind not in model.WAIVER_ALLOWED_SOURCES:
+            errors.append(
+                f"waivers/{idx}: rule '{rule}' requires confirmed_by_user=true or source in "
+                f"{sorted(model.WAIVER_ALLOWED_SOURCES)} (bare '{src_kind}' self-waiver forbidden)"
+            )
+        if not model.is_hard(item):
+            errors.append(f"waivers/{idx}: waiver for '{rule}' must be hard (confirmed or confidence >= 0.9)")
+    seen_rail_refs: set[str] = set()
+    preserved_mech = {
+        r for r, c in intent.get("mechanical", {}).items()
+        if (c.get("value") or {}).get("mode") == "preserve"
+    }
+    for idx, item in enumerate(intent.get("edge_rails", [])):
+        val = item["value"]
+        for r in val["refs"]:
+            if r not in fps:
+                errors.append(f"edge_rails/{val['name']}: {r} is not on the board")
+            elif r in seen_rail_refs:
+                errors.append(f"edge_rails/{val['name']}: duplicate footprint {r} across edge_rails")
+            elif r in preserved_mech:
+                errors.append(f"edge_rails/{val['name']}: {r} conflicts with mechanical preserve lock")
+            seen_rail_refs.add(r)
+    seen_arr_refs: set[str] = set()
+    for idx, item in enumerate(intent.get("arrays", [])):
+        val = item["value"]
+        refs_main = list(val["refs"])
+        paired = list(val.get("paired_refs") or [])
+        if paired and len(paired) != len(refs_main):
+            errors.append(f"arrays/{val['name']}: paired_refs length ({len(paired)}) must match refs ({len(refs_main)})")
+        if val["kind"] == "grid" and val.get("rows") and val.get("cols"):
+            if int(val["rows"]) * int(val["cols"]) < len(refs_main):
+                errors.append(f"arrays/{val['name']}: rows*cols is smaller than len(refs)")
+        for r in refs_main + paired:
+            if r not in fps:
+                errors.append(f"arrays/{val['name']}: {r} is not on the board")
+            elif r in seen_arr_refs:
+                errors.append(f"arrays/{val['name']}: duplicate footprint {r} across arrays")
+            seen_arr_refs.add(r)
+
     unclaimed = sorted(set(fps) - set(intent["parts"]), key=model.natural_key)
     if unclaimed:
         warnings.append(f"{len(unclaimed)} parts without a role claim (the draft's role applies): "
@@ -113,7 +219,17 @@ def validate(intent: dict, board: Board) -> dict:
 
     claims = [p["role"] for p in intent["parts"].values()] + [p["target"] for p in intent["parts"].values()
                                                                if p.get("target")]
-    claims += intent.get("diff_pairs", []) + intent.get("blocks", []) + list(intent.get("mechanical", {}).values())
+    claims += (
+        intent.get("diff_pairs", [])
+        + intent.get("blocks", [])
+        + list(intent.get("mechanical", {}).values())
+        + intent.get("custom_repulsions", [])
+        + intent.get("custom_affinities", [])
+        + intent.get("net_layer_rules", [])
+        + intent.get("waivers", [])
+        + intent.get("edge_rails", [])
+        + intent.get("arrays", [])
+    )
     by_source: dict[str, int] = {}
     for c in claims:
         by_source[c["source"]["kind"]] = by_source.get(c["source"]["kind"], 0) + 1

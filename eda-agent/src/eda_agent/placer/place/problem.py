@@ -804,6 +804,55 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
                         continue
                     pb.affinities.append(([center_pin[fp.ref], anchor_pin], SHEET_COHESION_WEIGHT))
                     pb.sheet_cohesion_links += 1
+    # Inject Bounded Freedom custom_repulsions & custom_affinities unconditionally (never shrinking safety walls)
+    if (intent or {}).get("custom_repulsions"):
+        rep_max_mm: dict[tuple[int, int], float] = {}
+        for a, b, d_mm, _w in pb.repulsions:
+            pk = (min(a, b), max(a, b))
+            rep_max_mm[pk] = max(rep_max_mm.get(pk, 0.0), float(d_mm))
+        for rc in intent.get("custom_repulsions", []):
+            if model.is_uncertain(rc):
+                continue
+            rval = rc.get("value") or {}
+            min_mm = float(rval.get("min_mm", 0.0))
+            weight = float(rval.get("weight", 6.0))
+            if not model.is_hard(rc):
+                weight *= 0.5
+            for ra in rval.get("refs_a", ()):
+                ia = ref_to_idx.get(ra)
+                if ia is None:
+                    continue
+                for rb in rval.get("refs_b", ()):
+                    ib = ref_to_idx.get(rb)
+                    if ib is None or ia == ib or (pb.parts[ia][5] and pb.parts[ib][5]):
+                        continue
+                    pair_key = (min(ia, ib), max(ia, ib))
+                    if rep_max_mm.get(pair_key, 0.0) < min_mm:
+                        pb.repulsions.append((ia, ib, min_mm, weight))
+                        rep_max_mm[pair_key] = min_mm
+    if (intent or {}).get("custom_affinities"):
+        aff_center_pin: dict[str, int] = {}
+        aff_best_d2: dict[str, float] = {}
+        for pin_idx, (part_idx, lx, ly) in enumerate(pb.pins):
+            ref_i = pb.refs[part_idx]
+            d2 = lx * lx + ly * ly
+            if ref_i not in aff_best_d2 or d2 < aff_best_d2[ref_i]:
+                aff_best_d2[ref_i] = d2
+                aff_center_pin[ref_i] = pin_idx
+        for ac in intent.get("custom_affinities", []):
+            if model.is_uncertain(ac):
+                continue
+            aval = ac.get("value") or {}
+            w_aff = float(aval.get("weight", 3.0))
+            if not model.is_hard(ac):
+                w_aff *= 0.5
+            pins_b = [aff_center_pin[rb] for rb in aval.get("refs_b", ()) if rb in aff_center_pin]
+            if not pins_b:
+                continue
+            for ra in aval.get("refs_a", ()):
+                pa = aff_center_pin.get(ra)
+                if pa is not None:
+                    pb.affinities.append(([pa, *pins_b], w_aff))
     for o in board.outline:
         pb.outers.append([tuple(p) for p in o.outer])
         pb.holes += [[tuple(p) for p in h] for h in o.holes]

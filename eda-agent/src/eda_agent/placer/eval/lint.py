@@ -1175,29 +1175,66 @@ def audit(board: Board, intent: dict | None = None) -> dict[str, Any]:
     # Deterministic finding order
     sev_order = {"critical": 0, "warning": 1, "info": 2}
     findings.sort(key=lambda f: (sev_order.get(f["severity"], 9), f["rule"], f["net"] or "", tuple(f["refs"])))
-    critical_count = sum(1 for f in findings if f["severity"] == "critical")
-    warning_count = sum(1 for f in findings if f["severity"] == "warning")
+
+    # Anti-cheat waiver partitioning: ONLY whitelisted warning-level findings with valid non-LLM/confirmed
+    # waiver claims are separated into waived_findings; raw_score always reports the unwaived truth.
+    valid_waivers = [
+        c["value"] for c in (intent.get("waivers") or ())
+        if model.is_valid_waiver_claim(c)
+    ] if intent else []
+
+    def _matched_waiver(finding: dict) -> dict | None:
+        if finding.get("severity") != "warning" or finding.get("rule") not in model.WAIVABLE_RULES:
+            return None
+        fnet = finding.get("net") or ""
+        frefs = set(finding.get("refs") or ())
+        for wv in valid_waivers:
+            if wv["rule"] != finding["rule"]:
+                continue
+            tgt = wv["target"]
+            if tgt == "*" or (fnet and tgt == fnet) or tgt in frefs:
+                return wv
+        return None
+
+    active_findings: list[dict] = []
+    waived_findings: list[dict] = []
+    for f in findings:
+        wv = _matched_waiver(f)
+        if wv is not None:
+            waived_findings.append({**f, "waived_by": {"target": wv["target"], "reason": wv["reason"]}})
+        else:
+            active_findings.append(f)
+
+    raw_critical_count = sum(1 for f in findings if f["severity"] == "critical")
+    raw_warning_count = sum(1 for f in findings if f["severity"] == "warning")
+    critical_count = sum(1 for f in active_findings if f["severity"] == "critical")
+    warning_count = sum(1 for f in active_findings if f["severity"] == "warning")
 
     # ------------------------------------------------------------------
     # Rule 9: Lint Score (0..100 on real copper; None when unrouted)
     # ------------------------------------------------------------------
-    score: float | None = None
     ref_cov = (covered_sig_len / total_sig_len) if total_sig_len > 0 else None
     fast_cov = (fast_covered_len / fast_sig_len) if fast_sig_len > 0 else None
-    if has_copper:
+
+    def _compute_lint_score(crit_n: int, warn_n: int) -> float | None:
+        if not has_copper:
+            return None
         s = 100.0
         # Smooth diminishing penalty prevents flat saturation while keeping 1-critical severity (~20 pts).
-        if critical_count > 0:
-            s -= 60.0 * (1.0 - math.exp(-0.40 * critical_count))
-        if warning_count > 0:
-            s -= 30.0 * (1.0 - math.exp(-0.15 * warning_count))
+        if crit_n > 0:
+            s -= 60.0 * (1.0 - math.exp(-0.40 * crit_n))
+        if warn_n > 0:
+            s -= 30.0 * (1.0 - math.exp(-0.15 * warn_n))
         if ref_cov is not None and ref_cov < 0.90:
             s -= min(20.0, (0.90 - ref_cov) * 40.0)
         if two_layer_gnd.get("applicable"):
             lf = float(two_layer_gnd["largest_island_fraction"])
             if lf < 0.85:
                 s -= min(15.0, (0.85 - lf) * 30.0)
-        score = round(max(0.0, min(100.0, s)), 2)
+        return round(max(0.0, min(100.0, s)), 2)
+
+    raw_score = _compute_lint_score(raw_critical_count, raw_warning_count)
+    score = _compute_lint_score(critical_count, warning_count)
 
     return {
         "available": True,
@@ -1205,8 +1242,11 @@ def audit(board: Board, intent: dict | None = None) -> dict[str, Any]:
         "reference_geometry": ("native_fill" if any("fill_geometry" in zone for zone in board.zones)
                                else "estimated_from_outline" if board.zones else "no_zones"),
         "score": score,
+        "raw_score": raw_score,
         "critical_errors": critical_count,
         "warnings": warning_count,
+        "waived_count": len(waived_findings),
+        "waived_findings": waived_findings,
         "checks": {
             "decap_loop": {
                 "checked": decap_checked,
@@ -1240,5 +1280,5 @@ def audit(board: Board, intent: dict | None = None) -> dict[str, Any]:
             "two_layer_gnd_continuity": two_layer_gnd,
             "emc_safety": emc_checks,
         },
-        "findings": findings,
+        "findings": active_findings,
     }
