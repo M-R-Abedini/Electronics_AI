@@ -2970,10 +2970,19 @@ def _invalidate_zone_fill(board):
     return teardrops, count
 
 
+def _safe_delete_zone(board, zone):
+    """Permanently delete a ZONE without KiCad 10 SWIG Remove(ZONE) type corruption."""
+    try:
+        board.Delete(zone)
+    except Exception:
+        _KEEP_ALIVE.append(zone)
+        board.Remove(zone)
+
+
 def _refill_modified_zones(board):
     teardrops, _ = _invalidate_zone_fill(board)
     for item in teardrops:
-        board.Remove(item)
+        _safe_delete_zone(board, item)
     if board.Zones() and not pcbnew.ZONE_FILLER(board).Fill(board.Zones()):
         raise RuntimeError("KiCad could not refill the board")
 
@@ -3082,7 +3091,7 @@ def macro_apply(board_path, spec_json, out_board, out_json):
     elif removed or spec.get("poses") or any(added.values()):
         stale, _ = _invalidate_zone_fill(board)
         for zone in stale:
-            board.Remove(zone)
+            _safe_delete_zone(board, zone)
     pcbnew.SaveBoard(out_board, board)
     with open(out_json, "w", encoding="utf-8") as fh:
         json.dump({"removed": len(removed), "flipped": flipped, **added}, fh)

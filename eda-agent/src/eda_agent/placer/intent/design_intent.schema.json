@@ -23,8 +23,9 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "side_policy": {"$ref": "#/$defs/claim", "properties": {"value": {"enum": ["expert", "top_only"]}}},
-        "stackup": {"$ref": "#/$defs/claim", "properties": {"value": {"enum": ["locked", "propose", "needs_decision"]}}}
+        "side_policy": {"$ref": "#/$defs/claim", "properties": {"value": {"enum": ["expert", "top_only", "level2_passives_back", "level3_two_sided"]}}},
+        "stackup": {"$ref": "#/$defs/claim", "properties": {"value": {"enum": ["locked", "propose", "needs_decision"]}}},
+        "outline_policy": {"$ref": "#/$defs/claim", "properties": {"value": {"enum": ["locked", "auto_compact"]}}}
       }
     },
     "parts": {
@@ -58,6 +59,36 @@
       "description": "Dissipation per reference designator. Only from a datasheet or the user; never guessed (P5).",
       "type": "object",
       "additionalProperties": {"$ref": "#/$defs/claim", "properties": {"value": {"type": "number", "minimum": 0}}}
+    },
+    "custom_repulsions": {
+      "description": "Relative separation constraints between two groups of footprints (never raw coordinates).",
+      "type": "array",
+      "items": {"$ref": "#/$defs/repulsion_claim"}
+    },
+    "custom_affinities": {
+      "description": "Relative attraction constraints pulling two groups of footprints together (never raw coordinates).",
+      "type": "array",
+      "items": {"$ref": "#/$defs/affinity_claim"}
+    },
+    "net_layer_rules": {
+      "description": "Per-net allowed copper layers and optional minimum trace width enforced at DSN class scope.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/net_layer_rule_claim"}
+    },
+    "waivers": {
+      "description": "Documented waivers restricted strictly to non-safety context-dependent warning rules in WAIVABLE_RULES.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/waiver_claim"}
+    },
+    "edge_rails": {
+      "description": "Collinear board-edge connector/header alignment constraints (never raw coordinates).",
+      "type": "array",
+      "items": {"$ref": "#/$defs/edge_rail_claim"}
+    },
+    "arrays": {
+      "description": "Structured geometric row/column/grid groupings (e.g. LED indicator banks, resistor arrays, test-point strips).",
+      "type": "array",
+      "items": {"$ref": "#/$defs/array_claim"}
     },
     "questions": {
       "description": "Open questions the draft could not settle. Informational; not part of the canonical hash.",
@@ -167,6 +198,72 @@
           "kind": {"enum": ["decap_group", "crystal", "converter", "linear_regulator", "esd_port", "led", "pull_up_row", "rf_chain", "analog_domain", "power_domain", "other"]},
           "anchor": {"type": ["string", "null"]},
           "members": {"type": "array", "items": {"type": "string"}, "minItems": 1}}}}}]
+    },
+    "repulsion_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["refs_a", "refs_b", "min_mm"], "additionalProperties": false,
+        "properties": {
+          "refs_a": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+          "refs_b": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+          "min_mm": {"type": "number", "minimum": 0.5, "maximum": 50.0},
+          "weight": {"type": "number", "minimum": 1.0, "maximum": 50.0},
+          "reason": {"type": "string"}
+        }}}}]
+    },
+    "affinity_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["refs_a", "refs_b", "weight"], "additionalProperties": false,
+        "properties": {
+          "refs_a": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+          "refs_b": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+          "weight": {"type": "number", "minimum": 0.5, "maximum": 30.0},
+          "reason": {"type": "string"}
+        }}}}]
+    },
+    "net_layer_rule_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["net", "allowed_layers"], "additionalProperties": false,
+        "properties": {
+          "net": {"type": "string", "minLength": 1},
+          "allowed_layers": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+          "min_width_mm": {"type": "number", "minimum": 0.05, "maximum": 20.0}
+        }}}}]
+    },
+    "waiver_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["rule", "target", "reason"], "additionalProperties": false,
+        "properties": {
+          "rule": {"type": "string", "minLength": 1},
+          "target": {"type": "string", "minLength": 1},
+          "reason": {"type": "string", "minLength": 3}
+        }}}}]
+    },
+    "edge_rail_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["name", "edge", "refs"], "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "edge": {"enum": ["top", "bottom", "left", "right"]},
+          "refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+          "inset_mm": {"type": "number", "minimum": 0.5, "maximum": 15.0},
+          "order": {"enum": ["preserve", "optimize"]},
+          "collinear": {"type": "boolean"}
+        }}}}]
+    },
+    "array_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["name", "kind", "refs"], "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "kind": {"enum": ["row", "column", "grid"]},
+          "refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 2, "uniqueItems": true},
+          "paired_refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 2, "uniqueItems": true},
+          "rows": {"type": "integer", "minimum": 1},
+          "cols": {"type": "integer", "minimum": 1},
+          "pitch_mm": {"type": "number", "minimum": 0.5, "maximum": 25.0},
+          "pair_pitch_mm": {"type": "number", "minimum": 0.5, "maximum": 25.0},
+          "orientation_deg": {"enum": [0, 90, 180, 270]}
+        }}}}]
     }
   }
 }

@@ -74,7 +74,8 @@ def evaluate(board: Board, route: dict | None = None, fixed: set[str] | None = N
     lint_report = lint.audit(copper_board if copper_board is not None else board, intent)
     m = {"hpwl": metrics.hpwl(board), "crossings": metrics.crossings(board), "rudy": metrics.rudy(board),
          "pathfinder": congestion.summary(board), "lint": lint_report,
-         "critical_loops": loops, "regularity": metrics.regularity(board)}
+         "critical_loops": loops, "regularity": metrics.regularity(board),
+         "utilization": metrics.board_utilization(board)}
     return {
         "legality": legal,
         "metrics": m,

@@ -396,6 +396,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 heal_mask_bridges: bool = True, allow_router_microvias: bool = False,
                 reroute_after_sanitize: bool = True, prune_dangling: bool = True,
                 inject_gnd_return_vias: bool = True, restrict_hv_power_outer: bool = True,
+                fast_net_layer_lock: str = "auto", closed_loop_repair: str = "auto",
                 postprocess=None) -> dict:
     """Route-check ``board``.  ``reference_board`` is the original input whose DRC
     findings count as pre-existing (architecture 8.1.3); it defaults to ``board``
@@ -509,12 +510,13 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     text = dsn.restore_wiring_precision(text, ir)
     text, stacked_vias_merged = dsn.merge_stacked_fixed_vias(text, ordered_layer_names)
     text, vippo_attached = dsn.enable_vippo_attach(text, layer_count=len(ir.copper_layers))
-    text, fast_layer_nets = dsn.restrict_fast_net_layers(text, ir, intent)
+    text, fast_layer_nets = dsn.restrict_fast_net_layers(text, ir, intent, mode=fast_net_layer_lock)
     power_outer_nets: list[str] = []
     mains_width_nets: list[str] = []
     if restrict_hv_power_outer:
         text, power_outer_nets = dsn.restrict_power_hv_outer_layers(text, ir, intent)
         text, mains_width_nets = dsn.enforce_mains_trace_width_floor(text, ir, intent)
+    text, intent_layer_rule_nets = dsn.apply_intent_net_layer_rules(text, ir, intent)
     text, restricted_vias = dsn.restrict_structure_vias(
         text,
         layer_count=len(ir.copper_layers),
@@ -642,10 +644,11 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 rr_text = dsn.restore_wiring_precision(rr_text, locked_ir)
                 rr_text, _ = dsn.merge_stacked_fixed_vias(rr_text, ordered_layer_names)
                 rr_text, _ = dsn.enable_vippo_attach(rr_text, layer_count=len(ir.copper_layers))
-                rr_text, _ = dsn.restrict_fast_net_layers(rr_text, locked_ir, intent)
+                rr_text, _ = dsn.restrict_fast_net_layers(rr_text, locked_ir, intent, mode=fast_net_layer_lock)
                 if restrict_hv_power_outer:
                     rr_text, _ = dsn.restrict_power_hv_outer_layers(rr_text, locked_ir, intent)
                     rr_text, _ = dsn.enforce_mains_trace_width_floor(rr_text, locked_ir, intent)
+                rr_text, _ = dsn.apply_intent_net_layer_rules(rr_text, locked_ir, intent)
                 rr_text = dsn.add_wire_keepouts(rr_text, macro_zone_keepouts + intent_kps + san_kps)
                 rr_text, _ = dsn.restrict_structure_vias(
                     rr_text, layer_count=len(ir.copper_layers), allow_blind_micro=allow_router_microvias,
@@ -885,6 +888,85 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                     if isinstance(finished.get("routing"), dict) and "vias" in finished["routing"]:
                         finished["routing"]["vias"] = int(finished["routing"]["vias"]) + rv_added
             t = tick("return_vias", t)
+
+    # Wave 4: Bounded Closed-Loop Post-Route Repair (zero overhead when clean; max 1 bounded Pass 2).
+    closed_loop_info: dict = {"attempted": False, "accepted": False, "trigger": None}
+    if closed_loop_repair == "auto" and attribution.counts()["router_caused"] == 0:
+        cur_unrouted_nets = {
+            row["net"] for row in classify_unrouted(result.get("unconnected_items", []), finished, routed.stop_reason)
+            if row.get("net")
+        }
+        # Trigger A: single-layer fast-net congestion fallback (only non-analog/non-clock congested nets relaxed)
+        congested_fast: set[str] = set()
+        if fast_net_layer_lock == "auto" and fast_layer_nets and cur_unrouted_nets:
+            net_classes_intent = (intent or {}).get("nets") or {}
+            for fn in sorted(set(fast_layer_nets) & cur_unrouted_nets):
+                cls_v = str(((net_classes_intent.get(fn) or {}).get("class") or {}).get("value") or "").upper()
+                if cls_v not in ("SENSITIVE_ANALOG", "CLOCK"):
+                    congested_fast.add(fn)
+        if congested_fast:
+            closed_loop_info["attempted"] = True
+            closed_loop_info["trigger"] = "fast_net_congestion_fallback"
+            closed_loop_info["relaxed_nets"] = sorted(congested_fast)
+            cl_dir = work / "closed_loop_repair"
+            cl_dir.mkdir(parents=True, exist_ok=True)
+            cl_text = (work / "board.dsn").read_text(encoding="utf-8")
+            cl_text = dsn.set_layer_types(
+                cl_text,
+                {cl.name: ("power" if cl.name in pwr_set else "signal") for cl in ir.copper_layers},
+            )
+            cl_text, _ = dru.compile_dru_to_dsn(cl_text, dru_sidecar, ir)
+            cl_text, _ = dsn.enforce_via_hole_clearances(
+                cl_text,
+                hole_clearance_mm=hole_clr_mm,
+                hole_to_hole_mm=hole_to_hole_mm,
+                via_diameter_mm=eff_via_d,
+                via_drill_mm=eff_via_dr,
+                copper_clearance_mm=eff_clr,
+                skip_via_smd=has_vippo_microvias,
+            )
+            cl_text = dsn.add_wire_keepouts(cl_text, macro_zone_keepouts + intent_kps)
+            cl_text = dsn.restore_wiring_precision(cl_text, ir)
+            cl_text, _ = dsn.merge_stacked_fixed_vias(cl_text, ordered_layer_names)
+            cl_text, _ = dsn.enable_vippo_attach(cl_text, layer_count=len(ir.copper_layers))
+            cl_text, _ = dsn.restrict_fast_net_layers(
+                cl_text, ir, intent, mode=fast_net_layer_lock, exclude_nets=congested_fast,
+            )
+            if restrict_hv_power_outer:
+                cl_text, _ = dsn.restrict_power_hv_outer_layers(cl_text, ir, intent)
+                cl_text, _ = dsn.enforce_mains_trace_width_floor(cl_text, ir, intent)
+            cl_text, _ = dsn.apply_intent_net_layer_rules(cl_text, ir, intent)
+            cl_text, _ = dsn.restrict_structure_vias(
+                cl_text, layer_count=len(ir.copper_layers), allow_blind_micro=allow_router_microvias,
+            )
+            cl_dsn = cl_dir / "route.dsn"
+            cl_dsn.write_text(dsn.add_keepouts(cl_text, keepouts), encoding="utf-8", newline="\n")
+            cl_timeout = min(60, max(20, cfg.timeout_s // 3))
+            reroute_budget_s += cl_timeout + 30
+            cl_ses = cl_dir / "route.ses"
+            cl_routed = route(cl_dsn, cl_ses, cl_dir / "freerouting", replace(cfg, timeout_s=cl_timeout))
+            if cl_routed.session is not None:
+                cl_board = cl_dir / out_board.name
+                run_helper("finish", work / "prepared.kicad_pcb", cl_ses, cl_board, cl_dir / "finish.json")
+                cl_fin = _load(cl_dir / "finish.json")
+                for suffix in PROJECT_SIDECARS:
+                    side = source.with_suffix(suffix)
+                    if side.is_file() and not cl_board.with_suffix(suffix).is_file():
+                        shutil.copyfile(side, cl_board.with_suffix(suffix))
+                cl_drc = drc.run(cl_board, cl_dir / "drc.json")
+                cl_attr = drc.attribute(cl_drc, reference, exclusions=ref_exclusions)
+                if (cl_fin.get("imported")
+                        and cl_attr.counts()["router_caused"] == 0
+                        and cl_attr.counts()["new_non_routing"] <= attribution.counts()["new_non_routing"]
+                        and int(cl_fin["unrouted_final"]) < int(finished["unrouted_final"])):
+                    shutil.copyfile(cl_board, out_board)
+                    shutil.copyfile(cl_ses, ses)
+                    finished = cl_fin
+                    result = cl_drc
+                    attribution = cl_attr
+                    closed_loop_info["accepted"] = True
+                    closed_loop_info["unrouted_after"] = int(cl_fin["unrouted_final"])
+            t = tick("closed_loop_repair", t)
 
     if postprocess is not None:
         postprocess(out_board)

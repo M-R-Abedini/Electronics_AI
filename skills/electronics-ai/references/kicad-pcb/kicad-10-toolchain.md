@@ -16,6 +16,10 @@ This reference provides KiCad 10 CLI commands, S-expression headers, mechanical 
 
 Auto-discovery across Claude Code, Codex, and Antigravity is handled by `eda_agent.placer.toolchain` (`ELECTRONICS_AI_KICAD`, `ELECTRONICS_AI_FREEROUTING_JAR`, `ELECTRONICS_AI_JAVA`, `.runtime/tools/freerouting/`, `~/.electronics_ai/tools/freerouting/`, `JAVA_HOME`, `CONDA_PREFIX`).
 
+### KiCad 10 Headless `pcbnew` SWIG Guardrails (Windows & Linux)
+- **Via diameter (`PCB_VIA.GetWidth`):** Always pass a layer argument (`via.GetWidth(via.TopLayer())` or `via.GetWidth(layer)`). Calling `via.GetWidth()` with zero arguments on a `PCB_VIA` triggers a headless `wxASSERT` hang on Windows KiCad 10.
+- **Permanent `ZONE` deletion:** Use `board.Delete(zone)` (or `_safe_delete_zone`) when permanently deleting stale zones/teardrops; calling `board.Remove(zone)` without re-adding can corrupt SWIG object typing. Keep `board.Remove(zone)` strictly for temporary detach/re-add (`board.Add(zone)`) sequences.
+
 ---
 
 ## 2. KiCad 10 File Format Standards & Wires-First Schematic Rule

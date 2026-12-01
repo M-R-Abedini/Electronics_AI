@@ -271,6 +271,7 @@ def apply_run(
     allow_failed_gates: bool = False,
     force_stale: bool = False,
     allow_flip: bool = False,
+    center_on_sheet: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Apply a verified placement/routing run safely with full rollback metadata."""
@@ -466,6 +467,19 @@ def apply_run(
                 written.unlink()
         raise
 
+    sheet_centering: dict[str, Any] | None = None
+    if center_on_sheet and adapter == "kicad_file":
+        from .io.kicad import center_board_on_sheet
+        from .route import drc as _drc_mod
+
+        sheet_centering = center_board_on_sheet(target, target)
+        drc_path = entry_dir / "post_center.drc.json"
+        post_drc = _drc_mod.run(target, drc_path)
+        err_cnt = sum(1 for v in post_drc.get("violations", []) if v.get("severity") == "error")
+        sheet_centering["post_center_drc_errors"] = err_cnt
+        sheet_centering["post_center_unconnected"] = len(post_drc.get("unconnected_items", []))
+        after_sha = sha256_file(target)
+
     manifest = {
         "schema": SCHEMA,
         "schema_version": SCHEMA_VERSION,
@@ -482,6 +496,7 @@ def apply_run(
         "target_path": str(target),
         "before_sha256": live_sha,
         "after_sha256": after_sha,
+        "sheet_centering": sheet_centering,
         "backup_files": backup_files,
         "created_files": created_files,
         "warnings": apply_warnings,

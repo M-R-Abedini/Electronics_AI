@@ -433,7 +433,14 @@ def infer_layer_roles(board: Board) -> list[LayerRole]:
         share = top[1] / total if total else 0.0
         gnd_total = sum(a for n, a in counted.items() if is_ground_net(n) or _is_return_net(n))
         gnd_share = gnd_total / total if total else 0.0
-        eff_share = max(share, gnd_share)
+        pwr_total = sum(
+            a for n, a in counted.items()
+            if is_power_net(n) and not is_ground_net(n) and not _is_return_net(n)
+        )
+        pwr_share = pwr_total / total if total else 0.0
+        # Dedicated multi-rail split power planes (>= 75% board coverage, >= 90% power share)
+        # qualify as "plane", while partial pours (< 75% coverage) remain "mixed" so signals can share the layer.
+        eff_share = max(share, gnd_share, pwr_share if (frac >= 0.75 and pwr_share >= 0.90) else 0.0)
         inner = 0 < cl.index < last
         nets = sorted(counted, key=lambda n: (-counted[n], n))
         if frac < ROLE_POUR_FRACTION:

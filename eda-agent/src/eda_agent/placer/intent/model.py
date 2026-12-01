@@ -61,6 +61,28 @@ CONVERTER_CAP_ROLES = frozenset({"regulator_input_cap", "regulator_output_cap"})
 
 NET_CLASSES = ("POWER_HIGH_CURRENT", "SW_NODE", "DIFF_PAIR", "HIGH_SPEED", "RF", "CLOCK", "SENSITIVE_ANALOG", "GENERAL")
 
+# Hard anti-cheat whitelist: ONLY these 4 context-dependent warning-level Lint rules may ever be waived.
+# Life-safety, fire-hazard, creepage, mounting-hole clearance, SI critical errors, and ALL KiCad DRC
+# errors are permanently non-waivable by code enforcement.
+WAIVABLE_RULES = frozenset({
+    "hv_power_on_inner_layer",
+    "switch_node_inner_or_oversized",
+    "analog_thermal_proximity",
+    "esd_to_connector",
+})
+WAIVER_ALLOWED_SOURCES = frozenset({"user", "board", "datasheet"})
+
+
+def is_valid_waiver_claim(c: dict | None) -> bool:
+    """Return True iff ``c`` is a hard, non-LLM-only waiver targeting a whitelisted warning rule."""
+    if not isinstance(c, dict) or not is_hard(c):
+        return False
+    val = c.get("value")
+    if not isinstance(val, dict) or val.get("rule") not in WAIVABLE_RULES:
+        return False
+    src_kind = (c.get("source") or {}).get("kind")
+    return bool(c.get("confirmed_by_user")) or src_kind in WAIVER_ALLOWED_SOURCES
+
 
 def claim(value: Any, kind: str, confidence: float, *, ref: str | None = None, detail: str | None = None,
           client: str | None = None, confirmed: bool = False) -> dict:
@@ -109,16 +131,84 @@ def canonical(intent: dict) -> dict:
                 if key in target["value"]:
                     target["value"][key] = _sorted_unique(target["value"][key])
     for block in doc.get("blocks", []):
-        block["value"]["members"] = _sorted_unique(block["value"]["members"])
-    doc["blocks"] = sorted(doc.get("blocks", []), key=lambda b: natural_key(b["value"]["name"]))
-    doc["diff_pairs"] = sorted(doc.get("diff_pairs", []),
-                               key=lambda p: (p["value"]["positive"], p["value"]["negative"]))
+        if isinstance(block, dict):
+            bv = block.get("value") if isinstance(block.get("value"), dict) else block
+            if "members" in bv:
+                bv["members"] = _sorted_unique(bv["members"])
+    doc["blocks"] = sorted(
+        doc.get("blocks", []),
+        key=lambda b: natural_key((b.get("value") if isinstance(b.get("value"), dict) else b).get("name", "")),
+    )
+    doc["diff_pairs"] = sorted(
+        doc.get("diff_pairs", []),
+        key=lambda p: (
+            (p.get("value") if isinstance(p.get("value"), dict) else p).get("positive", ""),
+            (p.get("value") if isinstance(p.get("value"), dict) else p).get("negative", ""),
+        ),
+    )
     for key in ("parts", "nets", "power_w"):
         if key in doc:
             doc[key] = dict(sorted(doc[key].items(), key=lambda kv: natural_key(kv[0])))
     for claim in doc.get("mechanical", {}).values():
         if "angles_deg" in claim["value"]:
             claim["value"]["angles_deg"].sort()
+    # Deterministic P7 canonicalization of Bounded Freedom & geometric intent extensions
+    if "custom_repulsions" in doc:
+        for item in doc["custom_repulsions"]:
+            v = item["value"]
+            a, b = _sorted_unique(v["refs_a"]), _sorted_unique(v["refs_b"])
+            if [natural_key(x) for x in b] < [natural_key(x) for x in a]:
+                a, b = b, a
+            v["refs_a"], v["refs_b"] = a, b
+        doc["custom_repulsions"] = sorted(
+            doc["custom_repulsions"],
+            key=lambda c: (
+                [natural_key(x) for x in c["value"]["refs_a"]],
+                [natural_key(x) for x in c["value"]["refs_b"]],
+                float(c["value"]["min_mm"]),
+            ),
+        )
+    if "custom_affinities" in doc:
+        for item in doc["custom_affinities"]:
+            v = item["value"]
+            a, b = _sorted_unique(v["refs_a"]), _sorted_unique(v["refs_b"])
+            if [natural_key(x) for x in b] < [natural_key(x) for x in a]:
+                a, b = b, a
+            v["refs_a"], v["refs_b"] = a, b
+        doc["custom_affinities"] = sorted(
+            doc["custom_affinities"],
+            key=lambda c: (
+                [natural_key(x) for x in c["value"]["refs_a"]],
+                [natural_key(x) for x in c["value"]["refs_b"]],
+                float(c["value"]["weight"]),
+            ),
+        )
+    if "net_layer_rules" in doc:
+        for item in doc["net_layer_rules"]:
+            item["value"]["allowed_layers"] = _sorted_unique(item["value"]["allowed_layers"])
+        doc["net_layer_rules"] = sorted(
+            doc["net_layer_rules"],
+            key=lambda c: (natural_key(c["value"]["net"]), c["value"]["allowed_layers"]),
+        )
+    if "waivers" in doc:
+        doc["waivers"] = sorted(
+            doc["waivers"],
+            key=lambda c: (c["value"]["rule"], natural_key(c["value"]["target"]), c["value"]["reason"]),
+        )
+    if "edge_rails" in doc:
+        for item in doc["edge_rails"]:
+            v = item["value"]
+            if v.get("order", "optimize") != "preserve":
+                v["refs"] = _sorted_unique(v["refs"])
+        doc["edge_rails"] = sorted(
+            doc["edge_rails"],
+            key=lambda c: (c["value"]["edge"], natural_key(c["value"]["name"])),
+        )
+    if "arrays" in doc:
+        doc["arrays"] = sorted(
+            doc["arrays"],
+            key=lambda c: natural_key(c["value"]["name"]),
+        )
     return doc
 
 

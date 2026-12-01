@@ -145,7 +145,10 @@ def test_decap_affinity_uses_nearest_allowed_pin_without_counting_crossings():
     expected = min(math.dist(cap.pad_world(cap.pads[0]), chip.pad_world(pin)) for pin in chip.pads[1:])
     assert math.isclose(actual["hpwl"] - plain["hpwl"], expected * problem.DECAP_AFFINITY_WEIGHT)
     assert actual["crossings"] == plain["crossings"]
-    assert math.isclose(actual["total"], problem.reference_cost(with_intent, with_intent.poses())["total"])
+    assert math.isclose(
+        actual["total"] - actual.get("regularity", 0.0),
+        problem.reference_cost(with_intent, with_intent.poses())["total"],
+    )
 
     target["confidence"] = 0.1
     assert not problem.build(board, intent=intent).affinities

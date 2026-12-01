@@ -21,6 +21,11 @@ from .route.check import PROJECT_SIDECARS, RouteCheckError, route_check
 from .toolchain import ToolchainError, sha256_file
 
 
+MAX_REFINE_ROUNDS = 12
+MAX_REFINE_STEP_MM = 15.0
+MAX_BATCH_CHANGES = 6
+
+
 def _baseline_cache_key(
     board_path: Path,
     reference: Path,
@@ -28,6 +33,7 @@ def _baseline_cache_key(
     *,
     s6a_enabled: bool = False,
     intent_sha256: str | None = None,
+    strategy: dict | None = None,
 ) -> str:
     payload: dict = {
         "saved_review": 1,
@@ -36,6 +42,7 @@ def _baseline_cache_key(
         "route_timeout_s": int(route_timeout_s),
         "s6a": bool(s6a_enabled),
         "intent_sha256": intent_sha256,
+        "strategy": strategy or {},
         "sidecars": {},
         "tools": {},
     }
@@ -110,8 +117,22 @@ def score_verdict(before_unrouted: int, after_unrouted: int, old_score: float, n
         reject = "Pro Score did not improve" if before_unrouted == 0 else "Pro Score regressed"
     return {"pareto_lint_win": pareto_lint_win, "completion_win": completion_win, "reject": reject}
 
-def refine(run: str, change: dict, out_root: Path, *, route_timeout_s: int = 180,
-           preview: bool = False, cache_baseline: bool = True, min_improvement: int = 1) -> dict:
+def refine(run: str, change: dict | None = None, out_root: Path | None = None, *, route_timeout_s: int = 180,
+           preview: bool = False, cache_baseline: bool = True, min_improvement: int = 1,
+           changes: list[dict] | None = None) -> dict:
+    if out_root is None:
+        raise ValueError("out_root is required")
+    if change is not None and changes is not None:
+        raise ValueError("Pass either 'change' or 'changes', not both")
+    if changes is not None:
+        if not isinstance(changes, list) or not (1 <= len(changes) <= MAX_BATCH_CHANGES):
+            raise ValueError(f"'changes' must contain between 1 and {MAX_BATCH_CHANGES} atomic moves")
+        batch = list(changes)
+    elif change is not None:
+        batch = [change]
+    else:
+        raise ValueError("Refinement requires 'change' or 'changes'")
+
     report_path = Path(run).resolve()
     if report_path.is_dir():
         report_path /= "run_report.json"
@@ -119,8 +140,8 @@ def refine(run: str, change: dict, out_root: Path, *, route_timeout_s: int = 180
     is_cold = bool(report.get("config", {}).get("cold_input")
                    or report.get("stages", {}).get("place", {}).get("cold_input"))
     depth = int(report.get("refinement_round", 0))
-    if depth >= 3:
-        raise ValueError("Three refinement rounds have already been accepted for this run")
+    if depth >= MAX_REFINE_ROUNDS:
+        raise ValueError(f"{MAX_REFINE_ROUNDS} refinement rounds have already been accepted for this run")
     src = Path(report["artifacts"].get("placed_board") or report["inputs"]["board"]["path"]).resolve()
     before = read_board(src)
     original_hash = sha256_file(src)
@@ -128,9 +149,14 @@ def refine(run: str, change: dict, out_root: Path, *, route_timeout_s: int = 180
     verified = (report.get("quality") or {}).get("placement", {}).get("artifact")
     if verified and verified != quality.identity(src):
         raise ValueError("Run artifact or its project rules changed after review")
-    ref = change["ref"]
-    if sum(fp.ref == ref for fp in before.footprints) != 1:
-        raise ValueError("Refinement requires a unique existing footprint reference")
+    seen_refs: set[str] = set()
+    for item in batch:
+        r = item["ref"]
+        if sum(fp.ref == r for fp in before.footprints) != 1:
+            raise ValueError(f"Refinement requires a unique existing footprint reference: {r}")
+        if r in seen_refs:
+            raise ValueError(f"Batch refinement cannot reference duplicate footprint: {r}")
+        seen_refs.add(r)
     reference = Path(report["inputs"]["board"]["path"]).resolve()
     reference_hash = report["inputs"]["board"].get("sha256")
     if reference_hash is not None and sha256_file(reference) != reference_hash:
@@ -155,117 +181,134 @@ def refine(run: str, change: dict, out_root: Path, *, route_timeout_s: int = 180
     protected = set(why_fixed) | set(intent.get("mechanical", {}))
     macros = place_stage.get("rigid_macros") or {}
     protected.update(member for group in macros.get("members", []) for member in group)
-    delta = {"run": str(report_path), "retained_board": str(src), "source_sha256": original_hash, "change": change}
-    if ref in protected:
-        return {**delta, "status": "rejected", "reason": "Footprint has a fixed or mechanical placement"}
+    delta: dict = {
+        "run": str(report_path),
+        "retained_board": str(src),
+        "source_sha256": original_hash,
+        "change": batch[0] if len(batch) == 1 else None,
+        "changes": batch,
+    }
+    for item in batch:
+        if item["ref"] in protected:
+            return {**delta, "status": "rejected", "reason": f"Footprint has a fixed or mechanical placement: {item['ref']}"}
     after = before.copy()
-    fp = after.fp(ref)
-    angle = change.get("rotation_deg")
-    if angle is not None:
-        if angle not in (0, 90, 180, 270):
-            raise ValueError("Refinement rotation must be orthogonal")
-        fp.rotation = angle
-    swap_ref = change.get("swap_with_ref")
-    side_flip = bool(change.get("side_flip", False))
-    passive_align = bool(change.get("passive_align", False))
-    block_refs_raw = change.get("block_refs")
-    if swap_ref and (change.get("toward_ref") or change.get("away_from_ref")):
-        raise ValueError("swap_with_ref cannot be combined with toward_ref or away_from_ref")
-    if swap_ref == ref:
-        raise ValueError("swap_with_ref must name a different footprint")
-    if change.get("toward_ref") and change.get("away_from_ref"):
-        raise ValueError("Choose one movement direction")
-    if change.get("away_from_ref") == ref or change.get("toward_ref") == ref:
-        raise ValueError("Movement target must be on a different footprint")
-    if ("target_pad" in change or "step_mm" in change) and not (change.get("toward_ref") or change.get("away_from_ref")):
-        raise ValueError("A target pad or step requires a movement direction")
-    if side_flip:
-        prior_side_policy = str((report.get("config") or {}).get("side_policy") or "expert")
-        if prior_side_policy not in ("level2_passives_back", "level3_two_sided") and not change.get("allow_side_flip"):
-            return {**delta, "status": "rejected",
-                    "reason": f"side_flip requires side_policy in ('level2_passives_back', 'level3_two_sided') or allow_side_flip=True (current: {prior_side_policy})"}
-        bc = decap._body_center_world(fp)
-        fp.side = "B" if fp.side == "F" else "F"
-        decap._set_body_center_pose(fp, bc[0], bc[1], fp.rotation)
-    if passive_align:
-        # Law-P1-safe orthogonal orientation alignment minimizing pad-to-pad distance to connected neighbor pins.
-        target_hint = change.get("toward_ref")
-        best_rot = fp.rotation
-        best_cost = math.inf
-        ref_pads_by_net: dict[str, list[tuple[float, float]]] = {}
-        for other in after.footprints:
-            if other.ref == ref:
-                continue
-            if target_hint and other.ref != target_hint:
-                continue
-            for p, xy in other.pads_world():
-                if p.net:
-                    ref_pads_by_net.setdefault(p.net, []).append(xy)
-        bc = decap._body_center_world(fp)
-        for cand_rot in (0, 90, 180, 270):
-            decap._set_body_center_pose(fp, bc[0], bc[1], cand_rot)
-            cost = 0.0
-            for p, xy in fp.pads_world():
-                peers = ref_pads_by_net.get(p.net or "")
-                if peers:
-                    cost += min(math.dist(xy, q) for q in peers)
-            if cost < best_cost - 1e-6:
-                best_cost = cost
-                best_rot = cand_rot
-        decap._set_body_center_pose(fp, bc[0], bc[1], best_rot)
     moved_block_refs: list[str] = []
-    if swap_ref:
-        if sum(other.ref == swap_ref for other in after.footprints) != 1:
-            raise ValueError("swap_with_ref must identify a unique existing footprint")
-        if swap_ref in protected:
-            return {**delta, "status": "rejected", "reason": "Swap peer has a fixed or mechanical placement"}
-        peer = after.fp(swap_ref)
-        if peer.side != fp.side:
-            return {**delta, "status": "rejected", "reason": "swap_with_ref requires both footprints on the same side"}
-        c1 = decap._body_center_world(fp)
-        c2 = decap._body_center_world(peer)
-        decap._set_body_center_pose(fp, c2[0], c2[1], fp.rotation)
-        decap._set_body_center_pose(peer, c1[0], c1[1], peer.rotation)
-    elif target_ref := change.get("toward_ref") or change.get("away_from_ref"):
-        if sum(other.ref == target_ref for other in after.footprints) != 1:
-            raise ValueError("Refinement target must be a unique existing footprint")
-        target = after.fp(target_ref)
-        target_xy = target.position
-        if number := change.get("target_pad"):
-            pads = [pad for pad in target.pads if pad.number == number]
-            if len(pads) != 1:
-                raise ValueError("Target pad must identify one pad on the target footprint")
-            target_xy = target.pad_world(pads[0])
-        distance = math.dist(fp.position, target_xy)
-        step = change.get("step_mm", 1.0)
-        if not 0.05 <= step <= 3.0:
-            raise ValueError("Refinement step must be between 0.05 and 3 mm")
-        if distance:
-            fraction = -step / distance if change.get("away_from_ref") else min(step, distance) / distance
-            dx_move = (target_xy[0] - fp.x) * fraction
-            dy_move = (target_xy[1] - fp.y) * fraction
-            fp.x += dx_move
-            fp.y += dy_move
-            if block_refs_raw:
-                for bref in block_refs_raw:
-                    if bref == ref or bref in protected or sum(o.ref == bref for o in after.footprints) != 1:
-                        continue
-                    bfp = after.fp(bref)
-                    if bfp.side == fp.side:
-                        bfp.x += dx_move
-                        bfp.y += dy_move
-                        moved_block_refs.append(bref)
-    changed_ref = (
-        before.fp(ref).position != fp.position
-        or before.fp(ref).rotation != fp.rotation
-        or before.fp(ref).side != fp.side
+    touched_refs: set[str] = set()
+    primary_ref = batch[0]["ref"]
+    primary_swap: str | None = None
+    for idx_ch, item in enumerate(batch):
+        ref = item["ref"]
+        fp = after.fp(ref)
+        angle = item.get("rotation_deg")
+        if angle is not None:
+            if angle not in (0, 90, 180, 270):
+                raise ValueError("Refinement rotation must be orthogonal")
+            fp.rotation = angle
+        swap_ref = item.get("swap_with_ref")
+        if idx_ch == 0:
+            primary_swap = swap_ref
+        side_flip = bool(item.get("side_flip", False))
+        passive_align = bool(item.get("passive_align", False))
+        block_refs_raw = item.get("block_refs")
+        if swap_ref and (item.get("toward_ref") or item.get("away_from_ref")):
+            raise ValueError("swap_with_ref cannot be combined with toward_ref or away_from_ref")
+        if swap_ref == ref:
+            raise ValueError("swap_with_ref must name a different footprint")
+        if item.get("toward_ref") and item.get("away_from_ref"):
+            raise ValueError("Choose one movement direction")
+        if item.get("away_from_ref") == ref or item.get("toward_ref") == ref:
+            raise ValueError("Movement target must be on a different footprint")
+        if ("target_pad" in item or "step_mm" in item) and not (item.get("toward_ref") or item.get("away_from_ref")):
+            raise ValueError("A target pad or step requires a movement direction")
+        if side_flip:
+            prior_side_policy = str((report.get("config") or {}).get("side_policy") or "expert")
+            if prior_side_policy not in ("level2_passives_back", "level3_two_sided") and not item.get("allow_side_flip"):
+                return {**delta, "status": "rejected",
+                        "reason": f"side_flip requires side_policy in ('level2_passives_back', 'level3_two_sided') or allow_side_flip=True (current: {prior_side_policy})"}
+            bc = decap._body_center_world(fp)
+            fp.side = "B" if fp.side == "F" else "F"
+            decap._set_body_center_pose(fp, bc[0], bc[1], fp.rotation)
+        if passive_align:
+            target_hint = item.get("toward_ref")
+            best_rot = fp.rotation
+            best_cost = math.inf
+            ref_pads_by_net: dict[str, list[tuple[float, float]]] = {}
+            for other in after.footprints:
+                if other.ref == ref:
+                    continue
+                if target_hint and other.ref != target_hint:
+                    continue
+                for p, xy in other.pads_world():
+                    if p.net:
+                        ref_pads_by_net.setdefault(p.net, []).append(xy)
+            bc = decap._body_center_world(fp)
+            for cand_rot in (0, 90, 180, 270):
+                decap._set_body_center_pose(fp, bc[0], bc[1], cand_rot)
+                cost = 0.0
+                for p, xy in fp.pads_world():
+                    peers = ref_pads_by_net.get(p.net or "")
+                    if peers:
+                        cost += min(math.dist(xy, q) for q in peers)
+                if cost < best_cost - 1e-6:
+                    best_cost = cost
+                    best_rot = cand_rot
+            decap._set_body_center_pose(fp, bc[0], bc[1], best_rot)
+        if swap_ref:
+            if sum(other.ref == swap_ref for other in after.footprints) != 1:
+                raise ValueError("swap_with_ref must identify a unique existing footprint")
+            if swap_ref in protected:
+                return {**delta, "status": "rejected", "reason": "Swap peer has a fixed or mechanical placement"}
+            peer = after.fp(swap_ref)
+            if peer.side != fp.side:
+                return {**delta, "status": "rejected", "reason": "swap_with_ref requires both footprints on the same side"}
+            c1 = decap._body_center_world(fp)
+            c2 = decap._body_center_world(peer)
+            decap._set_body_center_pose(fp, c2[0], c2[1], fp.rotation)
+            decap._set_body_center_pose(peer, c1[0], c1[1], peer.rotation)
+            touched_refs.add(swap_ref)
+        elif target_ref := item.get("toward_ref") or item.get("away_from_ref"):
+            if sum(other.ref == target_ref for other in after.footprints) != 1:
+                raise ValueError("Refinement target must be a unique existing footprint")
+            target = after.fp(target_ref)
+            target_xy = target.position
+            if number := item.get("target_pad"):
+                pads = [pad for pad in target.pads if pad.number == number]
+                if len(pads) != 1:
+                    raise ValueError("Target pad must identify one pad on the target footprint")
+                target_xy = target.pad_world(pads[0])
+            distance = math.dist(fp.position, target_xy)
+            step = item.get("step_mm", 1.0)
+            if not 0.05 <= step <= MAX_REFINE_STEP_MM:
+                raise ValueError(f"Refinement step must be between 0.05 and {MAX_REFINE_STEP_MM:g} mm")
+            if distance:
+                fraction = -step / distance if item.get("away_from_ref") else min(step, distance) / distance
+                dx_move = (target_xy[0] - fp.x) * fraction
+                dy_move = (target_xy[1] - fp.y) * fraction
+                fp.x += dx_move
+                fp.y += dy_move
+                if block_refs_raw:
+                    for bref in block_refs_raw:
+                        if bref == ref or bref in protected or sum(o.ref == bref for o in after.footprints) != 1:
+                            continue
+                        bfp = after.fp(bref)
+                        if bfp.side == fp.side:
+                            bfp.x += dx_move
+                            bfp.y += dy_move
+                            moved_block_refs.append(bref)
+                            touched_refs.add(bref)
+        touched_refs.add(ref)
+
+    any_changed = any(
+        before.fp(r).position != after.fp(r).position
+        or before.fp(r).rotation != after.fp(r).rotation
+        or before.fp(r).side != after.fp(r).side
+        for r in touched_refs
     )
-    changed_swap = bool(swap_ref) and (
-        before.fp(swap_ref).position != after.fp(swap_ref).position
-        or before.fp(swap_ref).rotation != after.fp(swap_ref).rotation
-    )
-    if not changed_ref and not changed_swap:
+    if not any_changed:
         return {**delta, "status": "rejected", "reason": "Proposal produced no placement change"}
+    ref = primary_ref
+    fp = after.fp(ref)
+    swap_ref = primary_swap
 
     findings = [f for f in legality.check(after, fixed=protected) if not f.fixed]
     if findings:
@@ -323,7 +366,7 @@ def refine(run: str, change: dict, out_root: Path, *, route_timeout_s: int = 180
         mask_after = candidate.with_suffix(".drc.json")
         old_mask = drc.run(original, mask_before)
         new_mask = drc.run(candidate, mask_after)
-        added = drc.new_mask_bridges(old_mask, new_mask, {ref, swap_ref} if swap_ref else {ref})
+        added = drc.new_mask_bridges(old_mask, new_mask, touched_refs)
         if added:
             return {**delta, "status": "rejected", "reason": "New solder mask bridges before routing",
                     "new_mask_bridge_count": len(added), "new_mask_bridges": added[:12],
@@ -350,9 +393,10 @@ def refine(run: str, change: dict, out_root: Path, *, route_timeout_s: int = 180
             result["s6a_verified_taps"] = s6a_mod.verify_taps_after_route(result["artifacts"]["routed_board"], live_taps)
         return result
 
+    prior_strategy = (report.get("config") or {}).get("strategy")
     cache_key = _baseline_cache_key(
         original, reference, route_timeout_s,
-        s6a_enabled=use_s6a, intent_sha256=info["sha256"],
+        s6a_enabled=use_s6a, intent_sha256=info["sha256"], strategy=prior_strategy,
     )
     cache_file = out_root.resolve() / ".refine_baseline_cache" / f"{cache_key}.json"
     cached_a = _load_cached_baseline(cache_file) if cache_baseline else None
@@ -426,10 +470,12 @@ def refine(run: str, change: dict, out_root: Path, *, route_timeout_s: int = 180
     prior_cfg = dict(report.get("config") or {})
     preserved_cfg = {
         k: prior_cfg[k]
-        for k in ("s6a", "side_policy", "floorplan", "silkscreen_policy", "fab_profile", "preserve_routing", "cluster_refs")
+        for k in ("s6a", "side_policy", "floorplan", "silkscreen_policy", "fab_profile",
+                  "preserve_routing", "cluster_refs", "strategy")
         if k in prior_cfg
     }
-    preserved_cfg.update({"s6a": use_s6a, "change": change, "router_timeout_s": route_timeout_s})
+    preserved_cfg.update({"s6a": use_s6a, "change": batch[0] if len(batch) == 1 else None,
+                          "changes": batch, "router_timeout_s": route_timeout_s})
     reviews, extra_artifacts = {}, {}
     if native:
         anchors = place_stage.get("mechanical_anchors", ())

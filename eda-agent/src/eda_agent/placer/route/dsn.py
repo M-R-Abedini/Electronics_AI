@@ -522,14 +522,25 @@ def add_class_via_rule(dsn: str, class_name: str, via_names: list[str]) -> str:
     return dsn[:net_start] + updated + dsn[end:]
 
 
-def restrict_fast_net_layers(dsn: str, board: Board, intent: dict | None) -> tuple[str, list[str]]:
-    """Keep high-speed / RF / clock / diff-pair nets strictly on signal layers adjacent to a GND plane.
+def restrict_fast_net_layers(
+    dsn: str,
+    board: Board,
+    intent: dict | None,
+    *,
+    mode: str = "auto",
+    exclude_nets: set[str] | None = None,
+) -> tuple[str, list[str]]:
+    """Keep high-speed / RF / clock / diff-pair / sensitive-analog nets on GND-adjacent signal layers.
 
-    Active on >= 4-layer boards when >= 2 signal layers sit adjacent to a GND plane AND
-    >= 1 signal layer lacks direct GND adjacency. Only restricts nets whose ALL SMD pads and
-    locked S6a routing already lie strictly inside ``gnd_adj_signals`` (so no net can ever be
-    locked off its own pad layer).
+    Active on >= 4-layer boards when >= 1 signal layer sits adjacent to a GND plane AND
+    >= 1 signal layer lacks direct GND adjacency (e.g. standard 4L Sig/GND/PWR/Sig where F.Cu
+    faces GND and B.Cu faces PWR, or 6L/8L stackups with power-adjacent inner layers).
+    Enforces ``(circuit (use_layer ...))`` at ``(class ...)`` scope via ``_apply_class_net_constraints``
+    (required by Freerouting v2.5), falling back to ``(net ...)`` scope only on minimal class-less
+    synthetic DSN fixtures. Never locks a net off any of its SMD pads or locked S6a copper.
     """
+    if mode == "off":
+        return dsn, []
     ordered = [cl for cl in sorted(board.copper_layers, key=lambda c: c.index)]
     n_layers = len(ordered)
     if n_layers < 4:
@@ -572,7 +583,7 @@ def restrict_fast_net_layers(dsn: str, board: Board, intent: dict | None) -> tup
         else:
             non_gnd_signals.append(cl.canonical)
 
-    if len(gnd_adj_signals) < 2 or not non_gnd_signals:
+    if not gnd_adj_signals or not non_gnd_signals:
         return dsn, []
 
     fast_nets: set[str] = set()
@@ -588,8 +599,10 @@ def restrict_fast_net_layers(dsn: str, board: Board, intent: dict | None) -> tup
                         fast_nets.add(str(val[k]))
         for nname, meta in (intent.get("nets") or {}).items():
             cls_val = str(((meta.get("class") or {}).get("value")) or "").upper()
-            if cls_val in ("HIGH_SPEED", "DIFF_PAIR", "CLOCK", "RF"):
+            if cls_val in ("HIGH_SPEED", "DIFF_PAIR", "CLOCK", "RF", "SENSITIVE_ANALOG"):
                 fast_nets.add(nname)
+    if exclude_nets:
+        fast_nets -= set(exclude_nets)
     if not fast_nets:
         return dsn, []
 
@@ -632,15 +645,28 @@ def restrict_fast_net_layers(dsn: str, board: Board, intent: dict | None) -> tup
     if not eligible:
         return dsn, []
 
+    layer_names = [name_by_canon.get(c, c) for c in gnd_adj_signals]
+    # Primary path: (class ... (circuit (use_layer ...))) enforced by Freerouting v2.5.
+    dsn, class_applied = _apply_class_net_constraints(
+        dsn,
+        set(eligible),
+        suffix="gnd_adj",
+        use_layers=layer_names,
+    )
+    remaining = [n for n in eligible if n not in set(class_applied)]
+    if not remaining:
+        return dsn, sorted(class_applied)
+
+    # Fallback only for minimal class-less synthetic DSN fixtures.
     net_start = dsn.find("(network")
     wiring_start = dsn.find("(wiring", net_start) if net_start >= 0 else -1
     if net_start < 0:
-        return dsn, []
+        return dsn, sorted(class_applied)
     net_end = wiring_start if wiring_start > net_start else len(dsn)
     net_block = dsn[net_start:net_end]
-    use_layers = " ".join(_token(name_by_canon.get(c, c)) for c in gnd_adj_signals)
-    applied_nets: list[str] = []
-    for nname in eligible:
+    use_layers = " ".join(_token(nm) for nm in layer_names)
+    applied_nets: list[str] = list(class_applied)
+    for nname in remaining:
         pat = re.compile(r"\(net\s+" + re.escape(_token(nname)) + r"(?=[\s)])")
         nm = pat.search(net_block)
         if nm is None:
@@ -659,7 +685,7 @@ def restrict_fast_net_layers(dsn: str, board: Board, intent: dict | None) -> tup
         applied_nets.append(nname)
     if not applied_nets:
         return dsn, []
-    return dsn[:net_start] + net_block + dsn[net_end:], applied_nets
+    return dsn[:net_start] + net_block + dsn[net_end:], sorted(set(applied_nets))
 
 
 def _apply_class_net_constraints(
@@ -917,7 +943,18 @@ def restrict_power_hv_outer_layers(
             inner_plane_nets.add(znet)
 
     groups = hv_power_and_switch_nets(board, intent)
-    candidates = (groups["hv_power"] | groups["switch_nodes"]) - inner_plane_nets
+    waived_hv_nets: set[str] = set()
+    if intent:
+        from ..intent import model as _intent_model
+
+        for c in intent.get("waivers") or ():
+            if _intent_model.is_valid_waiver_claim(c) and c["value"]["rule"] == "hv_power_on_inner_layer":
+                tgt = c["value"]["target"]
+                if tgt == "*":
+                    waived_hv_nets |= groups["hv_power"]
+                else:
+                    waived_hv_nets.add(tgt)
+    candidates = ((groups["hv_power"] - waived_hv_nets) | groups["switch_nodes"]) - inner_plane_nets
     if not candidates:
         return dsn, []
 
@@ -1116,6 +1153,63 @@ def enforce_mains_trace_width_floor(
             buckets[eff_w],
             suffix=suf,
             min_width_val=eff_w * scale,
+        )
+        applied_all.extend(applied)
+    return dsn, sorted(set(applied_all))
+
+
+def apply_intent_net_layer_rules(
+    dsn: str,
+    board: Board,
+    intent: dict | None = None,
+) -> tuple[str, list[str]]:
+    """Enforce validated ``intent['net_layer_rules']`` at DSN ``(class ...)`` scope.
+
+    Never unlocks a net off its SMD pads or lowers width below existing board/mains rules.
+    """
+    if not intent or not intent.get("net_layer_rules"):
+        return dsn, []
+    from ..intent import model as _intent_model
+
+    ordered = [cl for cl in sorted(board.copper_layers, key=lambda c: c.index)]
+    by_canon = {cl.name: cl.canonical for cl in ordered}
+    name_by_canon = {cl.canonical: cl.name for cl in ordered}
+    unit = _UNIT.search(dsn)
+    scale = _SCALE.get(unit.group(1), 1000.0) if unit else 1000.0
+
+    applied_all: list[str] = []
+    for idx, c in enumerate(intent.get("net_layer_rules") or ()):
+        if not _intent_model.is_hard(c):
+            continue
+        val = c.get("value") or {}
+        nname = str(val.get("net") or "")
+        raw_layers = list(val.get("allowed_layers") or ())
+        if not nname or not raw_layers:
+            continue
+        allowed_canons = {by_canon.get(lyr, lyr) for lyr in raw_layers if lyr in by_canon or lyr in name_by_canon}
+        if not allowed_canons:
+            continue
+        # Safety check: never lock off any SMD pad of this net
+        ok = True
+        for fp in board.footprints:
+            for pad in fp.pads:
+                if pad.net == nname and pad.kind == "smd":
+                    if not ({by_canon.get(lyr, lyr) for lyr in pad.layers} <= allowed_canons):
+                        ok = False
+                        break
+            if not ok:
+                break
+        if not ok:
+            continue
+        ordered_names = [name_by_canon[cl.canonical] for cl in ordered if cl.canonical in allowed_canons]
+        mw = val.get("min_width_mm")
+        min_w_val = (float(mw) * scale) if mw is not None else None
+        dsn, applied = _apply_class_net_constraints(
+            dsn,
+            {nname},
+            suffix=f"nlr_{idx}",
+            use_layers=ordered_names,
+            min_width_val=min_w_val,
         )
         applied_all.extend(applied)
     return dsn, sorted(set(applied_all))

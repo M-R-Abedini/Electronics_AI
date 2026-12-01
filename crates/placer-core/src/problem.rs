@@ -575,10 +575,10 @@ impl Problem {
             Some(m) if m.len() >= 2 => m,
             _ => return 0.0,
         };
-        const ALIGN_TOL: f64 = 0.15;
-        const FUNNEL_MAX: f64 = 1.25;
+        const ALIGN_TOL: f64 = 0.045;
+        const FUNNEL_MAX: f64 = 0.95;
         const INV_SPAN: f64 = 1.0 / (FUNNEL_MAX - ALIGN_TOL);
-        const RAD2: f64 = 64.0; // ALIGN_RADIUS_MM = 8.0
+        const RAD2: f64 = 25.0; // ALIGN_RADIUS_MM = 5.0 (exact parity with Python metrics.regularity)
         let mut pen = 0.0;
         for &a in members {
             let ax = self.parts[a].x;
@@ -897,6 +897,95 @@ impl Problem {
         }
         self.scratch = cand;
         ok
+    }
+
+    /// Soft-overlap query for Phase-1 tunneling SA: strictly enforces outline, holes, side obstacles,
+    /// and fixed-part non-overlap (returning `None` on any hard wall), and returns the total overlap
+    /// area (mm^2) against other movable parts on the same side.
+    pub fn soft_overlap_at(&mut self, i: usize, x: f64, y: f64, r: u8) -> Option<f64> {
+        let inner = placed_rect(&self.parts[i].local, x, y, r);
+        let half_gap = self.gap / 2.0;
+        let rect = inner.expand(half_gap);
+        if !self.parts[i].fixed {
+            let outline_box = placed_rect(&self.parts[i].outline_local, x, y, r);
+            if self.parts[i].sub_rects.is_empty() {
+                if !self.outline.contains_rect(&outline_box) {
+                    return None;
+                }
+                let obs_box = placed_rect(&self.parts[i].obstacle_local, x, y, r);
+                if self.hits_side_obstacle(self.parts[i].side, &obs_box) {
+                    return None;
+                }
+            } else {
+                if !self.outline.contains_rect(&outline_box) {
+                    for sr in &self.parts[i].sub_rects {
+                        if !self.outline.contains_rect(&placed_rect(sr, x, y, r)) {
+                            return None;
+                        }
+                    }
+                }
+                for sr in &self.parts[i].sub_rects {
+                    if self.hits_side_obstacle(self.parts[i].side, &placed_rect(sr, x, y, r)) {
+                        return None;
+                    }
+                }
+            }
+            if let Some(opp) = self.parts[i].opp_local {
+                let opp_box = placed_rect(&opp, x, y, r);
+                if self.hits_opp_side_obstacle(1 - self.parts[i].side, &opp_box) {
+                    return None;
+                }
+            }
+        }
+        let side = self.parts[i].side;
+        let opp_local = self.parts[i].opp_local;
+        let mut cand = std::mem::take(&mut self.scratch);
+        self.index.candidates(side, &rect, &mut cand);
+        if let Some(opp) = opp_local {
+            let opp_rect = placed_rect(&opp, x, y, r).expand(half_gap);
+            self.index.candidates_append(1 - side, &opp_rect, &mut cand);
+        }
+        let mut ovl = 0.0_f64;
+        for &j in &cand {
+            let j = j as usize;
+            if j == i || !self.placed[j] {
+                continue;
+            }
+            let pj = &self.parts[j];
+            if pj.fixed {
+                if parts_collide(&self.parts[i], (x, y, r), pj, (pj.x, pj.y, pj.r), half_gap) {
+                    self.scratch = cand;
+                    return None;
+                }
+                continue;
+            }
+            if pj.side == side {
+                let rj = placed_rect(&pj.local, pj.x, pj.y, pj.r).expand(half_gap);
+                let ox = rect.x1.min(rj.x1) - rect.x0.max(rj.x0);
+                let oy = rect.y1.min(rj.y1) - rect.y0.max(rj.y0);
+                if ox > 0.0 && oy > 0.0 {
+                    ovl += ox * oy;
+                }
+            }
+        }
+        self.scratch = cand;
+        Some(ovl)
+    }
+
+    /// Total movable-movable overlap area (mm^2) across all currently placed parts.
+    pub fn total_movable_overlap(&mut self) -> f64 {
+        let mut sum = 0.0;
+        let n = self.parts.len();
+        for i in 0..n {
+            if self.parts[i].fixed || !self.placed[i] {
+                continue;
+            }
+            let (x, y, r) = (self.parts[i].x, self.parts[i].y, self.parts[i].r);
+            if let Some(ovl) = self.soft_overlap_at(i, x, y, r) {
+                sum += ovl;
+            }
+        }
+        0.5 * sum
     }
 
     /// Check whether swapping `(i -> xi, yi, ri)` and `(j -> xj, yj, rj)` is legal

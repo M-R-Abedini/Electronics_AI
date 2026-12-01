@@ -176,6 +176,18 @@ def test_cross_client_intent_parity_yields_identical_hash_and_placement(tmp_path
         0.95,
         ref="U1 datasheet p.12",
     )
+    base_intent["custom_repulsions"] = [
+        model.claim({"refs_a": ["R1"], "refs_b": ["R2"], "min_mm": 4.0, "weight": 5.0}, "user", 1.0, confirmed=True),
+    ]
+    base_intent["custom_affinities"] = [
+        model.claim({"refs_a": ["C1"], "refs_b": ["U1"], "weight": 4.0}, "user", 1.0, confirmed=True),
+    ]
+    base_intent["net_layer_rules"] = [
+        model.claim({"net": "SIG1", "allowed_layers": ["F.Cu", "B.Cu"]}, "user", 1.0, confirmed=True),
+    ]
+    base_intent["waivers"] = [
+        model.claim({"rule": "esd_to_connector", "target": "*", "reason": "chassis protection upstream"}, "user", 1.0, confirmed=True),
+    ]
 
     # Client A (Codex): original ordering, empty questions
     codex_intent = json.loads(json.dumps(base_intent))
@@ -189,6 +201,15 @@ def test_cross_client_intent_parity_yields_identical_hash_and_placement(tmp_path
     ag_intent["nets"] = dict(reversed(list(ag_intent.get("nets", {}).items())))
     ag_intent["diff_pairs"] = list(reversed(ag_intent.get("diff_pairs", [])))
     ag_intent["blocks"] = list(reversed(ag_intent.get("blocks", [])))
+    ag_intent["custom_repulsions"] = [
+        model.claim({"refs_a": ["R2"], "refs_b": ["R1"], "min_mm": 4.0, "weight": 5.0}, "user", 1.0, confirmed=True),
+    ]
+    ag_intent["custom_affinities"] = [
+        model.claim({"refs_a": ["U1"], "refs_b": ["C1"], "weight": 4.0}, "user", 1.0, confirmed=True),
+    ]
+    ag_intent["net_layer_rules"] = [
+        model.claim({"net": "SIG1", "allowed_layers": ["B.Cu", "F.Cu"]}, "user", 1.0, confirmed=True),
+    ]
     ag_intent["questions"] = [{"kind": "info", "note": "informational note excluded from canonical hash"}]
     ag_path = tmp_path / "antigravity.design_intent.json"
     ag_path.write_text(json.dumps(ag_intent, sort_keys=False), encoding="utf-8")

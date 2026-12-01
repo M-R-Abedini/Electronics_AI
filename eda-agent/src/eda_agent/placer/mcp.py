@@ -24,6 +24,7 @@ from typing import Any
 from mcp import types
 
 from . import report as run_report
+from .eval import metrics
 from .eval.score import evaluate
 from .io.kicad import read_board
 from .ir import Board
@@ -206,6 +207,7 @@ def _inspect_summary(board: Board) -> dict:
         "fixed_parts": sorted(board.fixed_refs()),
         "copper_layers": [cl.name for cl in board.copper_layers],
         "board_area_mm2": board.board_area_mm2,
+        "utilization": metrics.board_utilization(board),
         "outline_valid": board.outline_valid,
         "schematic_hierarchy": {"sheets": sheets, "sheet_count": len(sheets), "multi_unit_ics": multi_unit_ics},
         "bga_packages": bga_packages,
@@ -298,16 +300,40 @@ class PlacerService:
                               "default": "ipc_standard"},
               "keep_placement": {"type": "boolean", "default": False},
               "router_timeout_s": {"type": "integer", "minimum": 15, "maximum": 1800},
-              "intent_path": _STRING, "schematic_path": _STRING, "floorplan": {"type": "boolean", "default": False}},
+              "intent_path": _STRING, "schematic_path": _STRING, "floorplan": {"type": "boolean", "default": False},
+              "strategy": {
+                  "type": "object",
+                  "additionalProperties": False,
+                  "properties": {
+                      "placement_mode": {"type": "string", "enum": ["best", "analytical", "sa_only", "sa"]},
+                      "regularity_weight": {"type": ["number", "null"], "minimum": 0.0, "maximum": 20.0},
+                      "crossing_weight": {"type": ["number", "null"], "minimum": 0.0, "maximum": 25.0},
+                      "restarts": {"type": ["integer", "null"], "minimum": 1, "maximum": 8},
+                      "soft_overlap_phase": {"type": "boolean"},
+                      "s6a_mains_highways": {"type": "boolean"},
+                      "s6a_power_first": {"type": "boolean"},
+                      "s6a_escape_signals": {"type": "boolean"},
+                      "s6a_microvia": {"type": "string", "enum": ["auto", "on", "off"]},
+                      "hv_outer_only": {"type": "string", "enum": ["auto", "on", "off"]},
+                      "fast_net_layer_lock": {"type": "string", "enum": ["auto", "strict", "off"]},
+                      "closed_loop_repair": {"type": "string", "enum": ["auto", "off"]},
+                      "stackup_policy": {"type": "string", "enum": ["locked", "propose"]},
+                      "compact_outline": {"type": "boolean"},
+                      "center_on_sheet": {"type": "boolean"},
+                  },
+              }},
              ["board_path"], False),
             ("place_cluster",
              ("Optimize selected footprints in an existing KiCad board. Holds all other poses fixed and writes a new "
               "board with stale copper zone fills cleared while preserving zone definitions and rule areas. Default "
               "preserve_routing='none' clears all tracks (placement-only); preserve_routing='outside_cluster' enables "
               "Safe ECO mode, keeping healthy copper outside the moved cluster while surgically removing only tracks "
-              "and vias invalidated by moved pads or dangling stubs."),
+              "and vias invalidated by moved pads or dangling stubs. Pass route=true (requires preserve_routing="
+              "'outside_cluster') to route the moved cluster in Safe ECO mode."),
              {"board_path": _STRING, "refs": {"type": "array", "items": _STRING, "minItems": 1, "uniqueItems": True},
               "intent_path": _STRING, "seed": {"type": "integer", "minimum": 0, "default": 0},
+              "route": {"type": "boolean", "default": False},
+              "router_timeout_s": {"type": "integer", "minimum": 15, "maximum": 1800},
               "preserve_routing": {"type": "string", "enum": ["none", "outside_cluster"], "default": "none"},
               "silkscreen_policy": {"type": "string",
                                     "enum": ["auto", "ipc_standard", "dense", "assembly_only", "off"],
@@ -331,29 +357,47 @@ class PlacerService:
               "offset": {"type": "integer", "minimum": 0, "default": 0},
               "include_images": {"type": "boolean", "default": True}}, ["run"], True),
             ("refine",
-             ("Experimentally test one local placement proposal on independent copies using equal routing budgets. "
-              "Use preview=true to see legal pad-relative moves and escape changes before routing. "
+             ("Experimentally test one local placement proposal ('change') or an atomic multi-part batch ('changes', "
+              "1..6 unique footprints, step_mm up to 15 mm, up to 12 rounds) on independent copies using equal routing "
+              "budgets. Use preview=true to see legal pad-relative moves and escape changes before routing. "
               "Returns the prior board on regressions or an inconclusive result. Never applies changes to the source."),
-             {"run": _STRING, "change": {"type": "object", "additionalProperties": False, "properties": {
-                 "ref": _STRING, "rotation_deg": {"type": "integer", "enum": [0, 90, 180, 270]},
-                 "toward_ref": _STRING, "away_from_ref": _STRING, "swap_with_ref": _STRING, "target_pad": _STRING,
-                 "block_refs": {"type": "array", "items": _STRING},
-                 "passive_align": {"type": "boolean"},
-                 "side_flip": {"type": "boolean"},
-                 "allow_side_flip": {"type": "boolean"},
-                 "step_mm": {"type": "number", "minimum": 0.05, "maximum": 3},
-                 "confidence": {"type": "number", "minimum": 0, "maximum": 1}},
-                 "required": ["ref", "confidence"],
-                 "anyOf": [{"required": ["rotation_deg"]}, {"required": ["toward_ref"]},
-                           {"required": ["away_from_ref"]}, {"required": ["swap_with_ref"]},
-                           {"required": ["passive_align"]}, {"required": ["side_flip"]}]},
+             {"run": _STRING,
+              "change": {"type": "object", "additionalProperties": False, "properties": {
+                  "ref": _STRING, "rotation_deg": {"type": "integer", "enum": [0, 90, 180, 270]},
+                  "toward_ref": _STRING, "away_from_ref": _STRING, "swap_with_ref": _STRING, "target_pad": _STRING,
+                  "block_refs": {"type": "array", "items": _STRING},
+                  "passive_align": {"type": "boolean"},
+                  "side_flip": {"type": "boolean"},
+                  "allow_side_flip": {"type": "boolean"},
+                  "step_mm": {"type": "number", "minimum": 0.05, "maximum": 15},
+                  "confidence": {"type": "number", "minimum": 0, "maximum": 1}},
+                  "required": ["ref", "confidence"],
+                  "anyOf": [{"required": ["rotation_deg"]}, {"required": ["toward_ref"]},
+                            {"required": ["away_from_ref"]}, {"required": ["swap_with_ref"]},
+                            {"required": ["passive_align"]}, {"required": ["side_flip"]}]},
+              "changes": {"type": "array", "minItems": 1, "maxItems": 6, "items": {
+                  "type": "object", "additionalProperties": False, "properties": {
+                      "ref": _STRING, "rotation_deg": {"type": "integer", "enum": [0, 90, 180, 270]},
+                      "toward_ref": _STRING, "away_from_ref": _STRING, "swap_with_ref": _STRING, "target_pad": _STRING,
+                      "block_refs": {"type": "array", "items": _STRING},
+                      "passive_align": {"type": "boolean"},
+                      "side_flip": {"type": "boolean"},
+                      "allow_side_flip": {"type": "boolean"},
+                      "step_mm": {"type": "number", "minimum": 0.05, "maximum": 15},
+                      "confidence": {"type": "number", "minimum": 0, "maximum": 1}},
+                  "required": ["ref", "confidence"],
+                  "anyOf": [{"required": ["rotation_deg"]}, {"required": ["toward_ref"]},
+                            {"required": ["away_from_ref"]}, {"required": ["swap_with_ref"]},
+                            {"required": ["passive_align"]}, {"required": ["side_flip"]}]}},
               "preview": {"type": "boolean", "default": False},
-              "route_timeout_s": {"type": "integer", "minimum": 15, "maximum": 600, "default": 180}}, ["run", "change"], False),
+              "route_timeout_s": {"type": "integer", "minimum": 15, "maximum": 600, "default": 180}},
+             ["run"], False),
             ("apply",
              ("Safely apply a verified placement/routing run (F7). Default adapter='kicad_file' with in_place=false "
               "writes to a new sibling file so the original board stays untouched (principle P8). Explicit "
               "in_place=true checks gates and live SHA-256 against stale edits, takes a verified backup, and swaps "
-              "atomically with <2s revert via placer__revert. adapter='altium_plan' emits a Level-1 (no-flip) "
+              "atomically with <2s revert via placer__revert. Pass center_on_sheet=true to center the delivered board "
+              "on its drawing sheet with post-shift DRC verification. adapter='altium_plan' emits a Level-1 (no-flip) "
               "apply+revert delta bundle."),
              {"run": _STRING,
               "adapter": {"type": "string", "enum": ["kicad_file", "altium_plan", "kicad_ipc"], "default": "kicad_file"},
@@ -363,6 +407,7 @@ class PlacerService:
               "allow_failed_gates": {"type": "boolean", "default": False},
               "force_stale": {"type": "boolean", "default": False},
               "allow_flip": {"type": "boolean", "default": False},
+              "center_on_sheet": {"type": "boolean", "default": False},
               "dry_run": {"type": "boolean", "default": False}}, ["run"], False),
             ("revert",
              ("Revert a previous placer__apply transaction in under 2 seconds with SHA-256 verification. "
@@ -464,7 +509,7 @@ class PlacerService:
                     intent_path: str | None = None, floorplan: bool = False, schematic_path: str | None = None,
                     s6a: bool = True, silkscreen_policy: str = "assembly_only",
                     fab_profile: str = "ipc_standard", keep_placement: bool = False,
-                    router_timeout_s: int | None = None) -> dict:
+                    router_timeout_s: int | None = None, strategy: dict[str, Any] | None = None) -> dict:
         from .place.pipeline import place_board
 
         board_name = Path(board_path).stem
@@ -473,7 +518,7 @@ class PlacerService:
                           seed=seed, route=route, router_timeout_s=router_timeout_s,
                           intent_path=intent_path, floorplan=floorplan,
                           schematic_path=schematic_path, s6a=s6a, silkscreen_policy=silkscreen_policy,
-                          fab_profile=fab_profile, keep_placement=keep_placement)
+                          fab_profile=fab_profile, keep_placement=keep_placement, strategy=strategy)
         info = rep["stages"]["place"]
         s6a_info = rep["stages"].get("s6a")
         silk_info = info.get("silkscreen")
@@ -514,21 +559,28 @@ class PlacerService:
         }
 
     def place_cluster(self, board_path: str, refs: list[str], intent_path: str | None = None, seed: int = 0,
+                      route: bool = False, router_timeout_s: int | None = None,
                       preserve_routing: str = "none", silkscreen_policy: str = "assembly_only",
                       fab_profile: str = "ipc_standard") -> dict:
         from .place.pipeline import place_board
 
+        if route and preserve_routing != "outside_cluster":
+            raise ValueError("placer__place_cluster with route=True requires preserve_routing='outside_cluster' (Safe ECO)")
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         rep = place_board(board_path, out_dir=self.runs / f"{Path(board_path).stem}-cluster-{stamp}",
-                          seed=seed, route=False, intent_path=intent_path, floorplan=True, cluster_refs=refs,
+                          seed=seed, route=route, router_timeout_s=router_timeout_s,
+                          intent_path=intent_path, floorplan=True, cluster_refs=refs,
                           preserve_routing=preserve_routing, silkscreen_policy=silkscreen_policy,
                           fab_profile=fab_profile)
         return {"passed": rep["passed"], "gates": rep["gates"], "refs": refs,
                 "quality": _quality_summary(rep),
+                "drc_signoff": _drc_signoff(rep),
                 "zones_require_refill": rep["stages"]["place"].get("zones_require_refill", False),
                 "preserve_routing": rep["stages"]["place"].get("preserve_routing"),
                 "silkscreen": rep["stages"]["place"].get("silkscreen"),
-                "placed_board": rep["artifacts"]["placed_board"], "gallery": rep["artifacts"]["gallery"],
+                "placed_board": rep["artifacts"]["placed_board"],
+                "routed_board": rep["artifacts"].get("routed_board"),
+                "gallery": rep["artifacts"]["gallery"],
                 "run_report": str(Path(rep["artifacts"]["run_dir"]) / "run_report.json")}
 
     def gallery(self, runs: list[str], title: str = "Placement gallery",
@@ -735,7 +787,8 @@ class PlacerService:
                         "lint": ({k: lint[k] for k in ("score", "critical_errors", "warnings", "has_copper")}
                                  if lint else None),
                         "critical_loops": evaluation["metrics"]["critical_loops"],
-                        "regularity": evaluation["metrics"]["regularity"]},
+                        "regularity": evaluation["metrics"]["regularity"],
+                        "utilization": evaluation["metrics"].get("utilization")},
             "pro_score": evaluation["pro_score"],
             "silkscreen": silk_mod.audit_board(routed_board if routed_board is not None else board),
             "route": ({k: routed["metrics"][k] for k in ("coverage", "unrouted", "vias", "track_length_mm",
@@ -776,10 +829,11 @@ class PlacerService:
             structuredContent=value,
         )
 
-    def refine(self, run: str, change: dict, route_timeout_s: int = 180, preview: bool = False) -> dict[str, Any]:
+    def refine(self, run: str, change: dict | None = None, changes: list[dict] | None = None,
+               route_timeout_s: int = 180, preview: bool = False) -> dict[str, Any]:
         from .refine import refine
 
-        return refine(run, change, self.runs, route_timeout_s=route_timeout_s, preview=preview)
+        return refine(run, change, self.runs, changes=changes, route_timeout_s=route_timeout_s, preview=preview)
 
     def apply(
         self,
@@ -791,6 +845,7 @@ class PlacerService:
         allow_failed_gates: bool = False,
         force_stale: bool = False,
         allow_flip: bool = False,
+        center_on_sheet: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         from .apply import apply_run
@@ -805,6 +860,7 @@ class PlacerService:
             allow_failed_gates=allow_failed_gates,
             force_stale=force_stale,
             allow_flip=allow_flip,
+            center_on_sheet=center_on_sheet,
             dry_run=dry_run,
         )
 

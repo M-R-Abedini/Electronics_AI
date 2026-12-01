@@ -1100,7 +1100,7 @@ def questions(intent: dict) -> list[dict]:
             out.append({"ref": ref, "about": "target", "draft": role, "critical": crit,
                         "candidates": tv.get("candidates", []), "net": tv.get("net"),
                         "why": target["source"].get("ref", "")})
-    for pair in intent["diff_pairs"]:
+    for pair in intent.get("diff_pairs", []):
         if model.is_uncertain(pair):
             out.append({"pair": [pair["value"]["positive"], pair["value"]["negative"]], "about": "diff_pair",
                         "critical": True, "why": pair["source"].get("ref", "")})
