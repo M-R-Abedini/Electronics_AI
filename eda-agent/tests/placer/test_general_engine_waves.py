@@ -249,3 +249,82 @@ def test_wave3_rust_soft_tunnel_rail_snap_and_edge_rails_arrays():
     assert abs(d_led - 2.65) < 0.02
     assert abs(d_pair - 4.2) < 0.02
 
+
+def test_wave4_s6b_multi_domain_planes_net_tie_holes_and_opt_in_compact_outline():
+    from eda_agent.placer.intent import model
+    from eda_agent.placer.place import mechanical
+    from eda_agent.placer.route import s6b
+
+    layers = [
+        CopperLayer("F.Cu", "F.Cu", 0, "signal"),
+        CopperLayer("In1.Cu", "In1.Cu", 1, "power"),
+        CopperLayer("In2.Cu", "In2.Cu", 2, "power"),
+        CopperLayer("B.Cu", "B.Cu", 3, "signal"),
+    ]
+    sq = [(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)]
+    fps = [
+        Footprint("U1", "AFE", "SOIC-8", 20.0, 30.0, 0.0, "F",
+                  pads=[Pad("1", "AGND", (-1.0, 0.0), (0.6, 1.0), layers=("F.Cu",)),
+                        Pad("2", "AGND", (-1.0, 1.0), (0.6, 1.0), layers=("F.Cu",)),
+                        Pad("3", "+5V", (1.0, 0.0), (0.6, 1.0), layers=("F.Cu",)),
+                        Pad("4", "+5V", (1.0, 1.0), (0.6, 1.0), layers=("F.Cu",))],
+                  courtyard=Courtyard("file", [sq]), uuid="u-U1"),
+        Footprint("Q1", "FET", "D2PAK", 75.0, 30.0, 0.0, "F",
+                  pads=[Pad("1", "PGND", (-1.0, 0.0), (1.0, 1.5), layers=("F.Cu",)),
+                        Pad("2", "PGND", (-1.0, 1.0), (1.0, 1.5), layers=("F.Cu",)),
+                        Pad("3", "+12V", (1.0, 0.0), (1.0, 1.5), layers=("F.Cu",)),
+                        Pad("4", "+12V", (1.0, 1.0), (1.0, 1.5), layers=("F.Cu",))],
+                  courtyard=Courtyard("file", [sq]), uuid="u-Q1"),
+        Footprint("NT1", "NetTie", "NetTie:NetTie-2_SMD_Pad0.5mm", 45.0, 30.0, 0.0, "F",
+                  pads=[Pad("1", "AGND", (-0.5, 0.0), (0.5, 0.5), layers=("F.Cu",)),
+                        Pad("2", "PGND", (0.5, 0.0), (0.5, 0.5), layers=("F.Cu",))],
+                  courtyard=Courtyard("file", [[(-1, -1), (1, -1), (1, 1), (-1, 1)]]), uuid="u-NT1"),
+        Footprint("H1", "M3", "MountingHole_3.2mm_M3", 4.0, 4.0, 0.0, "F",
+                  pads=[Pad("1", "", (0.0, 0.0), (3.2, 3.2), kind="np_thru_hole", drill=(3.2, 3.2), layers=("*.Cu",))],
+                  courtyard=Courtyard("file", [[(-3, -3), (3, -3), (3, 3), (-3, 3)]]), uuid="u-H1"),
+    ]
+    b = Board(
+        name="multi_domain_4l",
+        footprints=fps,
+        outline=[Outline([(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)])],
+        board_area_mm2=6000.0,
+        copper_layers=layers,
+        netclasses=[NetClass("Default", 0.2, 0.2, 0.6, 0.3)],
+        nets=[Net("AGND", "Default", 3), Net("PGND", "Default", 3),
+              Net("+5V", "Default", 2), Net("+12V", "Default", 2)],
+        stackup=Stackup("complete", [StackupLayer(l.name, "copper") for l in layers], []),
+        rules={"min_clearance": 0.2, "copper_edge_clearance": 0.3},
+    )
+    derive(b)
+
+    # 1. Default stackup_policy="locked" NEVER synthesizes zones
+    locked = s6b.propose_planes(b, stackup_policy="locked")
+    assert locked["applied"] is False
+
+    # 2. stackup_policy="propose" partitions In1.Cu (AGND|PGND) & In2.Cu (+5V|+12V), detects NT1 & H1 keepout
+    prop = s6b.propose_planes(b, stackup_policy="propose")
+    assert prop["applied"] is True
+    in1_nets = {z["net"] for z in prop["zones"] if z["layers"] == ["In1.Cu"]}
+    in2_nets = {z["net"] for z in prop["zones"] if z["layers"] == ["In2.Cu"]}
+    assert in1_nets == {"AGND", "PGND"}
+    assert in2_nets == {"+5V", "+12V"}
+    assert len(prop["net_ties"]) == 1 and prop["net_ties"][0]["ref"] == "NT1"
+    assert len(prop["mounting_hole_keepouts"]) == 1
+    assert prop["mounting_hole_keepouts"][0]["radius_mm"] > 2.9  # 1.6 + 1.3 mm
+
+    # 3. Opt-in compact_outline shrinks under-utilized board while blocking if a preserved edge part falls outside
+    comp, info = mechanical.compact_outline(b)
+    assert info["applied"] is True
+    assert comp.board_area_mm2 < b.board_area_mm2
+
+    blocked_intent = {
+        "mechanical": {
+            "Q1": model.claim({"mode": "preserve"}, "user", 1.0, confirmed=True),
+        }
+    }
+    b.fp("Q1").x = 96.0
+    comp2, info2 = mechanical.compact_outline(b, intent=blocked_intent)
+    assert info2["applied"] is False
+    assert "blocked_by_preserved:Q1" in info2["reason"]
+
+

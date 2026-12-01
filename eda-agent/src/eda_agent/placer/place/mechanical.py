@@ -355,6 +355,65 @@ def anchor(board: Board, intent: dict) -> tuple[Board, list[dict]]:
     return placed, results
 
 
+def compact_outline(board: Board, intent: dict | None = None, *, target_utilization: float = 0.45) -> tuple[Board, dict]:
+    """Opt-in Stage-0 rectangular board outline compaction (ONLY when explicitly requested).
+
+    Never mutates boards with fixed mechanical preserve locks outside the target box, non-rectangular
+    outlines, or already-dense boards (max_side_utilization >= 0.36). Scales mounting holes proportionally.
+    """
+    from ..eval.metrics import board_utilization
+
+    util = board_utilization(board)
+    if not util.get("available") or not util.get("can_compact"):
+        return board, {"applied": False, "reason": "not_compactable", "before": util}
+    if len(board.outline) != 1 or board.outline[0].holes:
+        return board, {"applied": False, "reason": "non_simple_outline", "before": util}
+    ring = board.outline[0].outer
+    xs = [p[0] for p in ring]
+    ys = [p[1] for p in ring]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    # Require rectangular outline
+    if any(min(abs(px - x0), abs(px - x1)) > 0.05 or min(abs(py - y0), abs(py - y1)) > 0.05 for px, py in ring):
+        return board, {"applied": False, "reason": "non_rectangular_outline", "before": util}
+    bw, bh = x1 - x0, y1 - y0
+    scale = min(0.95, max(0.55, math.sqrt(util["max_side_utilization"] / target_utilization)))
+    new_w = max(40.0, math.ceil(bw * scale))
+    new_h = max(32.0, math.ceil(bh * scale))
+    if new_w >= bw - 2.0 and new_h >= bh - 2.0:
+        return board, {"applied": False, "reason": "negligible_reduction", "before": util}
+
+    # Refuse compaction if any mechanically preserved part would fall outside the compacted outline
+    nx0 = round(0.5 * (x0 + x1) - 0.5 * new_w, 2)
+    ny0 = round(0.5 * (y0 + y1) - 0.5 * new_h, 2)
+    nx1, ny1 = round(nx0 + new_w, 2), round(ny0 + new_h, 2)
+    mech = (intent or {}).get("mechanical") or {}
+    for ref, claim in mech.items():
+        if (claim.get("value") or {}).get("mode") == "preserve":
+            fp = board.fp(ref)
+            if not (nx0 + 1.0 <= fp.x <= nx1 - 1.0 and ny0 + 1.0 <= fp.y <= ny1 - 1.0):
+                return board, {"applied": False, "reason": f"blocked_by_preserved:{ref}", "before": util}
+
+    out = board.copy()
+    out.outline = [replace(out.outline[0], outer=[(nx0, ny0), (nx1, ny0), (nx1, ny1), (nx0, ny1)])]
+    out.board_area_mm2 = round(new_w * new_h, 2)
+    sx, sy = new_w / bw, new_h / bh
+    # Proportionally scale corner mounting holes / unlocked footprints into the compacted box
+    for fp in out.footprints:
+        if fp.prefix in ("H", "MH") or (len(fp.pads) == 1 and fp.pads[0].kind == "np_thru_hole"):
+            dx = fp.x - x0
+            dy = fp.y - y0
+            fp.x = round(nx0 + (dx if dx <= 6.0 else (new_w - (bw - dx) if (bw - dx) <= 6.0 else dx * sx)), 3)
+            fp.y = round(ny0 + (dy if dy <= 6.0 else (new_h - (bh - dy) if (bh - dy) <= 6.0 else dy * sy)), 3)
+    after_util = board_utilization(out)
+    return out, {
+        "applied": True,
+        "before_size_mm": [round(bw, 2), round(bh, 2)],
+        "after_size_mm": [round(new_w, 2), round(new_h, 2)],
+        "before": util,
+        "after": after_util,
+    }
+
+
 def _candidates(fp, bounds, angles):
     from .problem import local_box
 

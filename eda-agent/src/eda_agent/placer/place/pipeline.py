@@ -1449,6 +1449,17 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
 
         root.mkdir(parents=True, exist_ok=True)
         try:
+            if not eco_preserve and eff_strategy["stackup_policy"] == "propose":
+                from ..route import s6b as s6b_mod
+
+                s6b_ir = read_board(route_input)
+                s6b_prop = s6b_mod.propose_planes(s6b_ir, intent, stackup_policy="propose")
+                if s6b_prop.get("applied"):
+                    s6b_board = root / "s6b" / route_input.name
+                    s6b_board.parent.mkdir(parents=True, exist_ok=True)
+                    s6b_applied = s6b_mod.apply_proposed_planes(route_input, s6b_board, s6b_prop)
+                    if s6b_applied.get("applied") and s6b_applied.get("board"):
+                        route_input = Path(s6b_applied["board"])
             if eco_preserve:
                 route_input = lock_routing_copy(artifact, root / f"{board.name}.eco_locked.kicad_pcb")
             elif s6a:
