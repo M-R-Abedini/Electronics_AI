@@ -804,6 +804,8 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
                         continue
                     pb.affinities.append(([center_pin[fp.ref], anchor_pin], SHEET_COHESION_WEIGHT))
                     pb.sheet_cohesion_links += 1
+    if intent:
+        intent = model.canonical(intent)
     # Inject Bounded Freedom custom_repulsions & custom_affinities unconditionally (never shrinking safety walls)
     if (intent or {}).get("custom_repulsions"):
         rep_max_mm: dict[tuple[int, int], float] = {}
