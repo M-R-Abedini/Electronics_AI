@@ -131,10 +131,21 @@ def canonical(intent: dict) -> dict:
                 if key in target["value"]:
                     target["value"][key] = _sorted_unique(target["value"][key])
     for block in doc.get("blocks", []):
-        block["value"]["members"] = _sorted_unique(block["value"]["members"])
-    doc["blocks"] = sorted(doc.get("blocks", []), key=lambda b: natural_key(b["value"]["name"]))
-    doc["diff_pairs"] = sorted(doc.get("diff_pairs", []),
-                               key=lambda p: (p["value"]["positive"], p["value"]["negative"]))
+        if isinstance(block, dict):
+            bv = block.get("value") if isinstance(block.get("value"), dict) else block
+            if "members" in bv:
+                bv["members"] = _sorted_unique(bv["members"])
+    doc["blocks"] = sorted(
+        doc.get("blocks", []),
+        key=lambda b: natural_key((b.get("value") if isinstance(b.get("value"), dict) else b).get("name", "")),
+    )
+    doc["diff_pairs"] = sorted(
+        doc.get("diff_pairs", []),
+        key=lambda p: (
+            (p.get("value") if isinstance(p.get("value"), dict) else p).get("positive", ""),
+            (p.get("value") if isinstance(p.get("value"), dict) else p).get("negative", ""),
+        ),
+    )
     for key in ("parts", "nets", "power_w"):
         if key in doc:
             doc[key] = dict(sorted(doc[key].items(), key=lambda kv: natural_key(kv[0])))
