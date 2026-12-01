@@ -301,6 +301,31 @@ impl PlacementProblem {
         ])
     }
 
+    #[pyo3(signature = (iterations, seed, r0, r1, t0=0.0))]
+    fn anneal_soft_tunnel(
+        &mut self,
+        py: Python<'_>,
+        iterations: usize,
+        seed: u64,
+        r0: f64,
+        r1: f64,
+        t0: f64,
+    ) -> HashMap<String, f64> {
+        let s = py.detach(|| sa::anneal_soft_tunnel(&mut self.inner, iterations, seed, r0, r1, t0));
+        HashMap::from([
+            ("iterations".to_string(), s.iterations as f64),
+            ("accepted".to_string(), s.accepted as f64),
+            ("illegal".to_string(), s.illegal as f64),
+            ("start_cost".to_string(), s.start_cost),
+            ("best_cost".to_string(), s.best_cost),
+            ("t0".to_string(), s.t0),
+        ])
+    }
+
+    fn rail_snap_pass(&mut self, py: Python<'_>) -> usize {
+        py.detach(|| sa::rail_snap_pass(&mut self.inner))
+    }
+
     /// Seconds per full cost evaluation (rebuild of every cache), averaged over `repeats` (plan F1 speed gate).
     fn bench_full_cost(&mut self, repeats: usize) -> f64 {
         let t = Instant::now();

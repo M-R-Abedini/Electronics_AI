@@ -81,6 +81,73 @@ def compile_macros(pb: PlaceProblem, poses: list, groups: dict[int, list[int]]) 
     return result
 
 
+def compile_array_macros(pb: PlaceProblem, intent: dict | None) -> dict[int, Macro]:
+    """Compile declared ``intent['arrays']`` (row/column/grid + optional paired_refs) into rigid rotatable Macros."""
+    if not intent or not intent.get("arrays"):
+        return {}
+    from ..intent import model as _im
+
+    by_ref = {ref: i for i, ref in enumerate(pb.refs)}
+    result: dict[int, Macro] = {}
+    used: set[int] = set()
+    for claim in intent.get("arrays", []):
+        if not _im.is_hard(claim):
+            continue
+        val = claim.get("value") or {}
+        refs_main = [r for r in val.get("refs", ()) if r in by_ref]
+        paired = [r for r in (val.get("paired_refs") or ()) if r in by_ref]
+        if len(refs_main) < 2:
+            continue
+        all_refs = refs_main + paired
+        idxs = [by_ref[r] for r in all_refs]
+        if any(pb.parts[i][5] or i in used for i in idxs):
+            continue
+        sides = {pb.sides[r] for r in all_refs}
+        if len(sides) != 1:
+            continue
+        side = next(iter(sides))
+        if any(pb.board.fp(r).side != side or not pb.board.fp(r).uuid for r in all_refs):
+            continue
+        rot_deg = float(val.get("orientation_deg", 0))
+        kind = val.get("kind", "column")
+        # Default pitches derived from member courtyard sizes + 0.45 mm IPC-7351 spacing if unspecified
+        boxes_main = [rotated_box(pb.parts[by_ref[r]][:4], (0.0, 0.0), rot_deg) for r in refs_main]
+        max_w = max(b[2] - b[0] for b in boxes_main)
+        max_h = max(b[3] - b[1] for b in boxes_main)
+        pitch = float(val.get("pitch_mm") or (round(max_h + 0.55, 2) if kind == "column" else round(max_w + 0.55, 2)))
+        if paired:
+            boxes_pair = [rotated_box(pb.parts[by_ref[r]][:4], (0.0, 0.0), rot_deg) for r in paired]
+            pw = max(b[2] - b[0] for b in boxes_pair)
+            ph = max(b[3] - b[1] for b in boxes_pair)
+            pair_pitch = float(val.get("pair_pitch_mm") or (
+                round(0.5 * (max_w + pw) + 0.65, 2) if kind == "column" else round(0.5 * (max_h + ph) + 0.65, 2)
+            ))
+        else:
+            pair_pitch = 0.0
+
+        cols = int(val.get("cols") or (len(refs_main) if kind == "row" else 1 if kind == "column" else math.ceil(math.sqrt(len(refs_main)))))
+        parts: list[MacroPart] = []
+        for idx_m, r in enumerate(refs_main):
+            if kind == "row":
+                lx, ly = idx_m * pitch, 0.0
+            elif kind == "column":
+                lx, ly = 0.0, idx_m * pitch
+            else:
+                rr, cc = divmod(idx_m, cols)
+                lx, ly = cc * pitch, rr * pitch
+            parts.append(MacroPart(r, pb.board.fp(r).uuid, round(lx, 4), round(ly, 4), rot_deg, "same"))
+            if idx_m < len(paired):
+                pr = paired[idx_m]
+                px = lx + pair_pitch if kind != "row" else lx
+                py = ly if kind != "row" else ly + pair_pitch
+                parts.append(MacroPart(pr, pb.board.fp(pr).uuid, round(px, 4), round(py, 4), rot_deg, "same"))
+
+        root = by_ref[refs_main[0]]
+        result[root] = Macro(f"array:{val['name']}", side, pb.board.layer_count, parts)
+        used.update(idxs)
+    return result
+
+
 def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, list[int]]:
     by_ref = {ref: i for i, ref in enumerate(pb.refs)}
     owner = {by_ref[part.ref]: (root, part) for root, macro in macros.items() for part in macro.parts}

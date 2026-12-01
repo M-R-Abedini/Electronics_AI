@@ -363,7 +363,7 @@ pub fn anneal(
             let g = p.reg_groups[i] as usize;
             let members = &p.reg_members[g];
             let mut best_peer = None;
-            let mut best_d2 = 64.0_f64; // within 8.0 mm ALIGN_RADIUS_MM
+            let mut best_d2 = 25.0_f64; // within 5.0 mm ALIGN_RADIUS_MM (matches metrics.regularity)
             for &m in members {
                 if m == i {
                     continue;
@@ -439,14 +439,29 @@ pub fn anneal(
             } else {
                 peers[pick]
             };
-            let (xj, yj, rj) = (p.parts[j].x, p.parts[j].y, p.parts[j].r);
+            let (cix, ciy) = body_center(&p.parts[i]);
+            let (cjx, cjy) = body_center(&p.parts[j]);
+            let rj = p.parts[j].r;
+            let (nxi, nyi) = pose_for_center(&p.parts[i], cjx, cjy, r);
+            let (nxj, nyj) = pose_for_center(&p.parts[j], cix, ciy, rj);
             stats.iterations += 1;
-            if !p.can_swap(i, xj, yj, r, j, x, y, rj) {
-                stats.illegal += 1;
-                continue;
+            if p.can_swap(i, nxi, nyi, r, j, nxj, nyj, rj) {
+                undos.push(p.apply_pose(i, nxi, nyi, r));
+                undos.push(p.apply_pose(j, nxj, nyj, rj));
+            } else {
+                // Retry center-swap with a 90-deg orientation swap for orthogonal aspect-ratio peers.
+                let nri = if p.parts[i].can_rotate { (r + 1) & 3 } else { r };
+                let nrj = if p.parts[j].can_rotate { (rj + 1) & 3 } else { rj };
+                let (nxi2, nyi2) = pose_for_center(&p.parts[i], cjx, cjy, nri);
+                let (nxj2, nyj2) = pose_for_center(&p.parts[j], cix, ciy, nrj);
+                if (nri != r || nrj != rj) && p.can_swap(i, nxi2, nyi2, nri, j, nxj2, nyj2, nrj) {
+                    undos.push(p.apply_pose(i, nxi2, nyi2, nri));
+                    undos.push(p.apply_pose(j, nxj2, nyj2, nrj));
+                } else {
+                    stats.illegal += 1;
+                    continue;
+                }
             }
-            undos.push(p.apply_pose(i, xj, yj, r));
-            undos.push(p.apply_pose(j, x, y, rj));
         }
         let delta = p.cost() - before;
         let accept = delta <= 0.0 || rng.random::<f64>() < (-delta / t).exp();
@@ -472,6 +487,153 @@ pub fn anneal(
     p.rebuild();
     stats.best_cost = p.cost();
     stats
+}
+
+/// Phase-1 Soft-Overlap Tunneling SA: lets movable components tunnel past each other inside the
+/// board outline under an escalating overlap penalty so dense boards untangle crossings BEFORE
+/// strict legalization and Phase-2 hard-legality SA.
+pub fn anneal_soft_tunnel(
+    p: &mut Problem,
+    iters: usize,
+    seed: u64,
+    r0: f64,
+    r1: f64,
+    t0: f64,
+) -> AnnealStats {
+    let movable: Vec<usize> = (0..p.parts.len()).filter(|&i| !p.parts[i].fixed).collect();
+    let mut stats = AnnealStats {
+        start_cost: p.cost(),
+        best_cost: p.cost(),
+        ..Default::default()
+    };
+    if movable.is_empty() || iters == 0 {
+        return stats;
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x50F7_704E_1A55);
+    let t0 = if t0 > 0.0 {
+        t0
+    } else {
+        estimate_t0(p, &movable, &mut rng, r0)
+    };
+    stats.t0 = t0;
+    let t_end = t0 * 1e-3;
+    let mut total_ovl = p.total_movable_overlap();
+    let mut best_pen = p.cost() + 140.0 * total_ovl;
+    let mut best: Vec<(f64, f64, u8)> = p.parts.iter().map(|q| (q.x, q.y, q.r)).collect();
+
+    for k in 0..iters {
+        let f = k as f64 / iters as f64;
+        let t = t0 * (t_end / t0).powf(f);
+        let radius = r0 * (r1 / r0).powf(f);
+        // Escalating overlap penalty: gentle tunneling early (f=0 -> 6), strong de-overlap late (f=1 -> 140)
+        let w_ovl = 6.0 * (140.0_f64 / 6.0).powf(f);
+        let i = movable[rng.random_range(0..movable.len())];
+        let (x, y, r) = (p.parts[i].x, p.parts[i].y, p.parts[i].r);
+        let ovl_before = p.soft_overlap_at(i, x, y, r).unwrap_or(0.0);
+        let before_cost = p.cost();
+        let kind = rng.random_range(0..10u8);
+        let (nx, ny, nr) = if kind < 7 || !p.parts[i].can_rotate {
+            (
+                round3(x + rng.random_range(-radius..=radius)),
+                round3(y + rng.random_range(-radius..=radius)),
+                r,
+            )
+        } else {
+            let nr = (r + rng.random_range(1..4u8)) & 3;
+            let (cx, cy) = body_center(&p.parts[i]);
+            let (tx, ty) = pose_for_center(&p.parts[i], cx, cy, nr);
+            (tx, ty, nr)
+        };
+        stats.iterations += 1;
+        let Some(ovl_after) = p.soft_overlap_at(i, nx, ny, nr) else {
+            stats.illegal += 1;
+            continue;
+        };
+        let undo = p.apply_pose(i, nx, ny, nr);
+        let delta_ovl = ovl_after - ovl_before;
+        let delta = (p.cost() - before_cost) + w_ovl * delta_ovl;
+        let accept = delta <= 0.0 || rng.random::<f64>() < (-delta / t).exp();
+        if accept {
+            stats.accepted += 1;
+            total_ovl = (total_ovl + delta_ovl).max(0.0);
+            let final_pen = p.cost() + 140.0 * total_ovl;
+            if final_pen < best_pen - 1e-12 {
+                best_pen = final_pen;
+                for (q, b) in p.parts.iter().zip(best.iter_mut()) {
+                    *b = (q.x, q.y, q.r);
+                }
+            }
+        } else {
+            p.undo(undo);
+        }
+    }
+    for (q, b) in p.parts.iter_mut().zip(best.iter()) {
+        q.x = b.0;
+        q.y = b.1;
+        q.r = b.2;
+    }
+    p.rebuild();
+    stats.best_cost = p.cost();
+    stats
+}
+
+/// Deterministic post-SA Rail-Snap pass: snaps near-aligned same-group passives (within 0.20 mm
+/// of a peer within 5.0 mm) onto exact peer X or Y coordinates when strictly legal and non-worsening.
+pub fn rail_snap_pass(p: &mut Problem) -> usize {
+    if p.w_reg <= 0.0 || p.reg_members.len() <= 1 {
+        return 0;
+    }
+    let mut snapped = 0usize;
+    let max_snap = 0.22_f64;
+    let rad2 = 25.0_f64;
+    let n_groups = p.reg_members.len();
+    for g in 1..n_groups {
+        let members = p.reg_members[g].clone();
+        if members.len() < 2 {
+            continue;
+        }
+        for &i in &members {
+            if p.parts[i].fixed {
+                continue;
+            }
+            let (ix, iy, ir) = (p.parts[i].x, p.parts[i].y, p.parts[i].r);
+            let mut best_cand: Option<(f64, f64, f64)> = None;
+            for &j in &members {
+                if j == i {
+                    continue;
+                }
+                let (jx, jy) = (p.parts[j].x, p.parts[j].y);
+                let dx = (jx - ix).abs();
+                let dy = (jy - iy).abs();
+                if dx * dx + dy * dy > rad2 {
+                    continue;
+                }
+                if dx > 1e-4 && dx <= max_snap {
+                    if best_cand.is_none_or(|c| dx < c.2) {
+                        best_cand = Some((jx, iy, dx));
+                    }
+                }
+                if dy > 1e-4 && dy <= max_snap {
+                    if best_cand.is_none_or(|c| dy < c.2) {
+                        best_cand = Some((ix, jy, dy));
+                    }
+                }
+            }
+            if let Some((nx, ny, _)) = best_cand {
+                if !p.can_place_at(i, nx, ny, ir, None) {
+                    continue;
+                }
+                let before = p.cost();
+                let undo = p.apply_pose(i, nx, ny, ir);
+                if p.cost() <= before + 1e-6 {
+                    snapped += 1;
+                } else {
+                    p.undo(undo);
+                }
+            }
+        }
+    }
+    snapped
 }
 
 fn estimate_t0(p: &mut Problem, movable: &[usize], rng: &mut ChaCha8Rng, r0: f64) -> f64 {

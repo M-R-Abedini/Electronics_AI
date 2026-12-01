@@ -188,12 +188,18 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
     movable = sum(1 for p in pb.parts if not p[5])
     t = time.monotonic()
     solver_pb, retained, macros = pb, list(range(len(pb.parts))), {}
+    if intent and intent.get("arrays"):
+        macros.update(rigid.compile_array_macros(pb, intent))
     if rigid_blocks and intent:
         groups = {}
         seeded_poses, _, _ = blocks.seed(pb, intent, _greedy_start(pb), groups=groups)
-        macros = rigid.compile_macros(pb, seeded_poses, groups)
-        if macros:
-            solver_pb, retained = rigid.collapse(pb, macros)
+        block_macros = rigid.compile_macros(pb, seeded_poses, groups)
+        used_by_arrays = {p.ref for m in macros.values() for p in m.parts}
+        for root, bm in block_macros.items():
+            if not any(p.ref in used_by_arrays for p in bm.parts):
+                macros[root] = bm
+    if macros:
+        solver_pb, retained = rigid.collapse(pb, macros)
     if mode == "analytical":
         s3 = analytical.global_place(solver_pb, max_iters=analytical.MAX_ITERS // budget_divisor)
         start = s3.poses
@@ -217,6 +223,11 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
     core = problem.rust_problem(solver_pb, w_cross=w_cross, w_reg=w_reg)
     core.set_positions([pose if not part[5] else (part[7], part[8], part[9]) for pose, part in zip(start, solver_pb.parts,
                                                                                                 strict=True)])
+    # Phase-1 Soft-Overlap Tunneling SA (for dense/medium boards): untangle topology BEFORE strict legalization.
+    soft_tunnel_stats = None
+    if soft_overlap_phase and movable >= 8 and hasattr(core, "anneal_soft_tunnel"):
+        tunnel_iters = min(60_000, max(12_000, 600 * movable)) // budget_divisor
+        soft_tunnel_stats = core.anneal_soft_tunnel(tunnel_iters, seed, max(diag * 0.25, 2.0), 0.5)
     t = time.monotonic()
     start_poses = core.positions()
     large = movable >= LARGE_LEGALIZE_MOVABLE
@@ -238,6 +249,11 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
     t = time.monotonic()
     iters = min(SA_MAX_MOVES, max(SA_MIN_MOVES, SA_MOVES_PER_PART * movable)) // budget_divisor
     sa = core.anneal(iters, seed, max(diag * 0.15, 1.0), 0.05) if not failed else {"skipped": "illegal start"}
+    rail_snapped = core.rail_snap_pass() if (not failed and hasattr(core, "rail_snap_pass")) else 0
+    if isinstance(sa, dict):
+        sa["rail_snapped"] = rail_snapped
+        if soft_tunnel_stats is not None:
+            sa["soft_tunnel"] = soft_tunnel_stats
     timings["s5"] = round(time.monotonic() - t, 2)
     illegal = core.illegal_parts()
     placed = problem.apply(pb, rigid.expand(pb, core.positions(), retained, macros) if macros else core.positions())

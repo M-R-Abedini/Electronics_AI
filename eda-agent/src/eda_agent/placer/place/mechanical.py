@@ -195,9 +195,11 @@ def anchor(board: Board, intent: dict) -> tuple[Board, list[dict]]:
     from .problem import fixed_parts
 
     constraints = intent.get("mechanical", {})
-    if not constraints:
+    if not constraints and not intent.get("edge_rails"):
         return board, []
     placed = board.copy()
+    if placed.placement_anchors is None:
+        placed.placement_anchors = {}
     outline = board_polygon(board) if board.outline_valid else None
     fixed = fixed_parts(board, intent)
     areas = {area["uuid"]: area for area in board.rule_areas}
@@ -265,6 +267,91 @@ def anchor(board: Board, intent: dict) -> tuple[Board, list[dict]]:
         results.append({"ref": ref, "mode": value["mode"], "position_mm": list(fp.position),
                         "angle_deg": fp.rotation, "side": fp.side, "source": claim["source"],
                         **({"region": value["region"]} if value["mode"] == "region" else {})})
+
+    # Apply generic collinear edge_rails constraints from intent (never breaking interior headers)
+    if outline is not None and not outline.is_empty:
+        bx0, by0, bx1, by1 = outline.bounds
+        from .problem import local_box
+
+        for rc in intent.get("edge_rails", []):
+            if not model.is_hard(rc):
+                continue
+            rval = rc["value"]
+            edge = rval["edge"]
+            inset = float(rval.get("inset_mm", 2.8))
+            refs = [r for r in rval["refs"] if r in {f.ref for f in placed.footprints}]
+            if not refs:
+                continue
+            horizontal = edge in ("top", "bottom")
+            # Preserve declared order or sort by current coordinate along rail axis
+            if rval.get("order", "optimize") != "preserve":
+                refs.sort(key=lambda r: (placed.fp(r).x if horizontal else placed.fp(r).y, model.natural_key(r)))
+            # Compute footprint spans along rail axis (rotations kept orthogonal; body-centered on rail line)
+            spans: list[tuple[str, float, float, float, float, float]] = []
+            for r in refs:
+                fp = placed.fp(r)
+                rot = round(fp.rotation / 90.0) % 4 * 90.0
+                a, b, c, d = rotated_box(local_box(fp), (0.0, 0.0), rot)
+                spans.append((r, rot, a, b, c, d))
+            axis_lo = (bx0 if horizontal else by0) + max(inset, 2.0)
+            axis_hi = (bx1 if horizontal else by1) - max(inset, 2.0)
+            # Reserve clearance away from already-occupied fixed corners/mounting holes along this edge
+            datum_perp = (
+                by0 + inset if edge == "top" else
+                by1 - inset if edge == "bottom" else
+                bx0 + inset if edge == "left" else
+                bx1 - inset
+            )
+            cursor = axis_lo
+            rail_gap = max(clearance, 0.4)
+            for r, rot, a, b, c, d in spans:
+                fp = placed.fp(r)
+                w_axis = (c - a) if horizontal else (d - b)
+                h_perp = (d - b) if horizontal else (c - a)
+                # Ensure body stays strictly inside board outline with at least 0.35 mm edge margin
+                if edge == "top":
+                    cy = max(datum_perp, by0 + 0.35 + h_perp / 2.0)
+                    y_pose = round(cy - 0.5 * (b + d), 4)
+                elif edge == "bottom":
+                    cy = min(datum_perp, by1 - 0.35 - h_perp / 2.0)
+                    y_pose = round(cy - 0.5 * (b + d), 4)
+                elif edge == "left":
+                    cx = max(datum_perp, bx0 + 0.35 + h_perp / 2.0)
+                    x_pose = round(cx - 0.5 * (a + c), 4)
+                else:
+                    cx = min(datum_perp, bx1 - 0.35 - h_perp / 2.0)
+                    x_pose = round(cx - 0.5 * (a + c), 4)
+
+                placed_ok = False
+                scan = cursor
+                while scan + w_axis <= axis_hi + 1e-6:
+                    if horizontal:
+                        cx = scan + w_axis / 2.0
+                        x_pose = round(cx - 0.5 * (a + c), 4)
+                    else:
+                        cy = scan + w_axis / 2.0
+                        y_pose = round(cy - 0.5 * (b + d), 4)
+                    cand = replace(fp, x=x_pose, y=y_pose, rotation=rot)
+                    shape = courtyard_polygon(cand)
+                    neighbors = [g for o, g in occupied.items() if o != r and placed.fp(o).side == fp.side]
+                    if (shape is not None and outline.covers(shape)
+                            and shape.intersection(keepouts[fp.side]).area <= 1e-6
+                            and not any(g is not None and (shape.distance(g) < clearance - 1e-8
+                                                           or shape.intersection(g).area > 1e-6) for g in neighbors)):
+                        fp.x, fp.y, fp.rotation, fp.locked = cand.x, cand.y, cand.rotation, True
+                        occupied[r] = shape
+                        placed.placement_anchors[r] = f"edge_rail:{rval['name']}"
+                        results.append({
+                            "ref": r, "mode": "edge_rail", "rail": rval["name"], "edge": edge,
+                            "position_mm": list(fp.position), "angle_deg": fp.rotation, "side": fp.side,
+                            "source": rc["source"],
+                        })
+                        cursor = scan + w_axis + rail_gap
+                        placed_ok = True
+                        break
+                    scan += 0.5
+                if not placed_ok:
+                    cursor += w_axis + rail_gap
     return placed, results
 
 
