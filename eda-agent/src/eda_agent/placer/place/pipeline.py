@@ -121,6 +121,11 @@ def normalize_strategy(strategy: dict | None) -> dict:
     for bkey in ("soft_overlap_phase", "s6a_mains_highways", "s6a_power_first",
                  "s6a_escape_signals", "compact_outline", "center_on_sheet"):
         out[bkey] = bool(out[bkey])
+    if out["compact_outline"]:
+        # mechanical.compact_outline only edits the in-memory outline; nothing writes Edge.Cuts back,
+        # so accepting the flag would record a strategy the delivered board does not have.
+        raise ValueError("strategy.compact_outline is not supported by place_board (the outline is never "
+                         "written back); resize Edge.Cuts in KiCad and re-run")
     return out
 
 
@@ -148,6 +153,7 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
                     sub_board, side_policy=side_policy, mode=mode, seed=seed + dom_idx,
                     intent=sub_intent, floorplan=floorplan, reserve=reserve,
                     rigid_blocks=rigid_blocks, budget_divisor=max(1, budget_divisor),
+                    w_reg=w_reg, w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase,
                     _allow_domain_split=False,
                 )
                 for ref in dom_movable:
@@ -673,7 +679,7 @@ def _solve(board, *, side_policy: str, mode: str, seed: int, intent: dict | None
 
 def _run_floorplan_candidate(args: tuple) -> tuple[str, object, dict]:
     """Worker for parallel P7-deterministic floorplan candidate evaluation (GIL released in Rust)."""
-    name, board, side_policy, mode, seed, intent, use_blocks, reserve, rigid_blocks, budget_divisor = args
+    name, board, side_policy, mode, seed, intent, use_blocks, reserve, rigid_blocks, budget = args
     placed, info = _solve(
         board.copy(),
         side_policy=side_policy,
@@ -683,7 +689,7 @@ def _run_floorplan_candidate(args: tuple) -> tuple[str, object, dict]:
         floorplan=use_blocks,
         reserve=reserve,
         rigid_blocks=rigid_blocks,
-        budget_divisor=budget_divisor,
+        **budget,
     )
     return name, placed, info
 
@@ -790,7 +796,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
     if use_pool:
         workers = min(len(specs), os.cpu_count() or 1, max(PARALLEL_MAX_WORKERS, min(len(specs), 7)))
         payloads = [
-            (name, board, side_policy, mode, s_seed, intent, use_blocks, reserve, is_rigid, divisor)
+            (name, board, side_policy, mode, s_seed, intent, use_blocks, reserve, is_rigid, dict(budget))
             for name, use_blocks, reserve, is_rigid, s_seed in specs
         ]
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -929,6 +935,9 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
         placed.fp(ref).locked = original.fp(ref).locked
         info["fixed"][ref] = f"mechanical constraint ({row['mode']})"
     info["mechanical_anchors"] = anchors
+    info["effective_restarts"] = eff_restarts
+    if restarts is not None and not use_floorplan:
+        info["restarts_ignored"] = "restarts only add seeded floorplan variants (floorplan=true with an intent)"
     info["seconds_s0_s5"] = round(time.monotonic() - t0, 2)
     return placed, info
 
@@ -1465,28 +1474,24 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
                                                              board=layout, dru_rules=dru_rules))
 
         root.mkdir(parents=True, exist_ok=True)
-        try:
-            if not eco_preserve and eff_strategy["stackup_policy"] == "propose":
-                from ..route import s6b as s6b_mod
+        from ..route import s6b as s6b_mod
 
-                s6b_ir = read_board(route_input)
-                s6b_prop = s6b_mod.propose_planes(s6b_ir, intent, stackup_policy="propose")
-                if s6b_prop.get("applied"):
-                    s6b_board = root / "s6b" / route_input.name
-                    s6b_board.parent.mkdir(parents=True, exist_ok=True)
-                    s6b_applied = s6b_mod.apply_proposed_planes(route_input, s6b_board, s6b_prop)
-                    if s6b_applied.get("applied") and s6b_applied.get("board"):
-                        route_input = Path(s6b_applied["board"])
+        try:
+            # One chain on files: S6b planes -> S6a copper on the S6b board -> route_check on the S6a board.
+            if not eco_preserve and eff_strategy["stackup_policy"] == "propose":
+                route_input, staged = s6b_mod.stage_planes(route_input, root / "s6b", intent)
+                s6b_state.update(staged)
             if eco_preserve:
                 route_input = lock_routing_copy(artifact, root / f"{board.name}.eco_locked.kicad_pcb")
             elif s6a:
                 stage = s6a_mod.apply_to_board(
-                    artifact,
+                    route_input,
                     intent,
                     root / "s6a",
                     escape_signals=eff_strategy["s6a_escape_signals"],
                     microvia=eff_strategy["s6a_microvia"],
                     power_first=eff_strategy["s6a_power_first"],
+                    mains_highways=eff_strategy["s6a_mains_highways"],
                 )
                 if stage["applied"] and stage["s6a_board"]:
                     route_input = Path(stage["s6a_board"])
@@ -1506,9 +1511,13 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
                 if stage["applied"] and stage["live_taps"]:
                     summary["tap_fill_after_ses"] = s6a_mod.verify_taps_after_route(routed_path, stage["live_taps"])
             return result, saved, summary, trial_silk, None
+        except s6b_mod.S6bError as exc:
+            s6b_state["error"] = str(exc)
+            return None, None, None, {}, f"S6b: {exc}"
         except (RouteCheckError, KiCadAdapterError) as exc:
             return None, None, None, {}, str(exc)
 
+    s6b_state: dict = {}
     routed = routed_board = s6a_summary = route_problem = None
     route_root = run_dir
     placement_blocks_routing = route and placement_review is not None and placement_review["status"] != "approved"
@@ -1536,7 +1545,8 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
         path = Path(routed["artifacts"]["routed_board"])
         routing_review = review.routed_evidence(path, routed_board, reviewer, routed, placement_review,
                                                 run_dir / "review" / "routed",
-                                                taps=(s6a_summary or {}).get("tap_fill_after_ses"))
+                                                taps=(s6a_summary or {}).get("tap_fill_after_ses"),
+                                                authorized_new_zones=s6b_state.get("authorized_zones"))
     page = gallery([Panel(f"{board.name} (reference)", reference_for_score, reference_evaluation),
                     Panel(f"{board.name} (placer v2, {mode})",
                           routed_board if routed_board is not None else placed, evaluation,
@@ -1559,17 +1569,29 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
         artifacts["routed_board"] = routed["artifacts"]["routed_board"]
     sheet_centering_info = None
     if eff_strategy["center_on_sheet"] and reference.source.get("eda") == "kicad":
-        from ..io.kicad import center_board_on_sheet
-        from ..route import drc as _drc_mod
+        # Center a copy, prove it is the reviewed board moved rigidly, then deliver the copy with an
+        # approval that names it; the reviewed original stays next to it for audit.
+        from ..centering import center_verified
+        from ..io.kicad import KiCadAdapterError
 
-        center_target = Path(artifacts.get("routed_board") or out_board)
-        sheet_centering_info = center_board_on_sheet(center_target, center_target)
-        post_drc = _drc_mod.run(center_target, run_dir / "post_center.drc.json")
-        sheet_centering_info["post_center_drc_errors"] = sum(
-            1 for v in post_drc.get("violations", []) if v.get("severity") == "error"
-        )
-        sheet_centering_info["post_center_unconnected"] = len(post_drc.get("unconnected_items", []))
+        key = "routed_board" if artifacts.get("routed_board") else "placed_board"
+        review_row = routing_review if key == "routed_board" else placement_review
+        src_path = Path(artifacts[key])
+        centered = run_dir / "centered" / src_path.name
+        try:
+            sheet_centering_info = center_verified(src_path, centered, run_dir / "centered" / "evidence")
+        except (KiCadAdapterError, RuntimeError, OSError) as exc:
+            sheet_centering_info = {"verified": False, "reasons": [str(exc)]}
+        sheet_centering_info["source_artifact"] = quality.identity(src_path)
+        if sheet_centering_info["verified"] and review_row is not None and review_row.get("status") == "approved":
+            review_row["centered_from"] = review_row.get("artifact")
+            review_row["artifact"] = quality.identity(centered)
+            artifacts[f"{key}_uncentered"] = str(src_path)
+            artifacts[key] = str(centered)
+        elif sheet_centering_info["verified"]:
+            artifacts["centered_board"] = str(centered)
         info["sheet_centering"] = sheet_centering_info
+        gates.append(run_report.gate("sheet_centering_verified", sheet_centering_info["verified"], True))
     rep = run_report.build(
         kind="place_cluster" if cluster_refs is not None else "place_board",
         inputs={"board": board.source, "intent": intent_info, **({"board_artifact": source_identity} if source_identity else {})},
@@ -1580,6 +1602,7 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
                 "silkscreen_policy": silkscreen_policy, "fab_profile": fab_profile,
                 "strategy": eff_strategy},
         stages={"place": info, "s6a": s6a_summary,
+                "s6b": ({k: v for k, v in s6b_state.items() if k != "authorized_zones"} or None),
                 "route_check": {"run_report": str(route_root / "route" / "run_report.json")} if routed else None},
         metrics={**evaluation["metrics"], "pro_score": evaluation["pro_score"], "fanout_escape": info["floorplan"]["escape"],
                  "route": routed["metrics"] if routed else None},

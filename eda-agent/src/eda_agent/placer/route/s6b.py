@@ -65,11 +65,15 @@ def mounting_hole_keepout_zones(board: Board, *, min_drill_mm: float = 2.0, marg
                  round(wy + r_mm * math.sin(2.0 * math.pi * k / 16), 4))
                 for k in range(16)
             ]
+            # A netted (plated) mounting hole may be meant to bond to its net, so only the
+            # pour is kept clear; an unnetted hole also keeps tracks and vias out.
+            unnetted = not pad.net
             zones.append({
                 "name": f"eai_s6b_hole_{fp.ref}_{pad.number}",
                 "layers": ordered,
                 "outline": [ring],
                 "rule_area": True,
+                "keepout": {"zones": True, "tracks": unnetted, "vias": unnetted},
                 "radius_mm": round(r_mm, 3),
             })
     return zones
@@ -262,20 +266,32 @@ def propose_planes(
     }
 
 
+class S6bError(RuntimeError):
+    """The proposed S6b planes could not be written or did not read back from the saved board."""
+
+
 def apply_proposed_planes(
     board_path: str | Path,
     out_board: str | Path,
     proposal: dict[str, Any],
 ) -> dict[str, Any]:
-    """Write proposed S6b planes onto a board copy (P8-safe, unlocked so zones refill cleanly)."""
+    """Write proposed S6b planes and hole keepouts onto a board copy and prove them by read-back.
+
+    P8-safe: ``board_path`` is never modified. Planes are written unlocked so they refill cleanly.
+    Raises :class:`S6bError` when a proposed zone or keepout is missing from the saved board.
+    """
+    from ..io.kicad import read_board
+
     zones_spec = proposal.get("zones") or []
     if not proposal.get("applied") or not zones_spec:
-        return {"applied": False, "zones_added": 0, "board": None}
+        return {"applied": False, "zones_added": 0, "keepouts_added": 0, "board": None}
     src = Path(board_path).resolve()
     dst = Path(out_board).resolve()
+    if src == dst:
+        raise S6bError("S6b must write to a copy, never the input board")
     mzones = [
         MZone(
-            layers=tuple(z["layers"]),
+            layers=list(z["layers"]),
             net=str(z["net"]),
             outline=[list(ring) for ring in z["outline"]],
             pad_connection=str(z.get("pad_connection", "thermal")),
@@ -284,5 +300,54 @@ def apply_proposed_planes(
         )
         for z in zones_spec
     ]
-    apply_instance(src, Instance({}, [], [], mzones, [], False), dst, keep_only=None, strip="none", lock=False)
-    return {"applied": True, "zones_added": len(mzones), "board": str(dst)}
+    keepouts = [
+        {"name": k["name"], "layers": list(k["layers"]), "outline": [list(r) for r in k["outline"]],
+         "keepout": dict(k.get("keepout") or {"zones": True, "tracks": False, "vias": False})}
+        for k in proposal.get("mounting_hole_keepouts") or ()
+    ]
+    apply_instance(src, Instance({}, [], [], mzones, [], False), dst, keep_only=None, strip="none",
+                   lock=False, rule_areas=keepouts)
+
+    saved = read_board(dst)
+    saved_zones = {z.get("name"): z for z in saved.zones}
+    saved_areas = {r.get("name"): r for r in saved.rule_areas}
+    missing = [z.name for z in mzones
+               if z.name not in saved_zones or saved_zones[z.name].get("net") != z.net
+               or sorted(saved_zones[z.name].get("layers", ())) != sorted(z.layers)]
+    missing += [k["name"] for k in keepouts if k["name"] not in saved_areas]
+    if missing:
+        raise S6bError(f"S6b zones missing from the saved board after write: {', '.join(sorted(missing))}")
+    return {
+        "applied": True,
+        "zones_added": len(mzones),
+        "keepouts_added": len(keepouts),
+        "board": str(dst),
+        "zone_uuids": sorted(saved_zones[z.name]["uuid"] for z in mzones),
+        "keepout_uuids": sorted(saved_areas[k["name"]]["uuid"] for k in keepouts),
+        "zones": [{"name": z.name, "net": z.net, "layers": list(z.layers)} for z in mzones],
+    }
+
+
+def stage_planes(board_path: str | Path, out_dir: str | Path, intent: dict | None) -> tuple[Path, dict[str, Any]]:
+    """Run S6b ``propose`` on a board file and return ``(board to route next, stage report)``.
+
+    The returned board is the S6b copy when planes were written, else ``board_path`` unchanged.
+    ``report["authorized_zones"]`` holds the definitions of the zones S6b added, for reviews that
+    must accept exactly those additions (``quality.zone_changes(authorized_new_zones=...)``).
+    """
+    from .. import quality
+    from ..io.kicad import read_board
+
+    src = Path(board_path).resolve()
+    proposal = propose_planes(read_board(src), intent, stackup_policy="propose")
+    state: dict[str, Any] = {"proposed": bool(proposal.get("applied")), "reason": proposal.get("reason")}
+    if not proposal.get("applied"):
+        return src, state
+    out = Path(out_dir).resolve() / src.name
+    applied = apply_proposed_planes(src, out, proposal)
+    state.update({k: v for k, v in applied.items() if k != "board"}, s6b_board=applied.get("board"))
+    if not applied.get("applied"):
+        return src, state
+    state["authorized_zones"] = quality.zone_definitions(read_board(out),
+                                                         applied["zone_uuids"] + applied["keepout_uuids"])
+    return out, state

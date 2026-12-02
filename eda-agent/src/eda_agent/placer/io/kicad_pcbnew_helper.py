@@ -3050,6 +3050,30 @@ def _add_copper(board, spec, lock, seed):
         identify(zone, "zones", added["zones"])
         board.Add(zone)
         added["zones"] += 1
+    added["rule_areas"] = 0
+    for r in spec.get("rule_areas", []):
+        area = pcbnew.ZONE(board)
+        area.SetIsRuleArea(True)
+        layers = pcbnew.LSET()
+        for name in r["layers"]:
+            layers.AddLayer(board.GetLayerID(name))
+        area.SetLayerSet(layers)
+        keepout = r.get("keepout") or {}
+        area.SetDoNotAllowZoneFills(bool(keepout.get("zones", True)))
+        area.SetDoNotAllowTracks(bool(keepout.get("tracks", False)))
+        area.SetDoNotAllowVias(bool(keepout.get("vias", False)))
+        area.SetDoNotAllowPads(False)
+        area.SetDoNotAllowFootprints(False)
+        outline = area.Outline()
+        for ring in r["outline"]:
+            outline.NewOutline()
+            for x, y in ring:
+                outline.Append(pcbnew.FromMM(float(x)), pcbnew.FromMM(float(y)))
+        area.SetZoneName(r.get("name", ""))
+        area.SetLocked(lock)
+        identify(area, "rule_areas", added["rule_areas"])
+        board.Add(area)
+        added["rule_areas"] += 1
     return added
 
 
@@ -3148,9 +3172,11 @@ def clean_silkscreen_cmd(board_path, cfg_json, out_board, out_json):
 def center_on_sheet(board_path, out_board, out_json, page_w_mm="0", page_h_mm="0"):
     """Translate the entire board symmetrically onto the center of its KiCad drawing sheet.
 
-    Moves footprints, tracks/arcs/vias, zones/rule-areas, and drawings by the exact same
-    0.5 mm-snapped vector, sets GridOrigin (top-left) & AuxOrigin (bottom-left), refills
-    copper zones, and reports before/after bounding boxes.
+    Moves footprints, tracks/arcs/vias, zones/rule-areas (with their fill and teardrops), and
+    drawings by the exact same 0.5 mm-snapped vector, sets GridOrigin (top-left) & AuxOrigin
+    (bottom-left), and reports before/after bounding boxes. It is a pure rigid translation:
+    zones are not refilled and teardrops are kept, so an unfilled draft stays unfilled and a
+    routed board keeps exactly the copper that was reviewed (the caller proves parity by DRC).
     """
     paper_sizes = {
         "A4": (297.0, 210.0),
@@ -3209,9 +3235,8 @@ def center_on_sheet(board_path, out_board, out_json, page_w_mm="0", page_h_mm="0
     ds = board.GetDesignSettings()
     ds.SetGridOrigin(pcbnew.VECTOR2I(pcbnew.FromMM(round(x0_a, 1)), pcbnew.FromMM(round(y0_a, 1))))
     ds.SetAuxOrigin(pcbnew.VECTOR2I(pcbnew.FromMM(round(x0_a, 1)), pcbnew.FromMM(round(y1_a, 1))))
-    if abs(dx_mm) > 1e-6 or abs(dy_mm) > 1e-6:
-        _refill_modified_zones(board)
-    pcbnew.SaveBoard(out_board, board)
+    if not pcbnew.SaveBoard(out_board, board):
+        raise RuntimeError("KiCad could not save the centered board")
     with open(out_json, "w", encoding="utf-8") as fh:
         json.dump({
             "page_mm": [pw, ph],

@@ -388,6 +388,36 @@ def _mask_bridge_aperture_uuids(other_violations: list[dict]) -> list[str]:
     return sorted(uuids)
 
 
+def net_layer_rule_violations(board, intent: dict | None) -> list[dict]:
+    """Saved copper that breaks a hard ``net_layer_rules`` claim: a track off the allowed layers or
+    narrower than ``min_width_mm``. Checked on the board as saved, after SES import."""
+    if not intent or not intent.get("net_layer_rules"):
+        return []
+    from ..intent import model as _intent_model
+
+    by_canon = {cl.name: cl.canonical for cl in board.copper_layers}
+    out: list[dict] = []
+    for claim in intent.get("net_layer_rules") or ():
+        if not _intent_model.is_hard(claim):
+            continue
+        val = claim.get("value") or {}
+        net = str(val.get("net") or "")
+        allowed = {by_canon.get(lyr, lyr) for lyr in val.get("allowed_layers") or ()}
+        min_w = val.get("min_width_mm")
+        bad_layer = bad_width = 0
+        for trk in (board.routing or {}).get("tracks", ()):
+            if trk.get("net") != net:
+                continue
+            if by_canon.get(trk["layer"], trk["layer"]) not in allowed:
+                bad_layer += 1
+            if min_w is not None and float(trk.get("width") or 0.0) + 1e-6 < float(min_w):
+                bad_width += 1
+        if bad_layer or bad_width:
+            out.append({"net": net, "tracks_off_allowed_layers": bad_layer, "tracks_below_min_width": bad_width,
+                        "allowed_layers": sorted(allowed), "min_width_mm": min_w})
+    return out
+
+
 def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 config: RouterConfig | None = None, neck_width_um: float | None = None,
                 obstacle_keepouts: bool = True, reference_board: str | Path | None = None,
@@ -516,7 +546,13 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     if restrict_hv_power_outer:
         text, power_outer_nets = dsn.restrict_power_hv_outer_layers(text, ir, intent)
         text, mains_width_nets = dsn.enforce_mains_trace_width_floor(text, ir, intent)
-    text, intent_layer_rule_nets = dsn.apply_intent_net_layer_rules(text, ir, intent)
+    intent_layer_rules: dict = {}
+    text, _ = dsn.apply_intent_net_layer_rules(text, ir, intent, report=intent_layer_rules)
+    for row in intent_layer_rules["conflicts"]:
+        warnings.append(f"net_layer_rules/{row['net']}: user layers {row['requested_layers']} replace engine "
+                        f"restriction {row['existing_layers']}")
+    for row in intent_layer_rules["skipped"]:
+        warnings.append(f"net_layer_rules/{row['net']}: not written to the DSN ({row['reason']})")
     text, restricted_vias = dsn.restrict_structure_vias(
         text,
         layer_count=len(ir.copper_layers),
@@ -542,6 +578,9 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     if routed.session is None:
         raise RouteCheckError(f"Freerouting produced no session (exit {routed.returncode}, "
                               f"stop {routed.stop_reason}); see {work / 'freerouting'}")
+    # The router run whose session is on the saved board; a later accepted pass replaces it, and
+    # every router metric in the report comes from it, never from a run that was discarded.
+    final_router, final_router_run, final_dsn = routed, "initial", route_dsn
 
     out_board = output / f"{board.stem}.routed.kicad_pcb"
     run_helper("finish", source, ses, out_board, work / "finish.json")
@@ -684,6 +723,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                         result = rr_drc
                         attribution = rr_attr
                         rr_info["accepted"] = True
+                        final_router, final_router_run, final_dsn = rr_routed, "sanitize_reroute", rr_dsn
             sanitize_info["reroute"] = rr_info
             t = tick("sanitize_reroute", t)
 
@@ -893,7 +933,8 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     closed_loop_info: dict = {"attempted": False, "accepted": False, "trigger": None}
     if closed_loop_repair == "auto" and attribution.counts()["router_caused"] == 0:
         cur_unrouted_nets = {
-            row["net"] for row in classify_unrouted(result.get("unconnected_items", []), finished, routed.stop_reason)
+            row["net"] for row in classify_unrouted(result.get("unconnected_items", []), finished,
+                                                    final_router.stop_reason)
             if row.get("net")
         }
         # Trigger A: single-layer fast-net congestion fallback (only non-analog/non-clock congested nets relaxed)
@@ -947,7 +988,9 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
             cl_routed = route(cl_dsn, cl_ses, cl_dir / "freerouting", replace(cfg, timeout_s=cl_timeout))
             if cl_routed.session is not None:
                 cl_board = cl_dir / out_board.name
-                run_helper("finish", work / "prepared.kicad_pcb", cl_ses, cl_board, cl_dir / "finish.json")
+                # Same base as pass 1: ``prepared.kicad_pcb`` has its pours removed and plane layers
+                # restricted for DSN export, so finishing onto it would drop copper zones.
+                run_helper("finish", source, cl_ses, cl_board, cl_dir / "finish.json")
                 cl_fin = _load(cl_dir / "finish.json")
                 for suffix in PROJECT_SIDECARS:
                     side = source.with_suffix(suffix)
@@ -955,9 +998,21 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                         shutil.copyfile(side, cl_board.with_suffix(suffix))
                 cl_drc = drc.run(cl_board, cl_dir / "drc.json")
                 cl_attr = drc.attribute(cl_drc, reference, exclusions=ref_exclusions)
+                # Hold pass 2 to the saved-board gates before it may replace pass 1.
+                cl_saved = read_board(cl_board)
+                cl_zone_issues = quality.zone_changes(ir, cl_saved)
+                cl_poses = {fp.uuid: fp for fp in cl_saved.footprints}
+                cl_pose_errors = [fp.ref for fp in ir.footprints
+                                  if fp.uuid not in cl_poses or not same_pose(fp, cl_poses[fp.uuid])]
+                closed_loop_info.update(unrouted_candidate=int(cl_fin.get("unrouted_final", -1)),
+                                        router_drc_candidate=int(cl_attr.counts()["router_caused"]),
+                                        zone_changes_candidate=len(cl_zone_issues),
+                                        pose_changes_candidate=len(cl_pose_errors),
+                                        router_candidate=cl_routed.summary())
                 if (cl_fin.get("imported")
                         and cl_attr.counts()["router_caused"] == 0
                         and cl_attr.counts()["new_non_routing"] <= attribution.counts()["new_non_routing"]
+                        and not cl_zone_issues and not cl_pose_errors
                         and int(cl_fin["unrouted_final"]) < int(finished["unrouted_final"])):
                     shutil.copyfile(cl_board, out_board)
                     shutil.copyfile(cl_ses, ses)
@@ -966,6 +1021,11 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                     attribution = cl_attr
                     closed_loop_info["accepted"] = True
                     closed_loop_info["unrouted_after"] = int(cl_fin["unrouted_final"])
+                    # Pass 2 starts again from the session; the pass-1 heal stages describe a board
+                    # that is no longer the output.
+                    closed_loop_info["superseded_stages"] = ["sanitize", "thermal_heal", "mask_bridge_heal",
+                                                             "dangling_prune", "return_via_injection"]
+                    final_router, final_router_run, final_dsn = cl_routed, "closed_loop_repair", cl_dsn
             t = tick("closed_loop_repair", t)
 
     if postprocess is not None:
@@ -977,12 +1037,13 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     final_copper = quality.fill_state(final_board)
     generated = [row["uuid"] for row in mask_heal_info.get("added", [])]
     final_issues = quality.zone_changes(ir, final_board, allowed_new_rule_areas=generated)
+    layer_rule_violations = net_layer_rule_violations(final_board, intent)
     saved_poses = {fp.uuid: fp for fp in final_board.footprints}
     pose_errors = [fp.ref for fp in ir.footprints if fp.uuid not in saved_poses or not same_pose(fp, saved_poses[fp.uuid])]
     t = tick("verify_final_saved_board", t)
 
     unrouted_items = [u for u in result.get("unconnected_items", [])]
-    failures = classify_unrouted(unrouted_items, finished, routed.stop_reason)
+    failures = classify_unrouted(unrouted_items, finished, final_router.stop_reason)
     plane_nets = {z["net"] for z in ir.zones if z.get("uuid") in keep and z.get("net")}
     unrouted_plane = sum(row["net"] in plane_nets for row in failures)
 
@@ -1014,12 +1075,13 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
         "track_length_mm": finished["routing"]["length_mm"],
         "track_width_histogram_mm": finished["routing"]["width_histogram_mm"],
         "session_sha256": sha256_file(ses),
-        "router_passes": routed.passes,
-        "router_stop": routed.stop_reason,
-        "deterministic": routed.stop_reason in ("converged", "completed"),
-        "pass_unrouted": routed.pass_unrouted,
-        "settled": freerouting_settled(routed.stop_reason, routed.pass_unrouted, unrouted),
-        "router_internal_violations": routed.internal_violations,
+        "router_run": final_router_run,
+        "router_passes": final_router.passes,
+        "router_stop": final_router.stop_reason,
+        "deterministic": final_router.stop_reason in ("converged", "completed"),
+        "pass_unrouted": final_router.pass_unrouted,
+        "settled": freerouting_settled(final_router.stop_reason, final_router.pass_unrouted, unrouted),
+        "router_internal_violations": final_router.internal_violations,
         "drc_track_dangling": drc_track_dangling,
         "drc_via_dangling": drc_via_dangling,
         "drc_text_mirror_warnings": drc_text_mirror_warnings,
@@ -1037,6 +1099,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
         run_report.gate("saved_zone_definitions_changed", len(final_issues), 0, "=="),
         run_report.gate("saved_route_poses_changed", len(pose_errors), 0, "=="),
         run_report.gate("saved_zones_not_filled", len(final_copper["unfilled"]), 0, "=="),
+        run_report.gate("saved_net_layer_rule_violations", len(layer_rule_violations), 0, "=="),
         run_report.gate("time_budget_s", total_s, budget_s, "<="),
     ]
     verification = quality.routing_status(metrics, gates, final_copper)
@@ -1054,6 +1117,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
             "dsn_fast_layer_nets": fast_layer_nets,
             "dsn_power_outer_layer_nets": power_outer_nets,
             "dsn_mains_width_floor_nets": mains_width_nets,
+            "dsn_intent_layer_rules": {**intent_layer_rules, "saved_copper_violations": layer_rule_violations},
             "dsn_via_hole_clearances": via_hole_clrs,
             "dsn_stacked_vias_merged": stacked_vias_merged,
             "dsn_vippo_attached": vippo_attached,
@@ -1063,6 +1127,8 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
             "obstacle_keepouts": {"exported": len(keepouts), "by_kind": _by_kind(prepared["obstacles"]),
                                   "skipped": skipped},
             "freerouting": routed.summary(),
+            "freerouting_final": {"run": final_router_run, **final_router.summary()},
+            "closed_loop_repair": closed_loop_info,
             "finish": {k: v for k, v in finished.items() if k != "pads"},
             "sanitize": sanitize_info,
             "thermal_heal": thermal_heal_info,
@@ -1082,7 +1148,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
         warnings=warnings,
         artifacts={"run_dir": str(run_dir), "routed_board": str(out_board), "session": str(ses),
                    "final_drc": str(final_drc_path),
-                   "dsn": str(route_dsn)},
+                   "dsn": str(final_dsn), "dsn_initial": str(route_dsn)},
     )
     if inputs["board_artifact"] != quality.identity(board):
         raise RouteCheckError("input board or project rules changed while routing")

@@ -318,7 +318,7 @@ class PlacerService:
                       "fast_net_layer_lock": {"type": "string", "enum": ["auto", "strict", "off"]},
                       "closed_loop_repair": {"type": "string", "enum": ["auto", "off"]},
                       "stackup_policy": {"type": "string", "enum": ["locked", "propose"]},
-                      "compact_outline": {"type": "boolean"},
+                      "compact_outline": {"type": "boolean", "description": "Not supported: true is refused (the outline is never written back)."},
                       "center_on_sheet": {"type": "boolean"},
                   },
               }},

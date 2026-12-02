@@ -409,6 +409,25 @@ def apply_run(
             "warnings": apply_warnings,
         }
 
+    # Center a staged copy and prove it before the destination is touched; the staged copy, not
+    # the reviewed artifact, is what gets published, so the manifest SHA is the delivered board.
+    sheet_centering: dict[str, Any] | None = None
+    publish_path, publish_sha = artifact_path, artifact_sha
+    if center_on_sheet:
+        from .centering import center_verified
+
+        staged = entry_dir / "centered" / artifact_path.name
+        if sha256_file(artifact_path) != artifact_sha:
+            raise ApplyError(f"{resolved['artifact_kind']} artifact changed before centering")
+        try:
+            sheet_centering = center_verified(artifact_path, staged, entry_dir / "centered" / "evidence")
+        except (OSError, RuntimeError) as exc:
+            raise ApplyError(f"sheet centering failed before apply; target untouched: {exc}") from exc
+        if not sheet_centering["verified"]:
+            raise ApplyError("sheet centering did not preserve the reviewed board; target untouched: "
+                             + "; ".join(sheet_centering["reasons"]))
+        publish_path, publish_sha = staged, sha256_file(staged)
+
     backup_dir = entry_dir / "backup"
     backup_files: list[dict[str, str]] = []
     created_files: list[str] = []
@@ -425,10 +444,37 @@ def apply_run(
                 sc_sha = _atomic_copy(sc, sc_b)
                 backup_files.append({"original": str(sc), "backup": str(sc_b), "sha256": sc_sha})
 
+    manifest = {
+        "schema": SCHEMA,
+        "schema_version": SCHEMA_VERSION,
+        "apply_id": apply_id,
+        "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+        "adapter": adapter,
+        "in_place": in_place,
+        "state": "applying",
+        "run_report": str(resolved["run_report_path"]),
+        "artifact_kind": resolved["artifact_kind"],
+        "artifact_path": str(artifact_path),
+        "artifact_sha256": artifact_sha,
+        "published_path": str(publish_path),
+        "input_board_path": str(input_path),
+        "input_board_sha256": input_sha,
+        "target_path": str(target),
+        "before_sha256": live_sha,
+        "after_sha256": publish_sha,
+        "sheet_centering": sheet_centering,
+        "backup_files": backup_files,
+        "created_files": [] if target.is_file() else [str(target)],
+        "warnings": apply_warnings,
+        "reverted": False,
+    }
+    # Written before the first destination write: an interrupted apply still leaves a revert record.
+    _atomic_write_text(entry_dir / "manifest.json", json.dumps(manifest, indent=1, sort_keys=True))
+
     # Keep the baked-in rule files and the board together if a later copy fails.
     published = {}
     try:
-        after_sha = _atomic_copy(artifact_path, target, expected_sha256=artifact_sha)
+        after_sha = _atomic_copy(publish_path, target, expected_sha256=publish_sha)
         published[target] = after_sha
         if not backup_files:
             created_files.append(str(target))
@@ -465,44 +511,13 @@ def apply_run(
                 _atomic_copy(Path(previous["backup"]), written, expected_sha256=previous["sha256"])
             else:
                 written.unlink()
+        manifest.update(state="rolled_back", reverted=True,
+                        reverted_utc=datetime.now(UTC).isoformat(timespec="seconds"))
+        _atomic_write_text(entry_dir / "manifest.json", json.dumps(manifest, indent=1, sort_keys=True))
         raise
 
-    sheet_centering: dict[str, Any] | None = None
-    if center_on_sheet and adapter == "kicad_file":
-        from .io.kicad import center_board_on_sheet
-        from .route import drc as _drc_mod
-
-        sheet_centering = center_board_on_sheet(target, target)
-        drc_path = entry_dir / "post_center.drc.json"
-        post_drc = _drc_mod.run(target, drc_path)
-        err_cnt = sum(1 for v in post_drc.get("violations", []) if v.get("severity") == "error")
-        sheet_centering["post_center_drc_errors"] = err_cnt
-        sheet_centering["post_center_unconnected"] = len(post_drc.get("unconnected_items", []))
-        after_sha = sha256_file(target)
-
-    manifest = {
-        "schema": SCHEMA,
-        "schema_version": SCHEMA_VERSION,
-        "apply_id": apply_id,
-        "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
-        "adapter": adapter,
-        "in_place": in_place,
-        "run_report": str(resolved["run_report_path"]),
-        "artifact_kind": resolved["artifact_kind"],
-        "artifact_path": str(artifact_path),
-        "artifact_sha256": artifact_sha,
-        "input_board_path": str(input_path),
-        "input_board_sha256": input_sha,
-        "target_path": str(target),
-        "before_sha256": live_sha,
-        "after_sha256": after_sha,
-        "sheet_centering": sheet_centering,
-        "backup_files": backup_files,
-        "created_files": created_files,
-        "warnings": apply_warnings,
-        "reverted": False,
-        "elapsed_ms": round((time.monotonic() - t0) * 1000, 2),
-    }
+    manifest.update(state="applied", after_sha256=after_sha, backup_files=backup_files, created_files=created_files,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000, 2))
     _atomic_write_text(entry_dir / "manifest.json", json.dumps(manifest, indent=1, sort_keys=True))
     return manifest
 
