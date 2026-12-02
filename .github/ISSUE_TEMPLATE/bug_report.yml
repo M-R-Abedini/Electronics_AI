@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a reproducible setup, bridge, tool, or library-server problem.
+description: Report a reproducible setup, KiCad placer, Altium bridge, or library issue.
 title: "[Bug]: "
 body:
   - type: markdown
@@ -11,7 +11,7 @@ body:
     id: revision
     attributes:
       label: Suite commit
-      description: Run git rev-parse HEAD in the suite checkout.
+      description: Run `git rev-parse HEAD` in your checkout.
       placeholder: Full commit SHA
     validations:
       required: true
@@ -19,22 +19,23 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Include Windows, Python, Altium, and MCP client versions. For Rust library problems, also include the Rust version.
+      description: Include OS, Python, KiCad / Altium Designer, Freerouting / Java, Rust (if built), and AI client versions.
       placeholder: |
-        Windows:
+        OS:
         Python:
-        Altium Designer:
-        MCP client:
+        KiCad / Altium Designer:
+        AI client (Claude Code / Codex / Antigravity / other):
     validations:
       required: true
   - type: dropdown
     id: server
     attributes:
-      label: Affected server
+      label: Affected component
       options:
-        - eda-agent
-        - Native Python libraries
-        - Electronics AI setup or gateway
+        - KiCad placer & routing (placer__)
+        - Altium Designer bridge (eda__ / si_pi__ / layout__)
+        - Native Python libraries (libraries__ / cloud__ / supply__)
+        - Unified skill, slash commands, or setup (plugin_runtime / configure_suite)
         - Unsure
     validations:
       required: true
@@ -42,7 +43,7 @@ body:
     id: reproduce
     attributes:
       label: Steps to reproduce
-      description: Include tool names and sanitized arguments, active document type, and whether a modal dialog was open. Use a synthetic design if a file is needed.
+      description: Include command or tool names, sanitized arguments, and a small synthetic board if applicable.
     validations:
       required: true
   - type: textarea
@@ -55,11 +56,11 @@ body:
     id: actual
     attributes:
       label: Actual result
-      description: Include the error or tool response, and whether the operation changed the design before it failed.
+      description: Include the error or tool response, and whether the operation modified any file before failing.
     validations:
       required: true
   - type: textarea
     id: evidence
     attributes:
       label: Logs or screenshots
-      description: Optional, sanitized evidence from the MCP client or bridge. Include app_context output if the EDA bridge responds.
+      description: Optional sanitized logs, `doctor` output, or gallery screenshots.

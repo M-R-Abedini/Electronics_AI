@@ -1,57 +1,58 @@
-# Electronics AI — الإصدار 1.0.0
+<div dir="rtl">
 
-[English](../README.md) · [فارسی](README.fa.md) · [简体中文](README.zh-CN.md) · [العربية](README.ar.md)
+# Electronics AI
 
-إضافة محلية لأتمتة تصميم المخططات ولوحات PCB في Altium Designer. تجمع اتصال
-`mcp-electronics-ai` وثلاث مهارات للإعداد وتصميم الدوائر وتوضيع المكونات. المصدر
-الأساسي هو مستودع [Electronics_AI](https://github.com/M-R-Abedini/Electronics_AI)؛
-الحزمة المثبتة وملف ZIP ناتجان عن هذا المصدر.
+[English](../README.md) · [User Guide](USER_GUIDE.md) · [فارسی](README.fa.md) · [简体中文](README.zh-CN.md) · [العربية](README.ar.md)
 
-**المتطلبات:** ويندوز، Python 3.12 ونسخة مرخصة من Altium Designer. الاختبارات
-المباشرة المتاحة أجريت على Altium Designer 26؛ لا تثبت دعم الإصدارات الأخرى.
+**Electronics AI** هي حزمة هندسة إلكترونيات محلية لبيئات **KiCad 10** و**Altium Designer** وتصميم الدوائر عبر **SPICE**. توحد الحزمة بوابة MCP محلية واحدة (`mcp-electronics-ai`) ومهارة هندسية موحدة ([`skills/electronics-ai/SKILL.md`](../skills/electronics-ai/SKILL.md)) و7 أوامر دردشة تعمل بالطريقة نفسها عبر **Claude Code** و**Codex** و**Antigravity**.
 
-## الوظائف
+> **هل لديك اقتراح أو فكرة؟** نرحب بجميع اقتراحاتكم وأفكاركم ولوحات الاختبار عبر [GitHub Discussions](https://github.com/M-R-Abedini/Electronics_AI/discussions) أو [GitHub Issues](https://github.com/M-R-Abedini/Electronics_AI/issues/new/choose).
 
-- قراءة وتحرير المخططات وPCB ومكتبات `.SchLib` و`.PcbLib`.
-- مقارنة خيارات التوضيع باستخدام وظيفة الدائرة وهندسة الوسادات الفعلية والقيود
-  الخاصة بالمشروع. يتم تطبيق خطة محفوظة مع التحقق من حداثة البيانات وقراءة النتيجة.
-- فحص هندسة النحاس ثنائية الأبعاد عبر `si_pi__`، وتصنيف الشبكات ومعاينة القواعد
-  وتحديد موضع المخالفات. البيانات الناقصة لا تعني اجتياز الفحص.
-- البحث في المكتبات السحابية مع تسجيل المصدر والبصمة؛ يلزم التحقق من الحزمة
-  وترقيم الأرجل والوسادات بصورة مستقلة.
-- نسخ احتياطية للملفات المحفوظة وطابور مشترك للأوامر الأصلية.
+---
 
-القواعد المتخصصة تُختار حسب وظيفة كل جزء وبيانات المشروع؛ تخطيط مثال سابق ليس
-نموذجًا ثابتًا لكل اللوحات.
+## الإمكانات الحالية
 
-## التثبيت
+- **توضيع وتوجيه لوحات KiCad 10 متعددة الطبقات (`placer__`):** محرك توضيع مسرع بلغة Rust (`crates/placer-core`) مع التبريد المحاكى ثنائي المراحل وتخطيط الكتل (floorplanning)، ملف نية تصميم تصريحي (`design_intent.json` يشمل `edge_rails` و`arrays` وعزل المجالات و`net_layer_rules`)، توليد الطبقات الداخلية ومناطق حظر ثقوب التثبيت، التوجيه المسبق للنحاس الحرج، تشغيل Freerouting مع إسناد أخطاء DRC، التحسين الموضعي الآمن (Safe ECO)، التوسيط المثبت على الصفحة، والتطبيق/التراجع الآمن خلال أقل من ثانيتين (`apply` / `revert`).
+- **التدقيق الفيزيائي وفحص DFM والمراجعة البصرية:** 20 قاعدة تدقيق لسلامة الإشارة والطاقة والتوافق الكهرومغناطيسي والجهد العالي والأجهزة الدقيقة (مع عرض النتيجة الخام غير المعفاة `raw_score`)، إدارة نصوص التجميع `F.Fab` / `B.Fab` وطبقة الطباعة، وتوليد صور PNG ومقتطفات تشخيصية محلية (`placer__gallery` و`placer__diagnose`).
+- **تصميم الدوائر وSPICE والمخططات السلكية:** الحسابات الهندسية، محاكاة SPICE، البحث عن المكونات (`supply__`)، إنشاء رموز `.kicad_sym` وبصمات `IPC-7351B` (`.kicad_mod`) من أوراق البيانات، وتوليد مخططات KiCad المعتمدة على الأسلاك الحقيقية ([دليل رسم المخططات](SCHEMATIC_STYLE.md)).
+- **أتمتة Altium Designer والمكتبات الأصلية:** تحرير المخططات وPCB (`eda__`)، تدقيق من 33 فحصا، لقطات التوصيل ومطابقة المخطط مع PCB، تحليل النحاس ثنائي الأبعاد (`si_pi__` و`layout__`)، إدارة متغيرات التجميع، 34 عملية أصلية لملفات `.SchLib` / `.PcbLib` عبر Python OLE2 (`libraries__`)، والبحث في المكتبات العامة (`cloud__`).
+- **حزمة جاهزة للتصنيع:** فحوصات ERC وDRC وتصدير Gerber X2 وExcellon وBOM وCPL وملف تجميع PDF و`WAIVERS.md`.
 
-من بيئة تطوير معدة، ابنِ الحزمة وثبت الإضافة:
+---
+
+## أوامر الدردشة السبعة
+
+`/design-pcb` · `/audit-pcb` · `/refine-pcb` · `/design-circuit` · `/new-part` · `/fab-release` · `/setup-eai`
+
+راجع [دليل المستخدم الكامل](USER_GUIDE.md) لجميع الأدوات والمعاملات.
+
+---
+
+## البدء السريع
+
+</div>
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/build_plugin.py --smoke --check-reproducible
-codex plugin marketplace add .\dist\marketplace --json
-$installedPlugin = codex plugin add mcp-electronics-ai@electronics-ai --json | ConvertFrom-Json
-$pluginRoot = $installedPlugin.installedPath
-py -3.12 "$pluginRoot\scripts\plugin_runtime.py" bootstrap --altium-exe "C:\Program Files\Altium\AD26\X2.EXE" --library-dir "D:\MyProject\Libraries"
-py -3.12 "$pluginRoot\scripts\plugin_runtime.py" doctor --probe-backends
+git clone https://github.com/M-R-Abedini/Electronics_AI.git
+Set-Location Electronics_AI
+
+# إعداد بيئة KiCad وتسجيل MCP ومزامنة المهارة والأوامر السبعة (claude-code / codex / antigravity / all)
+pixi run python scripts/plugin_runtime.py --client all setup-kicad
+
+# فحص جاهزية KiCad 10 وFreerouting 2.5.0 وJava وRust placer_core والعملاء
+pixi run python scripts/plugin_runtime.py doctor
 ```
 
-استبدل مساري Altium والمكتبات بالمسارات المقصودة. ينشئ `bootstrap` بيئة Python
-خاصة مستقلة ويثبت EDA كحزمة wheel عادية. الإعدادات خارج ذاكرة الإضافة المؤقتة،
-في `~/.codex/plugins/data/mcp-electronics-ai`. اسم marketplace هو `electronics-ai`.
-أعد توصيل Codex بعد التثبيت أو التحديث. التشغيل المعتاد لا يثبت التبعيات.
+<div dir="rtl">
 
-أوامر الإعداد الحالية هي `bootstrap` و`doctor` و`configure-clients` و`serve`.
-راجع [دليل الحزمة والتحقق](PLUGIN_PACKAGE.md) و[مثبت ويندوز والعملاء](INSTALLER.md).
+لإعداد **Altium Designer** أو حزمة إضافة Codex، راجع [README بالإنجليزية](../README.md) و[PLUGIN_PACKAGE.md](PLUGIN_PACKAGE.md) و[INSTALLER.md](INSTALLER.md).
 
-## حدود التحقق
+---
 
-نجاح التثبيت أو استعراض الأدوات لا يثبت اتصال Altium الأصلي. اجتياز التوضيع لا
-يثبت اكتمال التوجيه أو سلامة DRC أو الجاهزية للتصنيع. قد يترك فشل التعديل الدفعي
-تغييرات جزئية؛ نسخ الملفات المحفوظة لا تستعيد كل التعديلات غير المحفوظة. افحص
-النتيجة الملتبسة قبل إعادة التنفيذ.
+## الاقتراحات والملاحظات
 
-راجع [مهارة PCB](../skills/electronics-ai-pcb-layout/SKILL.md)،
-[تحليل النحاس](COPPER_SI_PI.md)، [حماية التعديلات](PRODUCT_SAFETY.md)
-و[التراخيص](../THIRD_PARTY_NOTICES.md).
+- **تقديم اقتراح أو فكرة جديدة:** عبر [GitHub Issues](https://github.com/M-R-Abedini/Electronics_AI/issues/new/choose).
+- **الأسئلة والنقاشات:** عبر [GitHub Discussions (Q&A)](https://github.com/M-R-Abedini/Electronics_AI/discussions/categories/q-a).
+- **المساهمة والتراخيص:** راجع [CONTRIBUTING.md](../CONTRIBUTING.md) و[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) (MIT / Apache-2.0).
+
+</div>

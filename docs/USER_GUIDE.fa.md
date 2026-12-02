@@ -70,12 +70,12 @@ pixi run python configure_suite.py --client claude-code --apply
 | `placer__score` | فقط-خواندنی | `board_path`, `intent_path`, `route`, `s6a`, `router_timeout_s` | امتیازدهی برد فعلی (Pro Score، ۲۰ قانون Lint، ازدحام PathFinder و DRC) برای خط مبنا |
 | `placer__intent_draft` | سازنده Intent | `board_path`, `out_path`, `patches` | استخراج خودکار `design_intent.json` و فهرست ابهام‌ها (نقش قطعات، خازن‌های دکوپلینگ، زوج‌های تفاضلی) |
 | `placer__intent_validate` | فقط-خواندنی | `board_path`, `intent_path` | اعتبارسنجی قطعی `design_intent.json` پیش از حل (قانون `P6`) و محاسبه `intent_sha256` |
-| `placer__place_board` | سندباکس | `board_path`, `intent_path`, `floorplan`, `route`, `s6a`, `side_policy`, `silkscreen_policy`, `fab_profile`, `seed` | اجرای کامل پایپ‌لاین: چیدمان Rust SA + پیش‌روتینگ `S6a` (با حفظ مس‌های قفل‌شده) + Freerouting + ترمیم DRC + انتقال نوشته‌ها به `F.Fab`/`B.Fab` |
-| `placer__place_cluster` | سندباکس | `board_path`, `refs`, `intent_path`, `preserve_routing`, `silkscreen_policy`, `seed` | بهینه‌سازی موضعی یک کلاستر با قفل بقیه قطعات و حفظ مس‌های سالم خارج کلاستر (`outside_cluster`) |
-| `placer__gallery` | فقط-خواندنی | `runs`, `include_images`, `title` | تولید و بازگرداندن تصاویر رندر **بالا، پایین و لایه اسمبلی (`F.Fab`/`B.Fab`)** برای دروازه بصری اجباری (`P9`) |
-| `placer__diagnose` | فقط-خواندنی | `run`, `include_images`, `kinds`, `limit`, `offset` | زوم موضعی و گزارش عددی خطاهای DRC، نت‌های وصل‌نشده، گره‌های ازدحام و نقض ۲۰ قانون Lint |
-| `placer__refine` | سندباکس | `run`, `change`, `preview`, `route_timeout_s` | تست A/B تغییرات تک‌قطعه (چرخش/جابه‌جایی) با بودجه برابر و گارد رگرسیون `-5.0` Pro Score |
-| `placer__apply` | تغییردهنده امن | `run`, `adapter`, `in_place`, `dry_run`, `target_path`, `use_routed` | اعمال تراکنشی خروجی تأییدشده (پیش‌فرض `in_place=false` فایل جدید کنار اصلی؛ بازگردانی سریع با `apply_id`) |
+| `placer__place_board` | سندباکس | `board_path`, `intent_path`, `floorplan`, `route`, `s6a`, `side_policy`, `silkscreen_policy`, `fab_profile`, `strategy`, `seed` | اجرای کامل پایپ‌لاین: چیدمان Rust SA دوفازی + ساخت اختیاری Planeهای داخلی (`stackup_policy="propose"`) + پیش‌روتینگ بحرانی (`s6a` با حفظ مس‌های قفل‌شده) + Freerouting + ترمیم حلقه بسته + مرکزکردن اثبات‌شده (`center_on_sheet`) + انتقال نوشته‌ها به `F.Fab`/`B.Fab` |
+| `placer__place_cluster` | سندباکس | `board_path`, `refs`, `intent_path`, `preserve_routing`, `route`, `silkscreen_policy`, `seed` | بهینه‌سازی موضعی یک کلاستر با قفل بقیه قطعات، حفظ مس‌های سالم خارج کلاستر (`outside_cluster`) و امکان مسیریابی مجدد کلاستر |
+| `placer__gallery` | فقط-خواندنی | `runs`, `include_images`, `title` | تولید و بازگرداندن تصاویر رندر **بالا، پایین و لایه اسمبلی (`F.Fab`/`B.Fab`)** برای بازرسی بصری |
+| `placer__diagnose` | فقط-خواندنی | `run`, `include_images`, `kinds`, `limit`, `offset` | زوم موضعی و گزارش عددی خطاهای DRC، نت‌های وصل‌نشده، درصد اشغال برد، گره‌های ازدحام و نقض ۲۰ قانون Lint |
+| `placer__refine` | سندباکس | `run`, `change` / `changes`, `preview`, `route_timeout_s` | تست A/B تغییرات تک‌قطعه یا دسته‌ای (۱ تا ۶ قطعه، تا ۱۲ دور) با بودجه برابر |
+| `placer__apply` | تغییردهنده امن | `run`, `adapter`, `in_place`, `center_on_sheet`, `dry_run`, `target_path`, `use_routed` | اعمال تراکنشی خروجی تأییدشده (پیش‌فرض `in_place=false` فایل جدید کنار اصلی؛ پشتیبانی از مرکزکردن اثبات‌شده و بازگردانی سریع با `apply_id`) |
 | `placer__revert` | بازگردانی | `apply_id`, `force` | بازگردانی فوری برد در کمتر از ۲ ثانیه به نسخه پشتیبان پیش از `apply` |
 
 ---
@@ -110,6 +110,12 @@ pixi run python configure_suite.py --client claude-code --apply
 2. **انتقال نوشته‌های اسمبلی (`assembly_only`):** نام قطعات (`Reference`) به‌صورت پیش‌فرض روی `F.Fab`/`B.Fab` (فقط Ref، استاندارد `0.16–1.00 mm`، نسبت `1:7`) قرار می‌گیرند و هرگز مانع چیدمان یا مسیریابی نمی‌شوند.
 3. **شماتیک سیم‌کشی‌شده (`wires-first`):** اتصالات روی هر صفحه با سیم واقعی و سمبل توان/زمین رسم می‌شوند و برچسب فقط برای اتصال بین صفحات یا گره‌های خاص به کار می‌رود.
 4. **حفظ مس‌های قفل‌شده (`locked`) در `S6a`:** ترک‌ها و ویاهای توان سنگین یا دستی قفل‌شده طراح هنگام اجرای `S6a` و Freerouting حفظ می‌شوند (`strip="unlocked"`).
-5. **۲۰ قانون فیزیک و ایمنی + بازرسی بصری اجباری (`P9`):** شامل قوانین ۱ تا ۱۴ (Hartley SI/PI)، قوانین ۱۵ تا ۱۸ (IEC/EN 61010-1 ولتاژ بالا روی لایه‌های بیرونی و پیشگیری از همپوشانی Prepreg `< 0.40 mm`)، قوانین ۱۹ تا ۲۰ (ابزار دقیق: دافعه حرارتی `10 mm` Seebeck و کراس‌تاک AFE)، و بازرسی اجباری تصاویر بالا، پایین و لایه اسمبلی پیش از تأیید نهایی.
+5. **۲۰ قانون فیزیک و ایمنی + بازرسی بصری:** شامل قوانین ۱ تا ۱۴ (Hartley SI/PI)، قوانین ۱۵ تا ۱۸ (IEC/EN 61010-1 ولتاژ بالا روی لایه‌های بیرونی و پیشگیری از همپوشانی Prepreg `< 0.40 mm`)، قوانین ۱۹ تا ۲۰ (ابزار دقیق: دافعه حرارتی `10 mm` Seebeck و کراس‌تاک AFE) همراه با `raw_score` بدون معافیت و بازرسی تصاویر بالا، پایین و لایه اسمبلی.
+
+---
+
+## ۶. پیشنهادها و بازخورد
+
+پیشنهادها، ایده‌های جدید یا بردهای نمونه خود را در [GitHub Issues](https://github.com/M-R-Abedini/Electronics_AI/issues/new/choose) یا [GitHub Discussions](https://github.com/M-R-Abedini/Electronics_AI/discussions) با ما در میان بگذارید.
 
 </div>

@@ -63,12 +63,12 @@ Invoke any of these 7 commands directly in chat (or ask in plain natural languag
 | `placer__score` | Read-only | `board_path`, `intent_path`, `route`, `s6a`, `router_timeout_s` | Measure baseline Pro Score, legality, critical loops, PathFinder congestion, 20-Rule Lint & DRC |
 | `placer__intent_draft` | Intent file | `board_path`, `out_path`, `patches` | Draft `design_intent.json` and open engineering questions |
 | `placer__intent_validate` | Read-only | `board_path`, `intent_path` | Validate `design_intent.json` with zero errors (`P6`) and compute canonical `intent_sha256` |
-| `placer__place_board` | Sandbox | `board_path`, `intent_path`, `floorplan`, `route`, `s6a`, `side_policy`, `silkscreen_policy`, `fab_profile`, `seed` | Full pipeline: Rust SA + `S6a` (preserving locked copper via `strip="unlocked"`) + Freerouting + healing + `F.Fab`/`B.Fab` offload |
-| `placer__place_cluster` | Sandbox | `board_path`, `refs`, `intent_path`, `preserve_routing`, `silkscreen_policy`, `seed` | Local cluster ECO locking outside footprints and preserving healthy outside copper (`outside_cluster`) |
-| `placer__gallery` | Read-only | `runs`, `include_images`, `title` | Render & return Top, Bottom, and `assembly_fab` PNGs for mandatory `P9` visual QA |
-| `placer__diagnose` | Read-only | `run`, `include_images`, `kinds`, `limit`, `offset` | Localized visual crops and exact numeric root causes for DRC/Lint/congestion/unrouted issues |
-| `placer__refine` | Sandbox | `run`, `change`, `preview`, `route_timeout_s` | Equal-budget A/B testing of surgical part moves/rotations (`-5.0` Pro Score guardrail) |
-| `placer__apply` | Transactional write | `run`, `adapter`, `in_place`, `dry_run`, `target_path`, `use_routed` | Safe apply (`in_place=false` sibling file default; live SHA-256 + backup + `apply_id`) |
+| `placer__place_board` | Sandbox | `board_path`, `intent_path`, `floorplan`, `route`, `s6a`, `side_policy`, `silkscreen_policy`, `fab_profile`, `strategy`, `seed` | Full pipeline: Rust 2-phase SA + optional inner planes (`stackup_policy="propose"`) + critical pre-routing (`s6a`, preserving locked copper) + Freerouting + closed-loop repair + verified `center_on_sheet` + `F.Fab`/`B.Fab` offload |
+| `placer__place_cluster` | Sandbox | `board_path`, `refs`, `intent_path`, `preserve_routing`, `route`, `silkscreen_policy`, `seed` | Local cluster ECO locking outside footprints, preserving healthy outside copper (`outside_cluster`), and optionally re-routing the moved cluster |
+| `placer__gallery` | Read-only | `runs`, `include_images`, `title` | Render & return Top, Bottom, and `assembly_fab` PNGs for visual QA |
+| `placer__diagnose` | Read-only | `run`, `include_images`, `kinds`, `limit`, `offset` | Localized visual crops and exact numeric root causes for DRC, lint, utilization, congestion, and unrouted issues |
+| `placer__refine` | Sandbox | `run`, `change` / `changes`, `preview`, `route_timeout_s` | Equal-budget A/B testing of single-part or atomic multi-part batches (1-6 footprints, up to 12 rounds) |
+| `placer__apply` | Transactional write | `run`, `adapter`, `in_place`, `center_on_sheet`, `dry_run`, `target_path`, `use_routed` | Safe apply (`in_place=false` sibling file default; live SHA-256 + backup + optional verified sheet centering + `apply_id`) |
 | `placer__revert` | Rollback | `apply_id`, `force` | Instant `< 2 s` rollback to verified pre-apply backup |
 
 ---
@@ -103,4 +103,10 @@ Invoke any of these 7 commands directly in chat (or ask in plain natural languag
 - **`assembly_only` Default:** Component `Reference` designators live on `F.Fab`/`B.Fab` (Ref-only, `0.16–1.00 mm`, `1:7` stroke) and never constrain placement or routing; user silkscreen obeys IPC-7351 (`15–25 um` cured ink).
 - **Wires-First Schematics:** Real wires, junctions, and power symbols; labels only between sheets or where a wire cannot be drawn cleanly.
 - **Locked Copper Preservation:** `S6a` and `Freerouting` preserve designer `locked` pre-route power tracks and vias (`strip="unlocked"`).
-- **20-Rule Physics Lint + Mandatory `P9` Visual QA:** Hartley SI/PI (Rules 1–14), IEC/EN 61010-1 HV outer-layer & prepreg (Rules 15–18), Precision Instrumentation Seebeck thermal-EMF & AFE crosstalk (Rules 19–20), plus mandatory Top + Bottom + `assembly_fab` visual inspection.
+- **20-Rule Physics Lint + Visual QA:** Hartley SI/PI (Rules 1-14), IEC/EN 61010-1 HV outer-layer & prepreg (Rules 15-18), Precision Instrumentation Seebeck thermal-EMF & AFE crosstalk (Rules 19-20) with unwaived `raw_score`, plus Top + Bottom + `assembly_fab` visual inspection.
+
+---
+
+## 6. Feedback & Suggestions
+
+Share ideas, workflow requests, or sample boards via [GitHub Issues](https://github.com/M-R-Abedini/Electronics_AI/issues/new/choose) or [GitHub Discussions](https://github.com/M-R-Abedini/Electronics_AI/discussions).

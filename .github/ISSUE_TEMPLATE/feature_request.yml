@@ -1,23 +1,27 @@
-name: Feature request
-description: Propose a tool, workflow, or documentation improvement.
-title: "[Feature]: "
+name: Suggestion / Feature request
+description: Share a suggestion, workflow idea, new rule, or sample board request.
+title: "[Suggestion]: "
 body:
+  - type: markdown
+    attributes:
+      value: |
+        We welcome suggestions for KiCad, Altium Designer, SPICE circuit design, lint rules, and AI client workflows.
   - type: textarea
     id: problem
     attributes:
-      label: What workflow needs improvement?
-      description: Describe the task, the current limitation, and any workaround.
+      label: What would you like to see or improve?
+      description: Describe the hardware design task, workflow, or capability you have in mind.
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed behavior
-      description: Include an example input and result if you are proposing a tool change.
+      label: Your suggestion
+      description: Share how you would like it to work (optional example inputs, commands, or outputs).
     validations:
-      required: true
+      required: false
   - type: textarea
     id: verification
     attributes:
-      label: How could we verify it?
-      description: Suggest a small test case, sample design, or documentation example. Use synthetic data for public examples.
+      label: Sample board or test case (optional)
+      description: If you have a small public or synthetic example design that illustrates the use case, link or describe it here.

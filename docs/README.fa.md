@@ -1,40 +1,91 @@
-# Electronics AI — نسخهٔ ۰٫۷٫۰
+<div dir="rtl">
 
-[English](../README.md) · [فارسی](README.fa.md) · [简体中文](README.zh-CN.md) · [العربية](README.ar.md)
+# Electronics AI
 
-Electronics AI یک پلاگین محلی برای اتوماسیون طراحی PCB و شماتیک در Altium Designer است. پلاگین، اتصال `mcp-electronics-ai` و سه اسکیل راه‌اندازی، طراحی مدار و چیدمان PCB را با هم ارائه می‌دهد. مخزن اصلی [Electronics_AI](https://github.com/M-R-Abedini/Electronics_AI) است؛ نسخهٔ نصب‌شده و ZIP خروجی همین مخزن هستند.
+[English](../README.md) · [راهنمای کاربری فارسی](USER_GUIDE.fa.md) · [User Guide](USER_GUIDE.md) · [فارسی](README.fa.md) · [简体中文](README.zh-CN.md) · [العربية](README.ar.md)
 
-**پیش‌نیاز:** ویندوز، Python 3.12 و نصب مجاز Altium Designer. آزمون‌های زندهٔ موجود روی Altium Designer 26 انجام شده‌اند؛ این به معنی تأیید نسخه‌های دیگر نیست.
+**Electronics AI** یک مجموعه مهندسی سخت‌افزار محلی برای **KiCad 10**، **Altium Designer** و **طراحی مدار با SPICE** است. این پروژه چیدمان قطعی PCB، مسیریابی چندلایه، ممیزی فیزیک و DFM، تولید شماتیک سیم‌کشی‌شده (`wires-first`)، جست‌وجوی قطعات و اتوماسیون بومی EDA را از طریق یک درگاه MCP (`mcp-electronics-ai`)، یک اسکیل مهندسی واحد ([`skills/electronics-ai/SKILL.md`](../skills/electronics-ai/SKILL.md)) و ۷ دستور چت در اختیار کلاینت‌های **Claude Code**، **Codex** و **Antigravity** قرار می‌دهد.
 
-## قابلیت‌ها
+> **پیشنهاد یا ایده‌ای دارید؟** خوشحال می‌شویم پیشنهادها، ایده‌های جدید، نیازهای کاری و بردهای نمونه خود را در [GitHub Discussions](https://github.com/M-R-Abedini/Electronics_AI/discussions) یا از طریق [GitHub Issues](https://github.com/M-R-Abedini/Electronics_AI/issues/new/choose) با ما به اشتراک بگذارید.
 
-- خواندن و ویرایش شماتیک، PCB و کتابخانه‌های `.SchLib` و `.PcbLib`.
-- برنامه‌ریزی چیدمان با عملکرد مدار، هندسهٔ واقعی پدها، قواعد مشروط هر بخش و مقایسه با چیدمان موجود. اعمال تغییرات از طرح ذخیره‌شده، با کنترل تازگی داده و بازخوانی نتیجه انجام می‌شود.
-- تحلیل دوبعدی مس با `si_pi__`، طبقه‌بندی نت‌ها، پیشنهاد قواعد و نمایش محل تخلف؛ دادهٔ ناقص نتیجهٔ «قبول» نمی‌گیرد.
-- جست‌وجو و دریافت کتابخانه‌های ابری با ثبت منبع و هش؛ صحت پکیج و نگاشت پین به پد همچنان باید بررسی شود.
-- بکاپ فایل‌های ذخیره‌شده، صف مشترک فرمان‌های بومی و گزارش وضعیت هر عملیات.
+---
 
-این ابزار برای طراحی‌های مختلف است؛ قواعد تخصصی باید بر اساس عملکرد هر بخش و داده‌های همان پروژه انتخاب شوند. اعداد و چیدمان نمونه‌ها قاعدهٔ عمومی نیستند.
+## قابلیت‌ها و امکانات فعلی
 
-## نصب و راه‌اندازی
+### ۱. چیدمان و مسیریابی چندلایه KiCad 10 (`placer__`)
+- **هسته چیدمان با شتاب‌دهنده Rust (`crates/placer-core`):** شبیه‌سازی تبرید دوفازی با soft-overlap tunneling، شروع تحلیلی و SA، رعایت کامل قواعد قانونی (courtyard، ابعاد برد، keepout)، ترازسازی ریل‌ها، بهینه‌سازی منظم‌بودن چیدمان و floorplanning سلسله‌مراتبی.
+- **بیان صریح هدف طراحی (`design_intent.json`):** استخراج خودکار و اعتبارسنجی اسکیما برای نقش قطعات (دکوپلینگ، کریستال، منابع تغذیه، ESD)، زوج‌های تفاضلی، بلوک‌های عملکردی، ایزولاسیون دامنه‌ها، `edge_rails`، آرایه‌های منظم (`arrays`)، جاذبه/دافعه‌های سفارشی و قواعد لایه/عرض هر نت (`net_layer_rules`).
+- **ساخت Planeهای داخلی و پیش‌مسیریابی بحرانی:** ایجاد اختیاری Planeهای داخلی و Keepout سوراخ‌های نصب (`stackup_policy="propose"`)، پیش‌مسیریابی مسیرهای بحرانی (خروج BGA، ویاهای اتصال به Plane، زوج‌های تفاضلی و مسیرهای توان/ولتاژ بالا) با حفظ مس‌های قفل‌شده طراح، اجرای Freerouting با تفکیک دقیق خطای DRC و ترمیم حلقه بسته.
+- **اصلاح موضعی ایمن (Safe ECO) و بهینه‌سازی دقیق:** بهینه‌سازی یک کلاستر مشخص (`placer__place_cluster`) با حفظ مس‌های سالم بیرون کلاستر (`preserve_routing="outside_cluster"`) و امکان مسیریابی مجدد، به همراه تست A/B تک‌قطعه یا دسته‌ای (`placer__refine`، ۱ تا ۶ قطعه).
+- **مرکزکردن اثبات‌شده روی شیت و اعمال/بازگردانی تراکنشی:** انتقال صلب روی شیت با اثبات جابه‌جایی دقیق UUID قطعات، برابری مس پرشده و DRC کی‌کد؛ اعمال امن روی فایل جداگانه یا درجا با بررسی SHA-256، بکاپ خودکار و بازگردانی زیر ۲ ثانیه (`placer__revert`).
 
-از محیط توسعهٔ آماده، بسته را بسازید و در Codex نصب کنید:
+### ۲. ممیزی فیزیک، DFM و بازرسی بصری
+- **۲۰ قانون ممیزی EMC / SI / PI / HV / ابزار دقیق:** پوشش قواعد SI/PI (Hartley)، ایمنی ولتاژ بالا (IEC/EN 61010-1 شامل لایه‌های بیرونی و همپوشانی Prepreg) و ابزار دقیق (اثرات حرارتی Seebeck و کراس‌تاک AFE)، با گزارش همزمان امتیاز کل و `raw_score` بدون معافیت و فهرست سفید سخت‌گیرانه قوانین غیرقابل‌معافیت.
+- **DFM لایه Silkscreen و Assembly:** ممیزی IPC-7351 و انتقال خودکار نام قطعات به `F.Fab` / `B.Fab` (`assembly_only`).
+- **بازرسی بصری و عیب‌یابی محلی:** تولید گالری HTML و تصاویر PNG بالا، پایین و `assembly_fab` (`placer__gallery`) به همراه برش‌های موضعی و علت عددی خطاها، ازدحام و درصد اشغال برد (`placer__diagnose`).
+
+### ۳. طراحی مدار، SPICE و شماتیک سیم‌کشی‌شده
+- طراحی مدار مبتنی بر محاسبات و شبیه‌سازی SPICE، تولید BOM و جست‌وجوی قطعات (`supply__` شامل JLCPCB/LCSC و کاتالوگ‌های محلی).
+- تولید شماتیک کی‌کد به‌صورت سیم‌کشی‌شده (`wires-first`) در حالت تک‌صفحه‌ای و چندصفحه‌ای سلسله‌مراتبی ([قواعد رسم شماتیک](SCHEMATIC_STYLE.md)).
+- ساخت سمبل `.kicad_sym` و فوت‌پرینت استاندارد `IPC-7351B` (`.kicad_mod` شامل گرید خمیر لحیم QFN) مطابق دیتاشیت.
+
+### ۴. اتوماسیون Altium Designer، تحلیل مس SI/PI و کتابخانه‌های بومی
+- خواندن و ویرایش زنده شماتیک و PCB (`eda__`)، ممیزی ۳۳ موردی، چک‌کردن اتصالات و تطابق دوطرفه شماتیک/PCB با اسنپ‌شات SHA-256، مدیریت Assembly Variantها و صف FIFO برای کلاینت‌های همزمان.
+- تحلیل دوبعدی هندسه مس و پوشش مرجع (`si_pi__`، راهنما: [COPPER_SI_PI.md](COPPER_SI_PI.md)) و برنامه‌ریزی/بازبینی چیدمان (`layout__`).
+- ۳۴ عملیات خواندن و نوشتن فایل‌های `.SchLib` و `.PcbLib` با کدک‌های بومی پایتون (`libraries__`) و جست‌وجو/دریافت کتابخانه‌های عمومی با ثبت هش (`cloud__`).
+
+### ۵. بسته آماده تولید (Fabrication Release)
+- بررسی ERC و DRC کی‌کد (`--refill-zones --schematic-parity`) و خروجی کامل Gerber X2، فایل دریل Excellon، BOM، CPL، PDF اسمبلی `F.Fab` و فایل `WAIVERS.md`.
+
+---
+
+## ۷ دستور کوتاه چت
+
+هر ۷ دستور در **Claude Code**، **Codex** و **Antigravity** به‌صورت یکسان در دسترس‌اند:
+
+| دستور | کاربرد |
+| :--- | :--- |
+| `/design-pcb <path>` | طراحی کامل PCB: چیدمان، floorplan، پیش‌مسیریابی، Freerouting، اسمبلی، مرکزکردن و QA بصری |
+| `/audit-pcb <path>` | ممیزی فقط-خواندنی برد (Pro Score، ۲۰ قانون فیزیک/EMC/HV/ابزار دقیق، DFM و گالری بصری) |
+| `/refine-pcb <path>` | بهینه‌سازی موضعی کلاستری (Safe ECO) یا تست A/B تک‌قطعه و دسته‌ای با حفظ مس سالم |
+| `/design-circuit` | طراحی مدار از نیازسنجی و محاسبات تا شبیه‌سازی SPICE، انتخاب قطعه، BOM و شماتیک |
+| `/new-part` | ساخت سمبل `.kicad_sym` و فوت‌پرینت `IPC-7351B` از روی دیتاشیت |
+| `/fab-release <path>` | تأیید ERC/DRC، مرکزکردن، خروجی کامل Gerber/Drill/BOM/CPL/PDF و `WAIVERS.md` |
+| `/setup-eai` | نصب، جابه‌جایی بین KiCad و Altium، ثبت کلاینت‌ها و اجرای عیب‌یاب `doctor` |
+
+جزئیات کامل ۱۱ ابزار MCP موتور `placer__*` و دستورات `pixi run` در [راهنمای کاربری فارسی](USER_GUIDE.fa.md) آمده است.
+
+---
+
+## شروع سریع
+
+### راه‌اندازی KiCad (Claude Code، Codex و Antigravity)
+
+</div>
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/build_plugin.py --smoke --check-reproducible
-codex plugin marketplace add .\dist\marketplace --json
-$installedPlugin = codex plugin add mcp-electronics-ai@electronics-ai --json | ConvertFrom-Json
-$pluginRoot = $installedPlugin.installedPath
-py -3.12 "$pluginRoot\scripts\plugin_runtime.py" bootstrap --altium-exe "C:\Program Files\Altium\AD26\X2.EXE" --library-dir "D:\MyProject\Libraries"
-py -3.12 "$pluginRoot\scripts\plugin_runtime.py" doctor --probe-backends
+git clone https://github.com/M-R-Abedini/Electronics_AI.git
+Set-Location Electronics_AI
+
+# پیکربندی KiCad، ثبت MCP و همگام‌سازی اسکیل واحد و ۷ دستور (برای یک کلاینت خاص: claude-code / codex / antigravity)
+pixi run python scripts/plugin_runtime.py --client all setup-kicad
+
+# بررسی سلامت محیط (KiCad 10، Freerouting 2.5.0، Java، Rust placer_core و کلاینت‌ها)
+pixi run python scripts/plugin_runtime.py doctor
 ```
 
-مسیر آلتیوم و کتابخانه را متناسب با سیستم خود تنظیم کنید. `bootstrap` محیط خصوصی مستقلی می‌سازد و بستهٔ EDA را به صورت wheel معمولی نصب می‌کند. تنظیمات خارج از کش پلاگین، در `~/.codex/plugins/data/mcp-electronics-ai` نگه‌داری می‌شوند. نام marketplace برابر `electronics-ai` است. پس از نصب یا ارتقا اتصال Codex را دوباره برقرار کنید.
+<div dir="rtl">
 
-فرمان‌های فعلی راه‌اندازی `bootstrap`، `doctor`، `configure-clients` و `serve` هستند. اجرای معمول MCP وابستگی نصب نمی‌کند. راهنمای کامل [بسته و تأیید نصب](PLUGIN_PACKAGE.md) و [نصب ویندوز و سایر کلاینت‌ها](INSTALLER.md) را ببینید.
+برای راه‌اندازی همراه با **Altium Designer** یا ساخت پلاگین Codex، بخش Setup در [README انگلیسی](../README.md) و راهنمای [PLUGIN_PACKAGE.md](PLUGIN_PACKAGE.md) و [INSTALLER.md](INSTALLER.md) را ببینید.
 
-## حدود اعتبارسنجی
+---
 
-موفقیت نصب یا دریافت فهرست ابزارها، اتصال بومی آلتیوم را ثابت نمی‌کند؛ آن اتصال باید جداگانه آزموده شود. چیدمان تأییدشده نیز به معنی روت کامل، DRC پاک یا آمادگی ساخت نیست. ویرایش دسته‌ای ممکن است پس از خطا نیمه‌کاره بماند؛ بکاپ فایل ذخیره‌شده جایگزین بازگردانی کامل بافر ذخیره‌نشده نیست. نتیجهٔ مبهم را پیش از تکرار بررسی کنید.
+## پیشنهادها و بازخورد
 
-برای مسیرهای کاری، [مهارت چیدمان PCB](../skills/electronics-ai-pcb-layout/SKILL.md)، [تحلیل مس](COPPER_SI_PI.md) و [حفاظت از ویرایش‌ها](PRODUCT_SAFETY.md) را بخوانید. مجوزها در [اعلامیهٔ اجزای ثالث](../THIRD_PARTY_NOTICES.md) مشخص‌اند.
+نظرات، ایده‌ها و پیشنهادهای شما برای ما بسیار ارزشمند است:
+
+- **ثبت پیشنهاد یا ایده جدید:** در [GitHub Issues](https://github.com/M-R-Abedini/Electronics_AI/issues/new/choose) پیشنهاد خود را بنویسید.
+- **پرسش و گفت‌وگو:** در [GitHub Discussions (Q&A)](https://github.com/M-R-Abedini/Electronics_AI/discussions/categories/q-a) مطرح کنید.
+- **گزارش خطا و مشارکت:** راهنمای مشارکت در [CONTRIBUTING.md](../CONTRIBUTING.md) و جزئیات مجوزها (MIT / Apache-2.0) در [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) قرار دارد.
+
+</div>

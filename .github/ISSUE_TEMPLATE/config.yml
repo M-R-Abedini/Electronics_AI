@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Setup and usage questions
+  - name: Suggestions & Ideas (Discussions)
+    url: https://github.com/M-R-Abedini/Electronics_AI/discussions
+    about: Share ideas, feedback, and real-world hardware workflows with the community.
+  - name: Setup & Usage Questions (Q&A)
     url: https://github.com/M-R-Abedini/Electronics_AI/discussions/categories/q-a
-    about: Ask the community in Q&A and mark helpful solutions as the answer.
+    about: Ask setup or usage questions in Q&A and mark helpful solutions as the answer.
