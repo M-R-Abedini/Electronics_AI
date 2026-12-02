@@ -15,7 +15,8 @@ Read tools report ``{"ok": True, ...}`` / ``{"ok": False, "reason": ...}``.
 from __future__ import annotations
 
 import os
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
 
 from ..bridge.kicad_bridge import KiCadNotReachableError, get_kicad_bridge
 from ..core.kicad_export import resolve_output, run_cli, summarize
@@ -54,7 +55,7 @@ def _basename(path: str) -> str:
     return os.path.splitext(os.path.basename(path))[0]
 
 
-def _kicad_cli_path() -> Optional[str]:
+def _kicad_cli_path() -> str | None:
     """kicad-cli of the running KiCad, else of a standard installation.
 
     Library resolution must not depend on KiCad being open: without a path every
@@ -123,9 +124,8 @@ def _resolve_plan_libs(plan, *, include_footprints: bool = True):
     part_symbol: dict[str, str] = {}
     mod_texts: dict[str, str] = {}
     try:
+        from ..core.kicad_footprint import find_footprint_file, standard_footprint_dirs
         from ..core.kicad_symbol import extract_symbol, standard_symbol_dirs
-        from ..core.kicad_footprint import (find_footprint_file,
-                                            standard_footprint_dirs)
         cli = _kicad_cli_path()
         sdirs = standard_symbol_dirs(cli)
         fdirs = standard_footprint_dirs(cli) if include_footprints else []
@@ -164,14 +164,35 @@ _SCH_DIR_FORMATS = {"svg", "dxf", "ps", "hpgl"}
 _SCH_EXT = {"netlist": "net", "bom": "csv", "python-bom": "xml", "pdf": "pdf"}
 
 
-async def _pcb_export(output_dir: Optional[str], tag: str,
-                      make_args: Callable[[str, str], tuple[list[str], str]]
+def _require_cli_path() -> str:
+    """Resolve kicad-cli from live bridge or standard install, raising on absence."""
+    cli = _kicad_cli_path()
+    if not cli:
+        raise KiCadNotReachableError(
+            "kicad-cli not found (KiCad GUI is not running and no standard KiCad installation was found)"
+        )
+    return cli
+
+
+async def _pcb_export(output_dir: str | None, tag: str,
+                      make_args: Callable[[str, str], tuple[list[str], str]],
+                      board_path: str | None = None
                       ) -> dict[str, Any]:
-    """Resolve kicad-cli + board file, run an export, summarize the result."""
+    """Resolve kicad-cli + board file, run an export, summarize the result.
+
+    When ``board_path`` is supplied explicitly, runs headless via ``kicad-cli``
+    without requiring a live KiCad GUI/IPC session.
+    """
     try:
-        br = get_kicad_bridge()
-        cli = br.kicad_cli_path()
-        board = br.board_file_path()
+        if board_path:
+            board = str(board_path)
+            if not os.path.exists(board):
+                return {"ok": False, "reason": f"board not found: {board}"}
+            cli = _require_cli_path()
+        else:
+            br = get_kicad_bridge()
+            cli = br.kicad_cli_path()
+            board = br.board_file_path()
     except KiCadNotReachableError as e:
         return {"ok": False, "reason": str(e)}
     outdir = resolve_output(output_dir, board, tag)
@@ -183,14 +204,14 @@ async def _pcb_export(output_dir: Optional[str], tag: str,
     return summarize(result, produced)
 
 
-async def _lib_export(library_path: str, output_dir: Optional[str], tag: str,
+async def _lib_export(library_path: str, output_dir: str | None, tag: str,
                       make_args: Callable[[str, str], tuple[list[str], str]]
                       ) -> dict[str, Any]:
-    """Run a kicad-cli library command on a user-supplied library path."""
+    """Run a kicad-cli library command on a user-supplied library path (headless-capable)."""
     if not library_path or not os.path.exists(library_path):
         return {"ok": False, "reason": f"library not found: {library_path}"}
     try:
-        cli = get_kicad_bridge().kicad_cli_path()
+        cli = _require_cli_path()
     except KiCadNotReachableError as e:
         return {"ok": False, "reason": str(e)}
     outdir = resolve_output(output_dir, library_path, tag)
@@ -202,13 +223,19 @@ async def _lib_export(library_path: str, output_dir: Optional[str], tag: str,
     return summarize(result, produced)
 
 
-async def _sch_export(output_dir: Optional[str], tag: str,
-                      make_args: Callable[[str, str], tuple[list[str], str]]
+async def _sch_export(output_dir: str | None, tag: str,
+                      make_args: Callable[[str, str], tuple[list[str], str]],
+                      sch_path: str | None = None
                       ) -> dict[str, Any]:
+    """Resolve kicad-cli + schematic file (headless when ``sch_path`` is given)."""
     try:
-        br = get_kicad_bridge()
-        cli = br.kicad_cli_path()
-        sch = br.sch_file_path()
+        if sch_path:
+            sch = str(sch_path)
+            cli = _require_cli_path()
+        else:
+            br = get_kicad_bridge()
+            cli = br.kicad_cli_path()
+            sch = br.sch_file_path()
     except KiCadNotReachableError as e:
         return {"ok": False, "reason": str(e)}
     if not os.path.exists(sch):
@@ -706,12 +733,14 @@ def register_kicad_tools(mcp) -> None:
         connectivity review, schematic review, schematic-vs-PCB comparison, and
         (optionally) geometric DRC and schematic ERC. Sections that fail are
         reported under sections_failed rather than aborting the whole review."""
-        from ..core.review_engine import review_snapshot
         from ..core.backends import KiCadBackend
         from ..core.kicad_drc import run_kicad_cli_drc, run_kicad_cli_erc
-        from ..core.kicad_netlist import (get_schematic_netlist,
-                                          snapshot_from_netlist,
-                                          compare_schematic_to_pcb)
+        from ..core.kicad_netlist import (
+            compare_schematic_to_pcb,
+            get_schematic_netlist,
+            snapshot_from_netlist,
+        )
+        from ..core.review_engine import review_snapshot
         try:
             br = get_kicad_bridge()
             cli = br.kicad_cli_path()
@@ -826,13 +855,15 @@ def register_kicad_tools(mcp) -> None:
         if not os.path.exists(sch):
             return {"ok": False, "reason": f"no schematic found at {sch}"}
         try:
-            from ..core.kicad_netlist import (get_schematic_netlist,
-                                              snapshot_from_netlist)
+            from ..core.kicad_netlist import (
+                get_schematic_netlist,
+                snapshot_from_netlist,
+            )
             netlist = await get_schematic_netlist(cli, sch)
         except Exception as e:
             return {"ok": False, "reason": str(e)}
-        from ..core.review_engine import review_snapshot
         from ..core.kicad_schematic_audit import audit_schematic_file
+        from ..core.review_engine import review_snapshot
         snap = snapshot_from_netlist(netlist, board_name=os.path.basename(sch))
         report = review_snapshot(snap)
         try:
@@ -842,20 +873,26 @@ def register_kicad_tools(mcp) -> None:
         return report
 
     @mcp.tool()
-    async def kicad_get_bom() -> dict[str, Any]:
+    async def kicad_get_bom(sch_path: str | None = None) -> dict[str, Any]:
         """Consolidated Bill of Materials from the schematic netlist: one line
-        per value+footprint with quantity and the reference designators."""
+        per value+footprint with quantity and the reference designators.
+
+        Pass ``sch_path`` to run headless without a live KiCad GUI session.
+        """
         try:
-            br = get_kicad_bridge()
-            cli = br.kicad_cli_path()
-            sch = br.sch_file_path()
+            if sch_path:
+                cli = _require_cli_path()
+                sch = str(sch_path)
+            else:
+                br = get_kicad_bridge()
+                cli = br.kicad_cli_path()
+                sch = br.sch_file_path()
         except KiCadNotReachableError as e:
             return {"ok": False, "reason": str(e)}
         if not os.path.exists(sch):
             return {"ok": False, "reason": f"no schematic found at {sch}"}
         try:
-            from ..core.kicad_netlist import (get_schematic_netlist,
-                                              bom_from_netlist)
+            from ..core.kicad_netlist import bom_from_netlist, get_schematic_netlist
             netlist = await get_schematic_netlist(cli, sch)
         except Exception as e:
             return {"ok": False, "reason": str(e)}
@@ -880,8 +917,10 @@ def register_kicad_tools(mcp) -> None:
         if not os.path.exists(sch):
             return {"ok": False, "reason": f"no schematic found at {sch}"}
         try:
-            from ..core.kicad_netlist import (get_schematic_netlist,
-                                              compare_schematic_to_pcb)
+            from ..core.kicad_netlist import (
+                compare_schematic_to_pcb,
+                get_schematic_netlist,
+            )
             netlist = await get_schematic_netlist(cli, sch)
         except Exception as e:
             return {"ok": False, "reason": str(e)}
@@ -930,128 +969,156 @@ def register_kicad_tools(mcp) -> None:
 
     # -- PCB exports (kicad-cli) --------------------------------------------
     @mcp.tool()
-    async def kicad_export_gerbers(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_gerbers(output_dir: str | None = None,
+                                   board_path: str | None = None) -> dict[str, Any]:
         """Plot Gerber files for every board layer into a directory."""
         return await _pcb_export(
             output_dir, "gerbers",
-            lambda b, o: (["pcb", "export", "gerbers", "--output", o, b], o))
+            lambda b, o: (["pcb", "export", "gerbers", "--output", o, b], o),
+            board_path=board_path)
 
     @mcp.tool()
-    async def kicad_export_drill(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_drill(output_dir: str | None = None,
+                                 board_path: str | None = None) -> dict[str, Any]:
         """Generate Excellon drill files into a directory."""
         return await _pcb_export(
             output_dir, "drill",
             lambda b, o: (["pcb", "export", "drill", "--output",
-                           o + os.sep, b], o))
+                           o + os.sep, b], o),
+            board_path=board_path)
 
     @mcp.tool()
-    async def kicad_export_step(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_step(output_dir: str | None = None,
+                                board_path: str | None = None) -> dict[str, Any]:
         """Export the board as a STEP 3D model."""
         return await _pcb_export(
             output_dir, "step",
             lambda b, o: (["pcb", "export", "step", "--force", "--output",
                            os.path.join(o, _basename(b) + ".step"), b],
-                          os.path.join(o, _basename(b) + ".step")))
+                          os.path.join(o, _basename(b) + ".step")),
+            board_path=board_path)
 
     @mcp.tool()
-    async def kicad_export_glb(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_glb(output_dir: str | None = None,
+                               board_path: str | None = None) -> dict[str, Any]:
         """Export the board as a GLB (binary glTF) 3D model."""
         return await _pcb_export(
             output_dir, "glb",
             lambda b, o: (["pcb", "export", "glb", "--force", "--output",
                            os.path.join(o, _basename(b) + ".glb"), b],
-                          os.path.join(o, _basename(b) + ".glb")))
+                          os.path.join(o, _basename(b) + ".glb")),
+            board_path=board_path)
 
     @mcp.tool()
     async def kicad_export_pdf(
             layers: str = "F.Cu,B.Cu,F.Silkscreen,B.Silkscreen,Edge.Cuts",
-            output_dir: Optional[str] = None) -> dict[str, Any]:
+            output_dir: str | None = None,
+            board_path: str | None = None) -> dict[str, Any]:
         """Plot the given board layers to a PDF (comma-separated layer names)."""
         return await _pcb_export(
             output_dir, "pdf",
             lambda b, o: (["pcb", "export", "pdf", "--layers", layers,
                            "--output", os.path.join(o, _basename(b) + ".pdf"), b],
-                          os.path.join(o, _basename(b) + ".pdf")))
+                          os.path.join(o, _basename(b) + ".pdf")),
+            board_path=board_path)
 
     @mcp.tool()
-    async def kicad_export_pos(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_pos(output_dir: str | None = None,
+                               board_path: str | None = None) -> dict[str, Any]:
         """Generate a component position (pick-and-place) file."""
         return await _pcb_export(
             output_dir, "pos",
             lambda b, o: (["pcb", "export", "pos", "--output",
                            os.path.join(o, _basename(b) + ".pos"), b],
-                          os.path.join(o, _basename(b) + ".pos")))
+                          os.path.join(o, _basename(b) + ".pos")),
+            board_path=board_path)
 
     @mcp.tool()
-    async def kicad_export_ipc2581(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_ipc2581(output_dir: str | None = None,
+                                   board_path: str | None = None) -> dict[str, Any]:
         """Export the board in IPC-2581 format."""
         return await _pcb_export(
             output_dir, "ipc2581",
             lambda b, o: (["pcb", "export", "ipc2581", "--output",
                            os.path.join(o, _basename(b) + ".xml"), b],
-                          os.path.join(o, _basename(b) + ".xml")))
+                          os.path.join(o, _basename(b) + ".xml")),
+            board_path=board_path)
 
     @mcp.tool()
-    async def kicad_export_odb(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_odb(output_dir: str | None = None,
+                               board_path: str | None = None) -> dict[str, Any]:
         """Export the board in ODB++ format."""
         return await _pcb_export(
             output_dir, "odb",
-            lambda b, o: (["pcb", "export", "odb", "--output", o, b], o))
+            lambda b, o: (["pcb", "export", "odb", "--output", o, b], o),
+            board_path=board_path)
 
     @mcp.tool()
     async def kicad_export_dxf(
             layers: str = "F.Cu,B.Cu,F.Silkscreen,B.Silkscreen,Edge.Cuts",
-            output_dir: Optional[str] = None) -> dict[str, Any]:
+            output_dir: str | None = None,
+            board_path: str | None = None) -> dict[str, Any]:
         """Plot the given board layers to DXF (mechanical CAD) files."""
         return await _pcb_export(
             output_dir, "dxf",
             lambda b, o: (["pcb", "export", "dxf", "--layers", layers,
-                           "--output", o, b], o))
+                           "--output", o, b], o),
+            board_path=board_path)
 
     @mcp.tool()
-    async def kicad_export_ipcd356(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_ipcd356(output_dir: str | None = None,
+                                   board_path: str | None = None) -> dict[str, Any]:
         """Generate an IPC-D-356 netlist (bare-board electrical test)."""
         return await _pcb_export(
             output_dir, "ipcd356",
             lambda b, o: (["pcb", "export", "ipcd356", "--output",
                            os.path.join(o, _basename(b) + ".d356"), b],
-                          os.path.join(o, _basename(b) + ".d356")))
+                          os.path.join(o, _basename(b) + ".d356")),
+            board_path=board_path)
 
     @mcp.tool()
-    async def kicad_export_vrml(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_vrml(output_dir: str | None = None,
+                                board_path: str | None = None) -> dict[str, Any]:
         """Export the board as a VRML 3D model."""
         return await _pcb_export(
             output_dir, "vrml",
             lambda b, o: (["pcb", "export", "vrml", "--force", "--output",
                            os.path.join(o, _basename(b) + ".wrl"), b],
-                          os.path.join(o, _basename(b) + ".wrl")))
+                          os.path.join(o, _basename(b) + ".wrl")),
+            board_path=board_path)
 
     @mcp.tool()
-    async def kicad_export_stl(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_stl(output_dir: str | None = None,
+                               board_path: str | None = None) -> dict[str, Any]:
         """Export the board as an STL 3D model (3D printing / mechanical)."""
         return await _pcb_export(
             output_dir, "stl",
             lambda b, o: (["pcb", "export", "stl", "--force", "--output",
                            os.path.join(o, _basename(b) + ".stl"), b],
-                          os.path.join(o, _basename(b) + ".stl")))
+                          os.path.join(o, _basename(b) + ".stl")),
+            board_path=board_path)
 
     @mcp.tool()
-    async def kicad_export_3dpdf(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_3dpdf(output_dir: str | None = None,
+                                 board_path: str | None = None) -> dict[str, Any]:
         """Export an interactive 3D PDF of the board."""
         return await _pcb_export(
             output_dir, "3dpdf",
             lambda b, o: (["pcb", "export", "3dpdf", "--force", "--output",
                            os.path.join(o, _basename(b) + "_3d.pdf"), b],
-                          os.path.join(o, _basename(b) + "_3d.pdf")))
+                          os.path.join(o, _basename(b) + "_3d.pdf")),
+            board_path=board_path)
 
     @mcp.tool()
-    async def kicad_render_3d(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_render_3d(output_dir: str | None = None,
+                              board_path: str | None = None) -> dict[str, Any]:
         """Render the board's 3D view to a PNG image."""
         return await _pcb_export(
             output_dir, "render",
             lambda b, o: (["pcb", "render", "--output",
                            os.path.join(o, _basename(b) + ".png"), b],
-                          os.path.join(o, _basename(b) + ".png")))
+                          os.path.join(o, _basename(b) + ".png")),
+            board_path=board_path)
 
     @mcp.tool()
     async def kicad_cli(args: list) -> dict[str, Any]:
@@ -1062,7 +1129,7 @@ def register_kicad_tools(mcp) -> None:
         ["version", "--format", "json"] or ["pcb", "import", ...]. Only
         kicad-cli's own subcommands run; it cannot invoke other programs."""
         try:
-            cli = get_kicad_bridge().kicad_cli_path()
+            cli = _require_cli_path()
         except KiCadNotReachableError as e:
             return {"ok": False, "reason": str(e)}
         try:
@@ -1090,16 +1157,21 @@ def register_kicad_tools(mcp) -> None:
 
     @mcp.tool()
     async def kicad_run_jobset(jobset_path: str,
-                               output: str = "") -> dict[str, Any]:
+                               output: str = "",
+                               board_path: str | None = None) -> dict[str, Any]:
         """Run a KiCad jobset (a saved batch of output jobs -- KiCad's
-        equivalent of an Altium OutJob) against the open project. Leave output
-        blank to generate every output the jobset defines."""
+        equivalent of an Altium OutJob) against the open project or an explicit
+        ``board_path`` (headless). Leave output blank to generate every output."""
         if not os.path.exists(jobset_path):
             return {"ok": False, "reason": f"jobset not found: {jobset_path}"}
         try:
-            br = get_kicad_bridge()
-            cli = br.kicad_cli_path()
-            board = br.board_file_path()
+            if board_path:
+                cli = _require_cli_path()
+                board = str(board_path)
+            else:
+                br = get_kicad_bridge()
+                cli = br.kicad_cli_path()
+                board = br.board_file_path()
         except KiCadNotReachableError as e:
             return {"ok": False, "reason": str(e)}
         project = os.path.splitext(board)[0] + ".kicad_pro"
@@ -1119,7 +1191,8 @@ def register_kicad_tools(mcp) -> None:
 
     @mcp.tool()
     async def kicad_export_pcb(fmt: str, layers: str = "",
-                               output_dir: Optional[str] = None) -> dict[str, Any]:
+                               output_dir: str | None = None,
+                               board_path: str | None = None) -> dict[str, Any]:
         """Run any kicad-cli PCB export format not covered by a dedicated tool
         (e.g. gencad, brep, ply, xao, u3d, stpz, ps, hpgl, stats).
 
@@ -1143,35 +1216,37 @@ def register_kicad_tools(mcp) -> None:
                 args += ["--output", produced]
             args.append(b)
             return args, produced
-        return await _pcb_export(output_dir, "pcb_" + f, mk)
+        return await _pcb_export(output_dir, "pcb_" + f, mk, board_path=board_path)
 
     # -- schematic exports (kicad-cli) --------------------------------------
     @mcp.tool()
-    async def kicad_export_bom(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_bom(output_dir: str | None = None,
+                               sch_path: str | None = None) -> dict[str, Any]:
         """Generate a Bill of Materials (CSV) from the schematic."""
         return await _sch_export(
             output_dir, "bom",
             lambda s, o: (["sch", "export", "bom", "--output",
                            os.path.join(o, _basename(s) + ".csv"), s],
-                          os.path.join(o, _basename(s) + ".csv")))
+                          os.path.join(o, _basename(s) + ".csv")),
+            sch_path=sch_path)
 
     @mcp.tool()
-    async def kicad_export_netlist(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_netlist(output_dir: str | None = None,
+                                   sch_path: str | None = None) -> dict[str, Any]:
         """Export a netlist from the schematic."""
         return await _sch_export(
             output_dir, "netlist",
             lambda s, o: (["sch", "export", "netlist", "--output",
                            os.path.join(o, _basename(s) + ".net"), s],
-                          os.path.join(o, _basename(s) + ".net")))
+                          os.path.join(o, _basename(s) + ".net")),
+            sch_path=sch_path)
 
     @mcp.tool()
-    async def kicad_run_spice() -> dict[str, Any]:
+    async def kicad_run_spice(sch_path: str | None = None) -> dict[str, Any]:
         """Run a SPICE simulation on the schematic via a standalone ngspice.
 
         Exports the schematic's SPICE netlist and runs it in ngspice batch
-        mode. Requires ngspice on PATH -- KiCad bundles only ngspice.dll (used
-        by its GUI simulator), not a runnable executable -- so this reports a
-        clear reason when no standalone ngspice is installed."""
+        mode. Pass ``sch_path`` to run headless without a live KiCad GUI."""
         import shutil
         import tempfile
         ng = shutil.which("ngspice")
@@ -1180,11 +1255,17 @@ def register_kicad_tools(mcp) -> None:
                     "standalone ngspice to run simulations (KiCad bundles only "
                     "ngspice.dll, used by its GUI simulator)."}
         try:
-            br = get_kicad_bridge()
-            cli = br.kicad_cli_path()
-            sch = br.sch_file_path()
+            if sch_path:
+                cli = _require_cli_path()
+                sch = str(sch_path)
+            else:
+                br = get_kicad_bridge()
+                cli = br.kicad_cli_path()
+                sch = br.sch_file_path()
         except KiCadNotReachableError as e:
             return {"ok": False, "reason": str(e)}
+        if not os.path.exists(sch):
+            return {"ok": False, "reason": f"no schematic found at {sch}"}
         fd, cir = tempfile.mkstemp(suffix=".cir", prefix="eda_spice_")
         os.close(fd)
         try:
@@ -1206,34 +1287,41 @@ def register_kicad_tools(mcp) -> None:
                 "errors": result.get("stderr", "")[:2000]}
 
     @mcp.tool()
-    async def kicad_export_spice(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_spice(output_dir: str | None = None,
+                                 sch_path: str | None = None) -> dict[str, Any]:
         """Export a SPICE netlist from the schematic (the input to an ngspice
         simulation; requires SPICE models/directives on the schematic)."""
         return await _sch_export(
             output_dir, "spice",
             lambda s, o: (["sch", "export", "netlist", "--format", "spice",
                            "--output", os.path.join(o, _basename(s) + ".cir"),
-                           s], os.path.join(o, _basename(s) + ".cir")))
+                           s], os.path.join(o, _basename(s) + ".cir")),
+            sch_path=sch_path)
 
     @mcp.tool()
-    async def kicad_export_schematic_pdf(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_schematic_pdf(output_dir: str | None = None,
+                                         sch_path: str | None = None) -> dict[str, Any]:
         """Export the schematic sheets to a PDF."""
         return await _sch_export(
             output_dir, "sch_pdf",
             lambda s, o: (["sch", "export", "pdf", "--output",
                            os.path.join(o, _basename(s) + ".pdf"), s],
-                          os.path.join(o, _basename(s) + ".pdf")))
+                          os.path.join(o, _basename(s) + ".pdf")),
+            sch_path=sch_path)
 
     @mcp.tool()
-    async def kicad_export_schematic_svg(output_dir: Optional[str] = None) -> dict[str, Any]:
+    async def kicad_export_schematic_svg(output_dir: str | None = None,
+                                         sch_path: str | None = None) -> dict[str, Any]:
         """Export the schematic sheets to SVG (one per sheet)."""
         return await _sch_export(
             output_dir, "sch_svg",
-            lambda s, o: (["sch", "export", "svg", "--output", o, s], o))
+            lambda s, o: (["sch", "export", "svg", "--output", o, s], o),
+            sch_path=sch_path)
 
     @mcp.tool()
     async def kicad_export_sch(fmt: str,
-                               output_dir: Optional[str] = None) -> dict[str, Any]:
+                               output_dir: str | None = None,
+                               sch_path: str | None = None) -> dict[str, Any]:
         """Run any kicad-cli schematic export format not covered by a dedicated
         tool (e.g. dxf, ps, hpgl, python-bom).
 
@@ -1252,13 +1340,13 @@ def register_kicad_tools(mcp) -> None:
                 args += ["--output", produced]
             args.append(s)
             return args, produced
-        return await _sch_export(output_dir, "sch_" + f, mk)
+        return await _sch_export(output_dir, "sch_" + f, mk, sch_path=sch_path)
 
     # -- library utilities (kicad-cli, on a given library path) -------------
     @mcp.tool()
     async def kicad_export_footprint_svg(
             library_path: str, footprint: str = "",
-            output_dir: Optional[str] = None) -> dict[str, Any]:
+            output_dir: str | None = None) -> dict[str, Any]:
         """Export a footprint (or a whole .pretty library) to SVG.
 
         library_path is a .pretty directory (or a single .kicad_mod file);
@@ -1274,7 +1362,7 @@ def register_kicad_tools(mcp) -> None:
     @mcp.tool()
     async def kicad_export_symbol_svg(
             library_path: str, symbol: str = "",
-            output_dir: Optional[str] = None) -> dict[str, Any]:
+            output_dir: str | None = None) -> dict[str, Any]:
         """Export a symbol (or a whole .kicad_sym library) to SVG.
 
         symbol optionally names one symbol within the library."""
@@ -1299,10 +1387,12 @@ def register_kicad_tools(mcp) -> None:
         kicad_generate_schematic); style="labels" is the legacy label layout."""
         import json as _json
         import uuid as _uuid
+
         from pydantic import ValidationError
-        from ..design.plan import DesignPlan
-        from ..core.kicad_schematic import build_schematic
+
         from ..core.kicad_pcb import build_pcb
+        from ..core.kicad_schematic import build_schematic
+        from ..design.plan import DesignPlan
         if isinstance(plan_json, dict):
             payload = plan_json
         else:
@@ -1387,9 +1477,11 @@ def register_kicad_tools(mcp) -> None:
         Writes new files. render=true also exports a KiCad SVG preview."""
         import json as _json
         import uuid as _uuid
+
         from pydantic import ValidationError
-        from ..design.plan import DesignPlan
+
         from ..core.kicad_schematic import build_schematic
+        from ..design.plan import DesignPlan
         if style not in ("wires", "labels"):
             return {"ok": False, "reason": "style must be 'wires' or 'labels'"}
         if isinstance(plan_json, dict):
@@ -1488,9 +1580,11 @@ def register_kicad_tools(mcp) -> None:
         ratsnest ready to route. Writes a new file."""
         import json as _json
         import uuid as _uuid
+
         from pydantic import ValidationError
-        from ..design.plan import DesignPlan
+
         from ..core.kicad_pcb import build_pcb
+        from ..design.plan import DesignPlan
         if isinstance(plan_json, dict):
             payload = plan_json
         else:
@@ -1512,18 +1606,29 @@ def register_kicad_tools(mcp) -> None:
         # Resolve each part's real footprint (.kicad_mod) so the board uses
         # manufacturable footprints instead of generated boxes where possible.
         mod_texts: dict[str, str] = {}
-        try:
-            from ..core.kicad_footprint import (find_footprint_file,
-                                                standard_footprint_dirs)
-            dirs = standard_footprint_dirs(get_kicad_bridge().kicad_cli_path())
-            for p in plan.parts:
-                if p.footprint:
-                    path = find_footprint_file(p.footprint, dirs)
-                    if path:
-                        with open(path, "r", encoding="utf-8") as fh:
-                            mod_texts[p.refdes] = fh.read()
-        except Exception:
-            mod_texts = {}
+        fp_warnings: list[str] = []
+        cli_path = _kicad_cli_path()
+        if cli_path:
+            try:
+                from ..core.kicad_footprint import (
+                    find_footprint_file,
+                    standard_footprint_dirs,
+                )
+                dirs = standard_footprint_dirs(cli_path)
+                for p in plan.parts:
+                    if p.footprint:
+                        path = find_footprint_file(p.footprint, dirs)
+                        if path:
+                            with open(path, "r", encoding="utf-8") as fh:
+                                mod_texts[p.refdes] = fh.read()
+                        else:
+                            fp_warnings.append(
+                                f"{p.refdes}: footprint {p.footprint!r} not found in standard KiCad libraries; using placeholder box"
+                            )
+            except Exception as exc:
+                fp_warnings.append(f"footprint library resolution failed ({exc}); using placeholder boxes")
+        elif any(p.footprint for p in plan.parts):
+            fp_warnings.append("kicad-cli not found; footprints fell back to placeholder boxes")
         pcb = build_pcb(parts, nets, uid=lambda: str(_uuid.uuid4()),
                         title=(plan.spec or "")[:80], mod_texts=mod_texts)
         try:
@@ -1534,10 +1639,13 @@ def register_kicad_tools(mcp) -> None:
             return {"ok": False, "reason": f"could not write {output_path}: {e}"}
         result: dict[str, Any] = {"ok": True, "path": output_path,
                                   "part_count": len(parts),
-                                  "net_count": len(nets)}
+                                  "net_count": len(nets),
+                                  "resolved_footprints": len(mod_texts)}
+        if fp_warnings:
+            result["warnings"] = fp_warnings
         if render:
             try:
-                cli = get_kicad_bridge().kicad_cli_path()
+                cli = cli_path or _require_cli_path()
                 rr = await run_cli(cli, ["pcb", "export", "svg", "--layers",
                                         "F.Cu,F.SilkS", "--output",
                                         output_path + ".svg", output_path])
@@ -1589,7 +1697,7 @@ def register_kicad_tools(mcp) -> None:
 
     @mcp.tool()
     async def kicad_upgrade_footprint_library(
-            library_path: str, output_dir: Optional[str] = None) -> dict[str, Any]:
+            library_path: str, output_dir: str | None = None) -> dict[str, Any]:
         """Upgrade a footprint (.pretty) library to the current KiCad format."""
         return await _lib_export(
             library_path, output_dir, "fp_upgrade",
@@ -1644,7 +1752,7 @@ def register_kicad_tools(mcp) -> None:
 
     @mcp.tool()
     async def kicad_upgrade_symbol_library(
-            library_path: str, output_dir: Optional[str] = None) -> dict[str, Any]:
+            library_path: str, output_dir: str | None = None) -> dict[str, Any]:
         """Upgrade a symbol (.kicad_sym) library to the current KiCad format."""
         return await _lib_export(
             library_path, output_dir, "sym_upgrade",

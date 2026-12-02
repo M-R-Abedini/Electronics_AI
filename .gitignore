@@ -22,3 +22,10 @@ dist/
 /analysis/
 
 /tools/
+
+# Benchmark scratch workspaces (keep only top-level summary .md/.json scoreboards)
+docs/benchmarks/h2h_blind_u1/*/
+docs/benchmarks/h2h_blind_u1_sketch/*/
+docs/benchmarks/h2h_blind_u2/*/
+docs/benchmarks/phase1_*/**/track_*/
+docs/benchmarks/phase1_*/**/source/

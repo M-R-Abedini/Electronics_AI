@@ -6,7 +6,8 @@ relicense bundled sources or code adapted from them.
 
 | Source | License | Included terms and attribution |
 | --- | --- | --- |
-| `eda-agent/` | Apache-2.0 | [LICENSE](eda-agent/LICENSE), [NOTICE](eda-agent/NOTICE) |
+| `eda-agent/` (upstream fork of `salitronic/eda-agent`) | Apache-2.0 | [LICENSE](eda-agent/LICENSE), [NOTICE](eda-agent/NOTICE) |
+| `eda-agent/src/eda_agent/placer/` and `crates/placer-core/` (original KiCad placement, routing, impedance, and lint engine) | MIT | [LICENSE](LICENSE); original suite modules authored within Electronics AI (per-file `SPDX-License-Identifier: MIT` headers retained inside the Apache-2.0 distribution) |
 | Native ANSI validation (`suite_json_guard.py`) | MIT | [attribution and terms](notices/batch-safety-MIT.txt) |
 | Native library codecs and service (`suite_*lib*.py`, `suite_ole.py`, `suite_pcb_primitives.py`) | MIT | [LICENSE](LICENSE); independently written from observed interfaces and synthetic file probes |
 | Bundled KiCad 10 domain references & helper scripts (consolidated under `skills/electronics-ai/`) | MIT | [IxTechCrypto/kicad-skills attribution and terms](notices/kicad-skills-MIT.txt) |

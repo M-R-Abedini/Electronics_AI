@@ -418,6 +418,40 @@ def net_layer_rule_violations(board, intent: dict | None) -> list[dict]:
     return out
 
 
+_HELPER_TIMING_KEYS = (
+    "prepare",
+    "import_refill",
+    "sanitize_drc",
+    "thermal_heal",
+    "mask_bridge_heal",
+    "dangling_prune",
+    "return_vias",
+    "verify_final_saved_board",
+)
+_DRC_TIMING_KEYS = ("drc_input", "drc_routed")
+_REROUTE_TIMING_KEYS = ("sanitize_reroute", "closed_loop_repair")
+
+
+def summarize_timings(timings: dict[str, float], total_s: float) -> dict[str, float | bool]:
+    """Roll up granular route_check timings to measure pcbnew helper overhead vs Freerouting."""
+    helper_s = round(sum(float(timings.get(k, 0.0) or 0.0) for k in _HELPER_TIMING_KEYS), 2)
+    freerouting_s = round(float(timings.get("freerouting", 0.0) or 0.0), 2)
+    reroute_s = round(sum(float(timings.get(k, 0.0) or 0.0) for k in _REROUTE_TIMING_KEYS), 2)
+    drc_s = round(sum(float(timings.get(k, 0.0) or 0.0) for k in _DRC_TIMING_KEYS), 2)
+    other_s = round(max(0.0, float(total_s) - (helper_s + freerouting_s + reroute_s + drc_s)), 2)
+    helper_share_pct = round(100.0 * helper_s / total_s, 1) if total_s > 0 else 0.0
+    return {
+        "helper_overhead_s": helper_s,
+        "freerouting_s": freerouting_s,
+        "reroute_passes_s": reroute_s,
+        "drc_s": drc_s,
+        "other_s": other_s,
+        "total_s": round(float(total_s), 2),
+        "helper_share_pct": helper_share_pct,
+        "worker_warranted": helper_share_pct >= 15.0,
+    }
+
+
 def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 config: RouterConfig | None = None, neck_width_um: float | None = None,
                 obstacle_keepouts: bool = True, reference_board: str | Path | None = None,
@@ -1065,6 +1099,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     unrouted = final_board.source["native_unconnected"]
     via_zone = finished["unrouted_tracks_only"] - unrouted
     total_s = round(time.monotonic() - started, 2)
+    timing_summary = summarize_timings(timings, total_s)
     budget_s = max(TIME_BUDGET_S, cfg.timeout_s + TIME_BUDGET_OVERHEAD_S + reroute_budget_s)
     expected_listed = min(unrouted, KICAD_DRC_UNCONNECTED_CAP)
     final_viols = result.get("violations", [])
@@ -1099,6 +1134,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
         "drc_text_mirror_warnings": drc_text_mirror_warnings,
         "drc_absolute_errors": sum(v.get("severity") == "error" for v in final_viols),
         "seconds_total": total_s,
+        "timing_summary": timing_summary,
     }
     gates = [
         run_report.gate("session_imported", finished["imported"], True),
