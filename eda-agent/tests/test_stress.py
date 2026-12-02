@@ -465,12 +465,21 @@ class TestConcurrency:
 class TestBoundary:
     """Boundary conditions for bridge parameters."""
 
-    def test_zero_timeout_raises_immediately(self, e2e_bridge):
+    def test_zero_timeout_raises_immediately(self, altium_sim, e2e_bridge):
         """Zero timeout -- AltiumTimeoutError without waiting.
 
-"""
+        The simulator is stopped first. A zero timeout still takes one look
+        for a response before giving up (by design: a response that is
+        already there is returned), and the simulator answers within its
+        10 ms poll. On a slow runner that answer landed before the bridge's
+        first deadline check, so the call succeeded and the test flaked.
+        With nothing answering, the outcome depends only on the bridge.
+        """
+        altium_sim.stop()
+        start = time.monotonic()
         with pytest.raises(AltiumTimeoutError):
             e2e_bridge.send_command("application.ping", timeout=0.0)
+        assert time.monotonic() - start < 3.0
 
     def test_incrementing_ids_no_collision(self, tmp_path):
         """Auto-generated UUIDs are unique across many CommandRequest objects."""
