@@ -69,7 +69,6 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            ~/.rustup
             crates/placer-core/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('crates/placer-core/Cargo.lock', 'crates/placer-core/Cargo.toml') }}
           restore-keys: |
@@ -112,7 +111,6 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            ~/.rustup
             crates/placer-core/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('crates/placer-core/Cargo.lock', 'crates/placer-core/Cargo.toml') }}
           restore-keys: |
