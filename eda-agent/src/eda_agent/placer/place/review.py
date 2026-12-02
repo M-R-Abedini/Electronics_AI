@@ -281,9 +281,10 @@ def run(path: Path, reviewer: quality.PlacementReview, folder: Path, write_trial
     return path, board, {**selected, "rounds": rounds, "stop": stop}
 
 
-def routed_evidence(path, board, reviewer, report, placement, folder, *, taps=None):
+def routed_evidence(path, board, reviewer, report, placement, folder, *, taps=None, authorized_new_zones=None):
     checked = report["quality"]["routing"]
-    findings = reviewer.compare(board, draft=False, allowed_new_rule_areas=checked.get("generated_rule_areas", ()))
+    findings = reviewer.compare(board, draft=False, allowed_new_rule_areas=checked.get("generated_rule_areas", ()),
+                                authorized_new_zones=authorized_new_zones)
     if taps and not taps["passed"]:
         findings.append(quality.finding("s6a_tap_lost_after_routing"))
     if checked["artifact"] != quality.identity(path):

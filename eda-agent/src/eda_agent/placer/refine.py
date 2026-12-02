@@ -36,7 +36,7 @@ def _baseline_cache_key(
     strategy: dict | None = None,
 ) -> str:
     payload: dict = {
-        "saved_review": 1,
+        "saved_review": 2,  # 2: trials now route with the run strategy (1 cached default-option routes)
         "board_sha256": sha256_file(board_path),
         "reference_sha256": sha256_file(reference),
         "route_timeout_s": int(route_timeout_s),
@@ -142,11 +142,16 @@ def refine(run: str, change: dict | None = None, out_root: Path | None = None, *
     depth = int(report.get("refinement_round", 0))
     if depth >= MAX_REFINE_ROUNDS:
         raise ValueError(f"{MAX_REFINE_ROUNDS} refinement rounds have already been accepted for this run")
-    src = Path(report["artifacts"].get("placed_board") or report["inputs"]["board"]["path"]).resolve()
+    run_artifacts = report.get("artifacts") or {}
+    placement_quality = (report.get("quality") or {}).get("placement", {})
+    # Refine works in the reference board's coordinates: a sheet-centered delivery copy would make
+    # every pre-existing DRC item look new, so it starts from the reviewed uncentered placement.
+    uncentered = run_artifacts.get("placed_board_uncentered")
+    src = Path(uncentered or run_artifacts.get("placed_board") or report["inputs"]["board"]["path"]).resolve()
     before = read_board(src)
     original_hash = sha256_file(src)
     place_stage = report.get("stages", {}).get("place") or {}
-    verified = (report.get("quality") or {}).get("placement", {}).get("artifact")
+    verified = placement_quality.get("centered_from") if uncentered else placement_quality.get("artifact")
     if verified and verified != quality.identity(src):
         raise ValueError("Run artifact or its project rules changed after review")
     seen_refs: set[str] = set()
@@ -372,28 +377,46 @@ def refine(run: str, change: dict | None = None, out_root: Path | None = None, *
                     "new_mask_bridge_count": len(added), "new_mask_bridges": added[:12],
                     "drc_reports": [str(mask_before), str(mask_after)], **comparison}
     use_s6a = not eco and bool(report.get("config", {}).get("s6a", False))
+    prior_strategy = (report.get("config") or {}).get("strategy")
+    from .place.pipeline import normalize_strategy
+
+    # Route both trials exactly as the parent run routed: the strategy that is part of the cache key
+    # is the strategy that is executed.
+    # compact_outline is refused by place_board now; a legacy report that carries it never ran it.
+    strat = normalize_strategy({k: v for k, v in (prior_strategy or {}).items() if k != "compact_outline"})
 
     def _route_trial(board_file: Path, route_dir: Path) -> dict:
+        from .route import s6a as s6a_mod
+        from .route import s6b as s6b_mod
+
         route_in = board_file
         live_taps = []
+        s6b_state: dict = {}
+        if not eco and strat["stackup_policy"] == "propose":
+            route_in, s6b_state = s6b_mod.stage_planes(route_in, route_dir.with_name(f"{route_dir.name}-s6b"), intent)
         if eco:
             route_in = lock_routing_copy(board_file, route_dir.with_name(f"{route_dir.name}-eco") / board_file.name)
         elif use_s6a:
-            from .route import s6a as s6a_mod
-
-            s6a_res = s6a_mod.apply_to_board(board_file, intent, route_dir.with_name(f"{route_dir.name}-s6a"))
+            s6a_res = s6a_mod.apply_to_board(route_in, intent, route_dir.with_name(f"{route_dir.name}-s6a"),
+                                             escape_signals=strat["s6a_escape_signals"], microvia=strat["s6a_microvia"],
+                                             power_first=strat["s6a_power_first"],
+                                             mains_highways=strat["s6a_mains_highways"])
             if s6a_res["applied"] and s6a_res["s6a_board"]:
                 route_in = Path(s6a_res["s6a_board"])
                 live_taps = s6a_res.get("live_taps", [])
         result = route_check(
             route_in, out_dir=route_dir, reference_board=reference,
             router_timeout_s=route_timeout_s, intent=intent,
+            restrict_hv_power_outer=(strat["hv_outer_only"] != "off"),
+            fast_net_layer_lock=strat["fast_net_layer_lock"],
+            closed_loop_repair=strat["closed_loop_repair"],
         )
         if live_taps:
             result["s6a_verified_taps"] = s6a_mod.verify_taps_after_route(result["artifacts"]["routed_board"], live_taps)
+        if s6b_state.get("authorized_zones"):
+            result["s6b_authorized_zones"] = s6b_state["authorized_zones"]
         return result
 
-    prior_strategy = (report.get("config") or {}).get("strategy")
     cache_key = _baseline_cache_key(
         original, reference, route_timeout_s,
         s6a_enabled=use_s6a, intent_sha256=info["sha256"], strategy=prior_strategy,
@@ -485,7 +508,8 @@ def refine(run: str, change: dict | None = None, out_root: Path | None = None, *
         placement = review.draft_evidence(candidate, read_board(candidate), reviewer, work / "review" / "placement",
                                           reference_drc=baseline_drc)
         routing = review.routed_evidence(Path(after_copper_path), after_copper, reviewer, b, placement,
-                                         work / "review" / "routed", taps=b.get("s6a_verified_taps"))
+                                         work / "review" / "routed", taps=b.get("s6a_verified_taps"),
+                                         authorized_new_zones=b.get("s6b_authorized_zones"))
         reviews = {"placement": placement, "routing": routing}
         extra_artifacts = {"routed_board": after_copper_path}
         if placement["status"] != "approved" or routing["status"] == "failed":

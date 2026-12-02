@@ -209,6 +209,18 @@ def _sexp_end(text: str, start: int) -> int:
     return -1
 
 
+def _find_unquoted_open(text: str, start: int = 1) -> int:
+    """Return index of the first ``(`` outside double-quoted strings at or after ``start``, or -1."""
+    in_quote = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if ch == '"':
+            in_quote = not in_quote
+        elif not in_quote and ch == "(":
+            return idx
+    return -1
+
+
 def restrict_structure_vias(dsn: str, *, layer_count: int, allow_blind_micro: bool = False) -> tuple[str, list[str]]:
     """Keep micro/blind via padstacks in ``(library ...)`` for locked ``(type fix)`` S6a wiring,
     but remove non-through padstacks from ``(structure (via ...))`` unless ``allow_blind_micro=True``.
@@ -657,10 +669,11 @@ def restrict_fast_net_layers(
     if not remaining:
         return dsn, sorted(class_applied)
 
-    # Fallback only for minimal class-less synthetic DSN fixtures.
+    # Fallback only for minimal class-less synthetic DSN fixtures. Freerouting ignores a net-level
+    # use_layer, so a DSN with classes never takes it (that would report an unenforced rule as applied).
     net_start = dsn.find("(network")
     wiring_start = dsn.find("(wiring", net_start) if net_start >= 0 else -1
-    if net_start < 0:
+    if net_start < 0 or re.search(r"\(class\s", dsn[net_start:]):
         return dsn, sorted(class_applied)
     net_end = wiring_start if wiring_start > net_start else len(dsn)
     net_block = dsn[net_start:net_end]
@@ -695,8 +708,16 @@ def _apply_class_net_constraints(
     suffix: str,
     use_layers: list[str] | None = None,
     min_width_val: float | None = None,
+    on_layer_conflict: str = "keep",
+    conflicts: list[dict] | None = None,
 ) -> tuple[str, list[str]]:
     """Apply ``(circuit (use_layer ...))`` and/or ``(rule (width ...))`` to ``target_nets`` inside ``(class ...)``.
+
+    Constraints merge instead of the first writer winning: a requested layer set is intersected
+    with a ``use_layer`` the class already carries (from an earlier engine pass), and a width only
+    ever rises. When the intersection is empty, ``on_layer_conflict="keep"`` leaves the existing
+    layers and ``"override"`` (hard user rules) replaces them; either way the conflict is appended
+    to ``conflicts``. A net is returned as applied only when every requested constraint holds.
 
     Specctra DSN / Freerouting v2.5 enforces ``use_layer`` and ``width`` at the ``(class ...)``
     scope (ignoring ``(circuit (use_layer ...))`` attached to ``(net ...)``). When every net in a
@@ -729,19 +750,48 @@ def _apply_class_net_constraints(
         cls_blocks[cname] = (m.start(), cend, net_block[m.start():cend])
         pos = cend
 
+    def existing_layers(cbody: str) -> list[str] | None:
+        um = re.search(r"\(use_layer\s+([^()]*)\)", cbody)
+        return [t.strip('"') for t in um.group(1).split()] if um else None
+
     parent_to_nets: dict[str, list[str]] = {}
+    parent_layers: dict[str, list[str] | None] = {}
+    layer_unmet: set[str] = set()
+    already_met: list[str] = []
     for nname in sorted(target_nets):
         ntok_raw = _token(nname)
         ntok_q = _quote(nname)
         for cname, (_s, _e, cbody) in cls_blocks.items():
-            sub_idx = cbody.find("(", 1)
+            sub_idx = _find_unquoted_open(cbody, 1)
             hdr = cbody[:sub_idx] if sub_idx > 0 else cbody
+            tail_view = cbody[sub_idx:] if sub_idx > 0 else ""
             matched = bool(re.search(r"(?:^|\s)" + re.escape(ntok_raw) + r"(?=$|\s|\))", hdr))
             if not matched and ntok_q != ntok_raw:
                 matched = bool(re.search(r"(?:^|\s)" + re.escape(ntok_q) + r"(?=$|\s|\))", hdr))
             if not matched:
                 continue
-            needs_layer = bool(use_layers) and "(use_layer" not in cbody
+            needs_layer = False
+            if use_layers:
+                have = existing_layers(tail_view)
+                if have is None:
+                    parent_layers[cname] = list(use_layers)
+                    needs_layer = True
+                else:
+                    inter = [ly for ly in use_layers if ly in have]
+                    if inter:
+                        parent_layers[cname] = inter
+                        needs_layer = set(inter) != set(have)
+                    else:
+                        if conflicts is not None:
+                            conflicts.append({"net": nname, "class": cname, "existing_layers": have,
+                                              "requested_layers": list(use_layers),
+                                              "resolution": "override" if on_layer_conflict == "override" else "kept_existing"})
+                        if on_layer_conflict == "override":
+                            parent_layers[cname] = list(use_layers)
+                            needs_layer = True
+                        else:
+                            parent_layers[cname] = None
+                            layer_unmet.add(nname)
             needs_width = False
             if min_width_val is not None:
                 wm = re.search(r"\(width\s+([0-9.]+)\)", cbody)
@@ -749,20 +799,19 @@ def _apply_class_net_constraints(
                 needs_width = (cur_w + 1e-6 < min_width_val)
             if needs_layer or needs_width:
                 parent_to_nets.setdefault(cname, []).append(nname)
+            elif nname not in layer_unmet:
+                already_met.append(nname)
             break
 
     if not parent_to_nets:
-        return dsn, []
+        return dsn, sorted(set(already_met))
 
-    use_layer_clause = (
-        f"(use_layer {' '.join(_token(ly) for ly in use_layers)})"
-        if use_layers
-        else ""
-    )
-
-    def _transform_tail(tail: str) -> str:
+    def _transform_tail(tail: str, layers: list[str] | None) -> str:
         out = tail
-        if use_layer_clause and "(use_layer" not in out:
+        use_layer_clause = f"(use_layer {' '.join(_token(ly) for ly in layers)})" if layers else ""
+        if use_layer_clause and "(use_layer" in out:
+            out = re.sub(r"\(use_layer\s+[^()]*\)", lambda _m: use_layer_clause, out, count=1)
+        elif use_layer_clause:
             c_idx = out.find("(circuit")
             if c_idx >= 0:
                 c_end = _sexp_end(out, c_idx)
@@ -794,7 +843,7 @@ def _apply_class_net_constraints(
     for cname in sorted(parent_to_nets, key=lambda c: cls_blocks[c][0], reverse=True):
         s, e, cbody = cls_blocks[cname]
         move_nets = parent_to_nets[cname]
-        sub_idx = cbody.find("(", 1)
+        sub_idx = _find_unquoted_open(cbody, 1)
         hdr = cbody[:sub_idx] if sub_idx > 0 else cbody[:-1]
         tail = cbody[sub_idx:] if sub_idx > 0 else ")"
 
@@ -805,7 +854,7 @@ def _apply_class_net_constraints(
 
         cname_tok = re.match(r'\(class\s+(?:"[^"]+"|[^\s()]+)', new_hdr)
         rem_hdr = new_hdr[cname_tok.end():].strip() if cname_tok else ""
-        updated_tail = _transform_tail(tail)
+        updated_tail = _transform_tail(tail, parent_layers.get(cname))
 
         if not rem_hdr:
             net_block = net_block[:s] + hdr + updated_tail + net_block[e:]
@@ -834,7 +883,7 @@ def _apply_class_net_constraints(
             if cend < 0:
                 break
             cc_body = net_block[m.start():cend]
-            r_idx = cc_body.find("(rule")
+            r_idx = _find_unquoted_open(cc_body, 1)
             cc_hdr = cc_body[:r_idx] if r_idx > 0 else cc_body[:-1]
             cc_tail = cc_body[r_idx:] if r_idx > 0 else ")"
             toks = re.findall(r'"[^"]+"|[^\s()]+', cc_hdr)
@@ -898,7 +947,7 @@ def _apply_class_net_constraints(
         insert_blob = "\n".join(cloned_classes + extra_cc)
         net_block = net_block[:-1].rstrip() + "\n" + insert_blob + "\n  )"
 
-    return dsn[:net_start] + net_block + dsn[net_end:], sorted(set(applied))
+    return dsn[:net_start] + net_block + dsn[net_end:], sorted((set(applied) | set(already_met)) - layer_unmet)
 
 
 def restrict_power_hv_outer_layers(
@@ -1162,12 +1211,24 @@ def apply_intent_net_layer_rules(
     dsn: str,
     board: Board,
     intent: dict | None = None,
+    *,
+    report: dict | None = None,
 ) -> tuple[str, list[str]]:
     """Enforce validated ``intent['net_layer_rules']`` at DSN ``(class ...)`` scope.
 
-    Never unlocks a net off its SMD pads or lowers width below existing board/mains rules.
+    Runs after the engine's own layer passes (fast-net lock, HV outer layers). A hard user rule
+    intersects with an engine restriction and overrides it when the two do not overlap. Never
+    unlocks a net off its SMD pads or lowers width below existing board/mains rules.
+
+    ``report`` (optional) receives ``requested`` (hard rules seen), ``applied``, ``skipped`` (with
+    reason) and ``conflicts``, so the caller can put every outcome in the run report.
     """
+    rep = report if report is not None else {}
+    rep.setdefault("requested", [])
+    rep.setdefault("skipped", [])
+    rep.setdefault("conflicts", [])
     if not intent or not intent.get("net_layer_rules"):
+        rep["applied"] = []
         return dsn, []
     from ..intent import model as _intent_model
 
@@ -1186,8 +1247,10 @@ def apply_intent_net_layer_rules(
         raw_layers = list(val.get("allowed_layers") or ())
         if not nname or not raw_layers:
             continue
+        rep["requested"].append(nname)
         allowed_canons = {by_canon.get(lyr, lyr) for lyr in raw_layers if lyr in by_canon or lyr in name_by_canon}
         if not allowed_canons:
+            rep["skipped"].append({"net": nname, "reason": "no allowed layer exists on this board"})
             continue
         # Safety check: never lock off any SMD pad of this net
         ok = True
@@ -1200,6 +1263,7 @@ def apply_intent_net_layer_rules(
             if not ok:
                 break
         if not ok:
+            rep["skipped"].append({"net": nname, "reason": "allowed_layers exclude an SMD pad of the net"})
             continue
         ordered_names = [name_by_canon[cl.canonical] for cl in ordered if cl.canonical in allowed_canons]
         mw = val.get("min_width_mm")
@@ -1210,6 +1274,11 @@ def apply_intent_net_layer_rules(
             suffix=f"nlr_{idx}",
             use_layers=ordered_names,
             min_width_val=min_w_val,
+            on_layer_conflict="override",
+            conflicts=rep["conflicts"],
         )
+        if nname not in applied:
+            rep["skipped"].append({"net": nname, "reason": "net not found in any DSN class"})
         applied_all.extend(applied)
-    return dsn, sorted(set(applied_all))
+    rep["applied"] = sorted(set(applied_all))
+    return dsn, rep["applied"]

@@ -51,7 +51,14 @@ def _zone_defs(rows):
     return {uuid: sorted(rows) for uuid, rows in definitions.items()}
 
 
-def zone_changes(basis: Board, saved: Board, *, cold: bool = False, allowed_new_rule_areas=()) -> list[str]:
+def zone_changes(basis: Board, saved: Board, *, cold: bool = False, allowed_new_rule_areas=(),
+                 authorized_new_zones=None) -> list[str]:
+    """UUIDs whose zone or rule-area definition differs between ``basis`` and ``saved``.
+
+    ``authorized_new_zones`` maps a UUID to the definition (as ``_zone_defs`` builds it) of a zone
+    the user opted into (S6b planes and hole keepouts). Such a zone is excused only as a pure
+    addition whose saved definition still equals the authorized one.
+    """
     before = _zone_defs(basis.rule_areas + ([] if cold else basis.zones))
     after = _zone_defs(saved.rule_areas + saved.zones)
     for row in saved.rule_areas:
@@ -59,7 +66,17 @@ def zone_changes(basis: Board, saved: Board, *, cold: bool = False, allowed_new_
         if (uuid in allowed_new_rule_areas and uuid not in before and row.get("name", "").startswith("eai_mask_guard_")
                 and row["keepout"].get("zones") and sum(row["keepout"].values()) == 1):
             after.pop(uuid)
+    for uuid, definition in (authorized_new_zones or {}).items():
+        if uuid not in before and after.get(uuid) == definition:
+            after.pop(uuid)
     return sorted(uuid for uuid in before.keys() | after.keys() if before.get(uuid) != after.get(uuid))
+
+
+def zone_definitions(board: Board, uuids) -> dict:
+    """``_zone_defs`` rows of the zones and rule areas named by ``uuids`` (for ``authorized_new_zones``)."""
+    wanted = set(uuids)
+    rows = [row for row in board.rule_areas + board.zones if row["uuid"] in wanted]
+    return _zone_defs(rows)
 
 
 def fill_state(board: Board) -> dict:
@@ -199,7 +216,7 @@ class PlacementReview:
                     "silk_text_overlap", "silk_under_component_body", "silk_pad_clearance", "silk_text_outside_board",
                     "fab_text_overlap", "fab_text_outside_board")}
 
-    def compare(self, saved: Board, *, draft=True, silk=None, allowed_new_rule_areas=()):
+    def compare(self, saved: Board, *, draft=True, silk=None, allowed_new_rule_areas=(), authorized_new_zones=None):
         from . import silkscreen
 
         by_ref = {fp.ref: fp for fp in saved.footprints}
@@ -208,7 +225,8 @@ class PlacementReview:
         findings = []
         if not saved.outline_valid or outline is None:
             findings.append(finding("invalid_board_outline"))
-        if zone_defs := zone_changes(self.basis, saved, cold=self.cold, allowed_new_rule_areas=allowed_new_rule_areas):
+        if zone_defs := zone_changes(self.basis, saved, cold=self.cold, allowed_new_rule_areas=allowed_new_rule_areas,
+                                     authorized_new_zones=authorized_new_zones):
             findings.append(finding("zone_definition_changed", zones=zone_defs))
         if draft and (fill_state(saved)["filled"] or saved.teardrops):
             findings.append(finding("stale_zone_fill"))

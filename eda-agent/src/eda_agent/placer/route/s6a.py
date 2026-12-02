@@ -800,6 +800,7 @@ def apply_to_board(
     power_first: bool = False,
     retry_coarse: bool = False,
     prune_drc: bool = True,
+    mains_highways: bool = True,
 ) -> dict:
     """Plan, write, refill-verify, and DRC-guard S6a critical copper on a placed board.
 
@@ -814,7 +815,8 @@ def apply_to_board(
     dru_eff = dru.extract_effective_rules(src.with_suffix(".kicad_dru"))
     planned = plan(board, intent, pairs=pairs, links=links, taps=taps, escapes=escapes,
                    escape_signals=escape_signals, microvia=microvia,
-                   power_first=power_first, retry_coarse=retry_coarse, dru_eff=dru_eff)
+                   power_first=power_first, retry_coarse=retry_coarse, dru_eff=dru_eff,
+                   mains_highways=mains_highways)
     copper, report = list(planned["copper"]), planned["report"]
     live_taps = list(planned["taps"])
     pruned_nets: list[str] = []

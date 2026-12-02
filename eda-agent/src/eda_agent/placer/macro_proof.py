@@ -46,14 +46,19 @@ EDGE_STEP_MM = 0.05
 
 
 def apply_instance(src: Path, instance: Instance, out: Path, *, keep_only: list[str] | None,
-                   strip: str) -> dict:
+                   strip: str, lock: bool = True, rule_areas: list[dict] | None = None) -> dict:
+    """Write ``instance`` onto a copy of ``src``.
+
+    ``lock`` locks the added copper (macro and S6a copper are fixed wiring; S6b planes are not).
+    ``rule_areas`` adds keepout rule areas: ``{name, layers, outline, keepout: {tracks, vias, zones}}``.
+    """
     out.parent.mkdir(parents=True, exist_ok=True)
     for suffix in SIDECARS:
         if src.with_suffix(suffix).is_file():
             shutil.copyfile(src.with_suffix(suffix), out.with_suffix(suffix))
-    spec = {"keep_only": keep_only, "strip": strip, "poses": instance.poses, "lock": True,
+    spec = {"keep_only": keep_only, "strip": strip, "poses": instance.poses, "lock": bool(lock),
             "fill": True, "tracks": [asdict(t) for t in instance.tracks], "vias": [asdict(v) for v in instance.vias],
-            "zones": [asdict(z) for z in instance.zones]}
+            "zones": [asdict(z) for z in instance.zones], "rule_areas": list(rule_areas or ())}
     with tempfile.TemporaryDirectory(prefix="eai_macro_") as tmp:
         spec_path, result = Path(tmp) / "spec.json", Path(tmp) / "result.json"
         spec_path.write_text(json.dumps(spec), encoding="utf-8")
