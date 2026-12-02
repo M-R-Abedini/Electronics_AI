@@ -313,7 +313,7 @@ def center_board_on_sheet(
     """Translate the entire board cleanly to the center of its KiCad drawing sheet.
 
     Updates GridOrigin (top-left of board) and AuxOrigin (bottom-left of board),
-    refills copper zones after translation, copies KiCad sidecars when ``src != dst``,
+    performs a pure rigid translation without refilling copper zones, copies KiCad sidecars when ``src != dst``,
     and returns the centering metadata (sheet size, shift vector, before/after centers).
     """
     src, dst = Path(src).resolve(), Path(dst).resolve()

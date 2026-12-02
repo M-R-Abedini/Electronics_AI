@@ -1001,6 +1001,15 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 # Hold pass 2 to the saved-board gates before it may replace pass 1.
                 cl_saved = read_board(cl_board)
                 cl_zone_issues = quality.zone_changes(ir, cl_saved)
+                cl_layer_violations = net_layer_rule_violations(cl_saved, intent)
+                cur_dangling = sum(
+                    1 for v in result.get("violations", [])
+                    if v.get("type") in ("track_dangling", "via_dangling")
+                )
+                cl_dangling = sum(
+                    1 for v in cl_drc.get("violations", [])
+                    if v.get("type") in ("track_dangling", "via_dangling")
+                )
                 cl_poses = {fp.uuid: fp for fp in cl_saved.footprints}
                 cl_pose_errors = [fp.ref for fp in ir.footprints
                                   if fp.uuid not in cl_poses or not same_pose(fp, cl_poses[fp.uuid])]
@@ -1008,11 +1017,14 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                                         router_drc_candidate=int(cl_attr.counts()["router_caused"]),
                                         zone_changes_candidate=len(cl_zone_issues),
                                         pose_changes_candidate=len(cl_pose_errors),
+                                        layer_rule_violations_candidate=len(cl_layer_violations),
+                                        dangling_candidate=cl_dangling,
                                         router_candidate=cl_routed.summary())
                 if (cl_fin.get("imported")
                         and cl_attr.counts()["router_caused"] == 0
                         and cl_attr.counts()["new_non_routing"] <= attribution.counts()["new_non_routing"]
                         and not cl_zone_issues and not cl_pose_errors
+                        and not cl_layer_violations and cl_dangling <= cur_dangling
                         and int(cl_fin["unrouted_final"]) < int(finished["unrouted_final"])):
                     shutil.copyfile(cl_board, out_board)
                     shutil.copyfile(cl_ses, ses)

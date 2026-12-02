@@ -167,6 +167,46 @@ def resolve_run(run: str | Path, *, use_routed: bool = True) -> dict[str, Any]:
     }
 
 
+def _in_place_sidecars_match(
+    target: Path,
+    artifact: Path,
+    target_sidecars: dict[str, str],
+    reviewed_sidecars: dict[str, str],
+) -> bool:
+    """True when target sidecars have identical rules to the reviewed artifact.
+
+    KiCad 10's ``pcbnew.SaveBoard`` stamps ``meta.filename`` inside the adjacent ``.kicad_pro``
+    with the staged file stem (e.g. ``board.placed.routed.kicad_pro``) without altering any
+    design rule. Allow a ``.kicad_pro`` digest difference ONLY when both JSON files parse cleanly
+    and are identical in every field outside ``meta.filename``.
+    """
+    if set(target_sidecars) != set(reviewed_sidecars):
+        return False
+    for suf, rev_sha in reviewed_sidecars.items():
+        if target_sidecars[suf] == rev_sha:
+            continue
+        if suf != ".kicad_pro":
+            return False
+        art_pro = artifact.with_suffix(suf)
+        tgt_pro = target.with_suffix(suf)
+        if not art_pro.is_file() or sha256_file(art_pro) != rev_sha:
+            return False
+        try:
+            a_doc = json.loads(art_pro.read_text(encoding="utf-8"))
+            t_doc = json.loads(tgt_pro.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not (isinstance(a_doc, dict) and isinstance(t_doc, dict)):
+            return False
+        for doc in (a_doc, t_doc):
+            meta = doc.get("meta")
+            if isinstance(meta, dict):
+                meta.pop("filename", None)
+        if a_doc != t_doc:
+            return False
+    return True
+
+
 def _check_kicad_ipc() -> None:
     try:
         import kipy  # type: ignore[import-not-found]
@@ -307,6 +347,8 @@ def apply_run(
     entry_dir = hist_root / apply_id
 
     if adapter == "altium_plan":
+        if center_on_sheet:
+            raise ApplyError("center_on_sheet is only supported for adapter='kicad_file'")
         if dry_run:
             src_board = read_board(input_path)
             dst_board = read_board(artifact_path)
@@ -372,7 +414,7 @@ def apply_run(
     if reviewed_sidecars is not None:
         target_sidecars = {suffix: sha256_file(target.with_suffix(suffix))
                            for suffix in SIDECARS if target.with_suffix(suffix).is_file()}
-        if in_place and target_sidecars != reviewed_sidecars:
+        if in_place and not _in_place_sidecars_match(target, artifact_path, target_sidecars, reviewed_sidecars):
             raise ApplyError("in-place target rules differ from the reviewed project rules")
         if not in_place and target_sidecars.keys() - reviewed_sidecars.keys():
             raise ApplyError("destination contains project rules outside the reviewed artifact")

@@ -209,6 +209,18 @@ def _sexp_end(text: str, start: int) -> int:
     return -1
 
 
+def _find_unquoted_open(text: str, start: int = 1) -> int:
+    """Return index of the first ``(`` outside double-quoted strings at or after ``start``, or -1."""
+    in_quote = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if ch == '"':
+            in_quote = not in_quote
+        elif not in_quote and ch == "(":
+            return idx
+    return -1
+
+
 def restrict_structure_vias(dsn: str, *, layer_count: int, allow_blind_micro: bool = False) -> tuple[str, list[str]]:
     """Keep micro/blind via padstacks in ``(library ...)`` for locked ``(type fix)`` S6a wiring,
     but remove non-through padstacks from ``(structure (via ...))`` unless ``allow_blind_micro=True``.
@@ -750,8 +762,9 @@ def _apply_class_net_constraints(
         ntok_raw = _token(nname)
         ntok_q = _quote(nname)
         for cname, (_s, _e, cbody) in cls_blocks.items():
-            sub_idx = cbody.find("(", 1)
+            sub_idx = _find_unquoted_open(cbody, 1)
             hdr = cbody[:sub_idx] if sub_idx > 0 else cbody
+            tail_view = cbody[sub_idx:] if sub_idx > 0 else ""
             matched = bool(re.search(r"(?:^|\s)" + re.escape(ntok_raw) + r"(?=$|\s|\))", hdr))
             if not matched and ntok_q != ntok_raw:
                 matched = bool(re.search(r"(?:^|\s)" + re.escape(ntok_q) + r"(?=$|\s|\))", hdr))
@@ -759,7 +772,7 @@ def _apply_class_net_constraints(
                 continue
             needs_layer = False
             if use_layers:
-                have = existing_layers(cbody)
+                have = existing_layers(tail_view)
                 if have is None:
                     parent_layers[cname] = list(use_layers)
                     needs_layer = True
@@ -830,7 +843,7 @@ def _apply_class_net_constraints(
     for cname in sorted(parent_to_nets, key=lambda c: cls_blocks[c][0], reverse=True):
         s, e, cbody = cls_blocks[cname]
         move_nets = parent_to_nets[cname]
-        sub_idx = cbody.find("(", 1)
+        sub_idx = _find_unquoted_open(cbody, 1)
         hdr = cbody[:sub_idx] if sub_idx > 0 else cbody[:-1]
         tail = cbody[sub_idx:] if sub_idx > 0 else ")"
 
@@ -870,7 +883,7 @@ def _apply_class_net_constraints(
             if cend < 0:
                 break
             cc_body = net_block[m.start():cend]
-            r_idx = cc_body.find("(rule")
+            r_idx = _find_unquoted_open(cc_body, 1)
             cc_hdr = cc_body[:r_idx] if r_idx > 0 else cc_body[:-1]
             cc_tail = cc_body[r_idx:] if r_idx > 0 else ")"
             toks = re.findall(r'"[^"]+"|[^\s()]+', cc_hdr)
