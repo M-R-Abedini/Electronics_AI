@@ -15,7 +15,7 @@ import jsonschema
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-COUNTS = {'eda': 457, 'libraries': 34, 'cloud': 4,
+COUNTS = {'eda': 461, 'libraries': 34, 'cloud': 4,
           'suite': 3, 'supply': 4, 'route': 4, 'telemetry': 1, 'si_pi': 5, 'layout': 9, 'placer': 11}
 
 
@@ -89,7 +89,7 @@ async def run(root: Path, *, toolset='minimal'):
                     async with ClientSession(*direct_streams) as direct:
                         await direct.initialize()
                         expected = (await direct.list_tools()).tools
-                        assert len(expected) == 457
+                        assert len(expected) == 461
                         assert schemas['eda'] == {tool.name: tool.inputSchema for tool in expected}
 
                 async def invoke(name, arguments=None):

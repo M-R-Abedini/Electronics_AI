@@ -1774,3 +1774,7 @@ def register_kicad_tools(mcp) -> None:
         return await _lib_export(
             library_path, output_dir, "sym_upgrade",
             lambda lib, o: (["sym", "upgrade", "--force", "--output", o, lib], o))
+
+    from .kicad_phase4 import register_kicad_phase4_tools
+
+    register_kicad_phase4_tools(mcp)

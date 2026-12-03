@@ -9,6 +9,6 @@ Part / target: `$ARGUMENTS`
 
 Execute:
 1. **Dual-Source Pin Verification:** Extract every pin number, name, electrical type, and exposed pad (`EP`) obligation from the manufacturer datasheet pin table AND mechanical top/bottom view drawing. Never guess pinouts.
-2. **3-Tier Footprint Pipeline:** Prefer verified manufacturer/LCSC models when available; otherwise generate IPC-7351B footprints via `python skills/electronics-ai/tools/pcb_solver/generate_footprint.py` with proper fillets, `>= 0.25 mm` courtyard margin, `>= 0.10 mm` solder mask dam, and **50%–65% segmented windowpane `F.Paste` gridding** on exposed thermal pads `> 3.0 x 3.0 mm`.
-3. **Silkscreen & Assembly:** Place Pin-1 marker outside body on `F.Silkscreen`; keep `Reference` ready for `F.Fab` offload (`assembly_only` default).
-4. **Pre-Flight Parity Audit:** Confirm 0 pin-count mismatches, 0 pin-number/polarity inversions, and verified thermal via matrix (`0.30 mm` drill / `0.60 mm` pad on `1.0–1.2 mm` grid).
+2. **IPC-7351B Footprint & Multi-Unit Symbol MCP Tools:** Prefer verified manufacturer/LCSC models when available; otherwise call `kicad_generate_ipc7351_footprint` (`chip_passive`, `dual_smd`, `qfn`, `sot`, `bga` with `>= 0.25 mm` courtyard margin, `>= 0.10 mm` solder mask dam, **50%–65% segmented windowpane `F.Paste` gridding** on exposed thermal pads, and live `kicad-cli fp upgrade` 0-`Rescue` verification) and `kicad_generate_multi_unit_symbol` (banked/multi-unit `.kicad_sym` with live SVG verification).
+3. **Silkscreen & Assembly:** Use stock KiCad 10 canonical layer `F.SilkS` (NEVER `F.Silkscreen`, which KiCad upgrades onto `Rescue`); place Pin-1 marker outside body on `F.SilkS` and keep `Reference` ready for `F.Fab` offload (`assembly_only` default).
+4. **Pre-Flight Parity Audit:** Confirm 0 `Rescue` items, 0 pin-count mismatches, 0 pin-number/polarity inversions, and verified thermal via matrix (`0.30 mm` drill / `0.60 mm` pad on `1.0–1.2 mm` grid).
