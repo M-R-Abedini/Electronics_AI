@@ -195,6 +195,139 @@ def _legacy_file(src: Path) -> bool:
     return version is not None and int(version[1]) < 20200101
 
 
+_TOP_COPPER_GR_KINDS = frozenset({"gr_poly", "gr_rect", "gr_circle", "gr_line", "gr_arc"})
+_LAYER_RE = re.compile(r'\(layer\s+"([^"]+)"\)')
+# Matches both KiCad 8/9 numeric `(net 31)` and KiCad 10+ named `(net "+3V0")`; excludes `(net 0)` and `(net "")`.
+_NET_REF_RE = re.compile(r'\(net\s+(?:([1-9]\d*)|"([^"]+)")\)')
+_LOCKED_RE = re.compile(r"\(locked(?:\s+yes)?\)")
+_XY_RE = re.compile(r"\(xy\s+([-0-9.eE]+)\s+([-0-9.eE]+)\)")
+_START_END_RE = re.compile(r"\((?:start|end|center|mid)\s+([-0-9.eE]+)\s+([-0-9.eE]+)\)")
+
+
+def _iter_top_level_gr_spans(pcb_text: str) -> list[tuple[int, int, str]]:
+    """Return ``(start_idx, end_idx, kind)`` for top-level ``(gr_*)`` blocks inside ``(kicad_pcb ...)``."""
+    spans: list[tuple[int, int, str]] = []
+    n = len(pcb_text)
+    i = 0
+    depth = 0
+    in_str = False
+    while i < n:
+        ch = pcb_text[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            if depth == 2:
+                # Read head token of top-level board child
+                j = i + 1
+                while j < n and pcb_text[j].isspace():
+                    j += 1
+                k = j
+                while k < n and not pcb_text[k].isspace() and pcb_text[k] not in "()":
+                    k += 1
+                kind = pcb_text[j:k]
+                if kind in _TOP_COPPER_GR_KINDS:
+                    start = i
+                    sub_depth = 1
+                    p = k
+                    sub_str = False
+                    while p < n and sub_depth > 0:
+                        c2 = pcb_text[p]
+                        if sub_str:
+                            if c2 == "\\" and p + 1 < n:
+                                p += 2
+                                continue
+                            if c2 == '"':
+                                sub_str = False
+                        elif c2 == '"':
+                            sub_str = True
+                        elif c2 == "(":
+                            sub_depth += 1
+                        elif c2 == ")":
+                            sub_depth -= 1
+                        p += 1
+                    spans.append((start, p, kind))
+                    depth -= 1
+                    i = p
+                    continue
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        i += 1
+    return spans
+
+
+def read_copper_graphics(pcb_text: str) -> list[dict]:
+    """Extract board-level copper graphics (``gr_poly``/``gr_rect``/``gr_circle`` on F.Cu/B.Cu)."""
+    out: list[dict] = []
+    for start, end, kind in _iter_top_level_gr_spans(pcb_text):
+        blk = pcb_text[start:end]
+        lm = _LAYER_RE.search(blk)
+        if not lm:
+            continue
+        lyr = lm.group(1)
+        if lyr not in ("F.Cu", "B.Cu"):
+            continue
+        pts = [(float(a), float(b)) for a, b in _XY_RE.findall(blk)]
+        if not pts:
+            pts = [(float(a), float(b)) for a, b in _START_END_RE.findall(blk)]
+        if not pts:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+        nm = _NET_REF_RE.search(blk)
+        net_val: int | str = int(nm.group(1)) if (nm and nm.group(1)) else (nm.group(2) if (nm and nm.group(2)) else 0)
+        out.append({
+            "kind": kind,
+            "layer": lyr,
+            "side": "F" if lyr == "F.Cu" else "B",
+            "net": net_val,
+            "locked": bool(_LOCKED_RE.search(blk)),
+            "bounds_mm": [round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)],
+            "area_mm2": round(max(0.0, (x1 - x0) * (y1 - y0)), 4),
+        })
+    return out
+
+
+def _strip_unlocked_copper_graphics(pcb_path: Path) -> int:
+    """Strip unlocked net-attached board-level copper graphic routing polygons (e.g. manual RF gr_poly).
+
+    Leaves locked copper artwork, netless graphics, Edge.Cuts, silkscreen, and fab untouched.
+    """
+    text = pcb_path.read_text(encoding="utf-8", errors="replace")
+    remove_spans: list[tuple[int, int]] = []
+    for start, end, _kind in _iter_top_level_gr_spans(text):
+        blk = text[start:end]
+        lm = _LAYER_RE.search(blk)
+        if not lm or not lm.group(1).endswith(".Cu"):
+            continue
+        if _LOCKED_RE.search(blk):
+            continue
+        if not _NET_REF_RE.search(blk):
+            continue
+        remove_spans.append((start, end))
+    if not remove_spans:
+        return 0
+    parts: list[str] = []
+    cursor = 0
+    for s, e in remove_spans:
+        parts.append(text[cursor:s])
+        cursor = e
+    parts.append(text[cursor:])
+    pcb_path.write_text("".join(parts), encoding="utf-8")
+    return len(remove_spans)
+
+
 def read_board(path: str | Path, *, include_fill: bool = False) -> Board:
     path = Path(path).resolve()
     if not path.is_file():
@@ -212,11 +345,14 @@ def read_board(path: str | Path, *, include_fill: bool = False) -> Board:
             run_helper("dump", load_path, out, "1" if include_fill else "0")
             upgraded = True
         data = json.loads(out.read_text(encoding="utf-8"))
-        stackup = read_stackup(load_path.read_text(encoding="utf-8", errors="replace"))
+        pcb_text = load_path.read_text(encoding="utf-8", errors="replace")
+        stackup = read_stackup(pcb_text)
+        copper_graphics = read_copper_graphics(pcb_text)
     data["source"].update({"path": str(path), "sha256": sha256_file(path)})
     if upgraded:
         data["source"]["upgraded_from_legacy"] = True
     board = board_from_dump(data, stackup, path.stem)
+    board.copper_graphics = copper_graphics
     board.drc_severities = read_severities(path.with_suffix(".kicad_pro"))
     # pin names the board file lacks (a board converted from another EDA) come from its schematics
     from . import kicad_sch
@@ -271,6 +407,10 @@ def write_board(src: str | Path, board: Board, dst: str | Path, *, strip_routing
         load_path = _upgrade_legacy_copy(src, Path(tmp)) if _legacy_file(src) else src
         run_helper("place", load_path, placement, dst, mode, result_path, silk_arg)
         result = json.loads(result_path.read_text(encoding="utf-8"))
+    if (strip_routing or strip_zones or unfill_zones or keep_locked_routing) and not preserve_outside_routing:
+        stripped_gr = _strip_unlocked_copper_graphics(dst)
+        if stripped_gr:
+            result["stripped_copper_graphics"] = stripped_gr
     if result_out is not None:
         result_out.update(result)
     if result["missing"]:

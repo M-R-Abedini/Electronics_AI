@@ -806,9 +806,9 @@ impl TiledObstacleField {
         self.obstacles.len()
     }
 
-    /// Exact minimum distance from `(px, py)` on `layer` to any obstacle whose `net_id != route_net_id`
-    /// within search radius `max_radius_mm`. Returns `>= max_radius_mm` when clear.
-    pub fn min_clearance_on_layer(
+    /// Exact minimum distance from `(px, py)` on `layer` to any copper obstacle whose `net_id != route_net_id`
+    /// within search radius `max_radius_mm` (ignores board edge shrink so edge-pad free exits can check copper only).
+    pub fn min_copper_clearance_on_layer(
         &self,
         px: f32,
         py: f32,
@@ -817,15 +817,6 @@ impl TiledObstacleField {
         max_radius_mm: f32,
     ) -> f32 {
         let mut min_d = max_radius_mm + 1.0;
-        if let Some((bx0, by0, bx1, by1)) = self.board_inner {
-            let edge_d = (px - bx0).min(bx1 - px).min((py - by0).min(by1 - py));
-            if edge_d < min_d {
-                min_d = edge_d;
-                if min_d <= 0.0 {
-                    return min_d;
-                }
-            }
-        }
         let lbit = 1u32 << (layer.min(31));
         let Some((tx0, ty0, tx1, ty1)) = self.tile_span_for_box(
             px - max_radius_mm,
@@ -861,6 +852,29 @@ impl TiledObstacleField {
             }
         }
         min_d
+    }
+
+    /// Exact minimum distance from `(px, py)` on `layer` to any obstacle whose `net_id != route_net_id`
+    /// (including `board_inner` edge clearance) within search radius `max_radius_mm`.
+    pub fn min_clearance_on_layer(
+        &self,
+        px: f32,
+        py: f32,
+        layer: usize,
+        route_net_id: i32,
+        max_radius_mm: f32,
+    ) -> f32 {
+        let mut min_d = max_radius_mm + 1.0;
+        if let Some((bx0, by0, bx1, by1)) = self.board_inner {
+            let edge_d = (px - bx0).min(bx1 - px).min((py - by0).min(by1 - py));
+            if edge_d < min_d {
+                min_d = edge_d;
+                if min_d <= 0.0 {
+                    return min_d;
+                }
+            }
+        }
+        min_d.min(self.min_copper_clearance_on_layer(px, py, layer, route_net_id, max_radius_mm))
     }
 
     /// Technique 3: Fast via clearance check directly inside the 1 mm tiled obstacle field
@@ -1332,11 +1346,18 @@ impl<'a> LazyCellCache<'a> {
                 .clamp(self.query.min_track_width_mm, self.query.nominal_width_mm);
             (2u8, fitted)
         } else if self.query.free_exit_mm > 0.0
-            && avail > 0.0
             && self.near_terminal_dist(wx, wy, l, self.query.free_exit_mm)
+            && self.field.min_copper_clearance_on_layer(
+                wx,
+                wy,
+                l,
+                self.query.net_id,
+                self.r_min + 1e-4,
+            ) > 0.0
         {
             // Technique 2: Free pad exit — allow escaping the start/goal pad footprint halo
-            // as long as the cell center does not short directly into a foreign obstacle (avail > 0).
+            // (including edge-mounted USB/antenna pads inside the copper-edge-clearance band)
+            // as long as the cell center does not short directly into a foreign copper obstacle.
             let exit_w = self.query.min_track_width_mm.min(self.query.nominal_width_mm);
             (2u8, exit_w)
         } else {
@@ -2242,5 +2263,29 @@ mod tests {
             speedup >= 3.0,
             "expected >=3.0x speedup over legacy bitmap astar, got {speedup:.2}x (legacy={legacy_ms:.1} ms, tiled={tiled_ms:.1} ms)"
         );
+    }
+
+    #[test]
+    fn tiled_obstacle_edge_pad_free_exit_beyond_edge_clearance() {
+        // Edge-mounted connector pad sits at x = 0.15 mm (inside the 0.30 mm copper-edge-clearance band!)
+        // Must still escape cleanly into the board interior via free_exit_mm while respecting foreign copper.
+        let mut field = TiledObstacleField::new(0.0, 0.0, 0.05, 200, 100, 1, 1.0);
+        field.set_board_inner_bounds(0.30, 0.30, 9.70, 4.70);
+        field.add_circle(0.15, 2.0, 0.12, 0b1, 99); // adjacent foreign connector pad
+
+        let q = TiledRouteQuery {
+            net_id: 7,
+            nominal_width_mm: 0.15,
+            min_track_width_mm: 0.10,
+            clearance_mm: 0.125,
+            allow_via: false,
+            free_exit_mm: 0.45,
+            bidirectional: true,
+            ..TiledRouteQuery::default()
+        };
+        let res = tiled_astar(&field, &[(3, 50, 0)], &[(160, 50, 0)], &q)
+            .expect("edge-mounted pad inside edge-clearance band must escape inward cleanly");
+        assert_eq!(res.path.first().map(|p| (p.0, p.1, p.2)), Some((3, 50, 0)));
+        assert_eq!(res.path.last().map(|p| (p.0, p.1, p.2)), Some((160, 50, 0)));
     }
 }

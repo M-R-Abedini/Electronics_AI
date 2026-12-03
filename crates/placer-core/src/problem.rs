@@ -1853,18 +1853,18 @@ impl Problem {
         let own_vg = self.part_via_gap[i];
         let mut vg_old: Vec<(usize, f64)> = Vec::new();
         if !self.via_gap_terms.is_empty() {
-            for tid in 0..self.via_gap_terms.len() {
+            for (tid, term) in self.via_gap_terms.iter().enumerate() {
                 if Some(tid) == own_vg {
-                    vg_old.push((tid, self.via_gap_terms[tid].cached_cost));
+                    vg_old.push((tid, term.cached_cost));
                     continue;
                 }
-                let pr = &self.via_gap_terms[tid].probe_rect;
+                let pr = &term.probe_rect;
                 let hits = pr.overlap(&old_body) > 1e-9
                     || pr.overlap(&new_body) > 1e-9
                     || old_opp.is_some_and(|o| pr.overlap(&o) > 1e-9)
                     || new_opp.is_some_and(|o| pr.overlap(&o) > 1e-9);
                 if hits {
-                    vg_old.push((tid, self.via_gap_terms[tid].cached_cost));
+                    vg_old.push((tid, term.cached_cost));
                 }
             }
         }

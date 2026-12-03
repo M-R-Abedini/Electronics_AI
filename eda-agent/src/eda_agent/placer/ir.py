@@ -258,6 +258,7 @@ class Board:
     placement_anchors: dict[str, str] | None = None  # Explicit anchors for a cold placement input.
     silkscreen_texts: list[dict] = field(default_factory=list)  # Extracted overlay/fab texts for DFM audit.
     artwork: list[dict] = field(default_factory=list)  # Stationary board legend and padless artwork.
+    copper_graphics: list[dict] = field(default_factory=list)  # Board-level copper gr_poly/gr_rect artwork.
 
     def __post_init__(self) -> None:
         self.reindex()
@@ -315,6 +316,7 @@ class Board:
         data.pop("_uuid", None)
         data.pop("silkscreen_texts", None)
         data.pop("artwork", None)
+        data.pop("copper_graphics", None)
         for footprint in data["footprints"]:
             footprint.pop("body_bounds_mm", None)
         return {"schema": SCHEMA, "schema_version": SCHEMA_VERSION, **data}

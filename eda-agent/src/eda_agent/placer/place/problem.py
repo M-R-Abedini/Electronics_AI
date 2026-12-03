@@ -147,9 +147,24 @@ def fixed_parts(board: Board, intent: dict | None = None) -> dict[str, str]:
         if fp.prefix == "FID" or "fiducial" in fp.lib_id.lower():
             out[fp.ref] = "mechanical (fiducial)"
             continue
-        if (
-            fp.prefix in ("H", "MH", "HOLE") or "mountinghole" in fp.lib_id.lower()
-        ) and all((not _is_real_net(p.net)) or is_ground_net(p.net) for p in fp.pads):
+        desc_mh = f"{fp.lib_id} {fp.value}".lower()
+        max_drill_mm = max(
+            (
+                float(max(p.drill)) if isinstance(p.drill, (tuple, list)) else float(p.drill)
+                for p in fp.pads
+                if p.drill
+            ),
+            default=0.0,
+        )
+        is_mounting_hole = (
+            fp.prefix in ("H", "MH", "HOLE", "MTG")
+            or any(
+                tok in desc_mh
+                for tok in ("mountinghole", "mounting_hole", "mounting-hole", "mount_hole", "standoff", "mp_pad")
+            )
+            or (len(fp.pads) <= 2 and max_drill_mm >= 2.0)
+        )
+        if is_mounting_hole and all((not _is_real_net(p.net)) or is_ground_net(p.net) for p in fp.pads):
             out[fp.ref] = "mechanical (grounded mounting hole)"
             continue
         if fp.ref in interfaces:
@@ -440,6 +455,21 @@ def side_obstacle_rects(board: Board, fixed: set[str]) -> list[tuple[float, floa
                 ry = pad.size[1] / 2.0 + 1.10
                 out.append((wx - rx, wy - ry, wx + rx, wy + ry, side_idx))
     board_area = float(board.board_area_mm2 or 0.0)
+    # Protect stationary locked/netless board-level copper graphics (e.g. locked RF CPWG artwork)
+    # so movable parts never land on top of preserved custom copper shapes.
+    cu_clr = max(float(board.rules.get("min_clearance") or 0.15), 0.15)
+    for cg in board.copper_graphics:
+        if not (cg.get("locked") or not cg.get("net")):
+            continue
+        side_cg = cg.get("side")
+        if side_cg not in ("F", "B"):
+            continue
+        area_cg = float(cg.get("area_mm2") or 0.0)
+        if board_area > 0.0 and area_cg >= 0.35 * board_area:
+            continue
+        bx0, by0, bx1, by1 = cg["bounds_mm"]
+        if bx1 > bx0 and by1 > by0:
+            out.append((bx0 - cu_clr, by0 - cu_clr, bx1 + cu_clr, by1 + cu_clr, 2 if side_cg == "F" else 3))
     # Precompute input-board movable footprint bounding boxes per side so decorative board-level
     # silkscreen lines/annotations that already cross footprints (e.g. antmicro_usbc_pd's 81 silk lines)
     # are not turned into hard impassable placement walls.

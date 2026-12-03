@@ -118,6 +118,24 @@ def _family(fp: Footprint) -> str:
     p, v = fp.prefix, fp.value
     if not fp.pads or MECH_LIB.search(lib) or p in ("H", "MH", "LOGO", "FID", "HOLE"):
         return "mechanical"
+    max_drill = max(
+        (
+            float(max(pad.drill)) if isinstance(pad.drill, (tuple, list)) else float(pad.drill)
+            for pad in fp.pads
+            if pad.drill
+        ),
+        default=0.0,
+    )
+    desc_mech = f"{lib} {v}".lower()
+    if (
+        len(fp.pads) <= 2
+        and all((not pad.net) or is_ground_net(pad.net) for pad in fp.pads)
+        and (
+            max_drill >= 2.0
+            or any(tok in desc_mech for tok in ("mountinghole", "mounting_hole", "mount_hole", "mp_pad", "standoff"))
+        )
+    ):
+        return "mechanical"
     if "TestPoint" in lib or p == "TP":
         return "test_point"
     if "Jumper" in lib or p in ("JP", "W", "SJ"):
