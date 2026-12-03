@@ -33,7 +33,6 @@ import hashlib
 import hmac
 import json
 import urllib.parse
-from typing import Any
 
 from eda_agent.libimport.providers._distributor import (
     DistributorProvider,
@@ -114,6 +113,24 @@ class DigiKeyProvider(DistributorProvider):
                                ("Description", "ProductDescription"))
             if not mpn:
                 continue
+            variations = product.get("ProductVariations") or []
+            first_var = variations[0] if isinstance(variations, list) and variations and isinstance(variations[0], dict) else {}
+            price_breaks = [
+                {
+                    "min_qty": t.get("BreakQuantity"),
+                    "unit_price": t.get("UnitPrice"),
+                    "currency": "USD",
+                }
+                for t in (first_var.get("StandardPricing") or [])
+                if isinstance(t, dict) and t.get("BreakQuantity") is not None and t.get("UnitPrice") is not None
+            ]
+            extra = {
+                "stock_qty": product.get("QuantityAvailable"),
+                "price_breaks": price_breaks,
+                "moq": first_var.get("MinimumOrderQuantity"),
+                "rohs": first_string(product, ("Classifications", "RohsStatus"), ("RoHSStatus",)) or None,
+                "lifecycle_status": first_string(product, ("ProductStatus", "Status"), ("ProductStatus",)) or None,
+            }
             hits.append(self._hit(
                 mpn,
                 mpn=mpn,
@@ -125,14 +142,15 @@ class DigiKeyProvider(DistributorProvider):
                     ("DetailedDescription",)),
                 datasheet=first_string(product, ("DatasheetUrl",),
                                        ("PrimaryDatasheet",)),
+                extra=extra,
             ))
         return hits
 
 
 class MouserProvider(DistributorProvider):
-    """Mouser's keyword search.
+    """Mouser's keyword search (upgraded to ``api/v2``).
 
-    Probed: ``POST /api/v1/search/keyword`` answered HTTP **200** with
+    Probed: Mouser answers HTTP **200** with
     ``{"Errors":[{"Code":"Invalid",...}]}`` to a bogus key. That is the
     reason ``_reject_error_payload`` exists in the base class: judged on
     status alone, a rejected credential here is indistinguishable from a
@@ -146,7 +164,7 @@ class MouserProvider(DistributorProvider):
         "Mouser developer portal via MOUSER_API_KEY.")
     env_vars = ("MOUSER_API_KEY",)
 
-    _SEARCH_URL = "https://api.mouser.com/api/v1/search/keyword"
+    _SEARCH_URL = "https://api.mouser.com/api/v2/search/keyword"
 
     def search(self, query: str, limit: int = 20) -> list[PartHit]:
         creds = self._credentials()
@@ -169,12 +187,29 @@ class MouserProvider(DistributorProvider):
             mpn = first_string(part, ("ManufacturerPartNumber",))
             if not mpn:
                 continue
+            price_breaks = [
+                {
+                    "min_qty": pb.get("Quantity"),
+                    "unit_price": pb.get("Price"),
+                    "currency": pb.get("Currency") or "USD",
+                }
+                for pb in (part.get("PriceBreaks") or [])
+                if isinstance(pb, dict)
+            ]
+            extra = {
+                "stock_qty": part.get("AvailabilityInStock") or part.get("Availability"),
+                "price_breaks": price_breaks,
+                "moq": part.get("Min"),
+                "rohs": first_string(part, ("ROHSStatus",)) or None,
+                "lifecycle_status": first_string(part, ("LifecycleStatus",)) or None,
+            }
             hits.append(self._hit(
                 mpn,
                 mpn=mpn,
                 manufacturer=first_string(part, ("Manufacturer",)),
                 description=first_string(part, ("Description",)),
                 datasheet=first_string(part, ("DataSheetUrl",)),
+                extra=extra,
             ))
         return hits
 
