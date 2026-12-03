@@ -189,3 +189,24 @@ def test_sch_macro_edit_updates_properties_labels_dnp_and_no_connect_preserving_
     u1_rules = {f["rule_id"] for f in after_audit["findings"] if f["ref"] == "U1"}
     assert "SCH03_MISSING_FOOTPRINT" not in u1_rules
     assert "SCH05_MISSING_MPN_OR_LCSC" not in u1_rules
+
+
+def test_sch10_does_not_false_positive_on_kicad_pwr_flag():
+    sch = """\
+(kicad_sch
+  (version 20231120)
+  (lib_symbols
+    (symbol "power:+12V" (power) (symbol "+12V_1_1" (pin power_in line (at 0 0 90) (length 0) (name "+12V") (number "1"))))
+    (symbol "power:GND" (power) (symbol "GND_1_1" (pin power_in line (at 0 0 270) (length 0) (name "GND") (number "1"))))
+    (symbol "power:PWR_FLAG" (power) (symbol "PWR_FLAG_1_1" (pin power_out line (at 0 0 90) (length 0) (name "pwr") (number "1"))))
+  )
+  (wire (pts (xy 10 10) (xy 20 10)))
+  (wire (pts (xy 10 30) (xy 20 30)))
+  (symbol (lib_id "power:+12V") (at 10 10 0) (unit 1) (property "Reference" "#PWR01") (property "Value" "+12V"))
+  (symbol (lib_id "power:PWR_FLAG") (at 20 10 0) (unit 1) (property "Reference" "#FLG01") (property "Value" "PWR_FLAG"))
+  (symbol (lib_id "power:GND") (at 10 30 0) (unit 1) (property "Reference" "#PWR02") (property "Value" "GND"))
+  (symbol (lib_id "power:PWR_FLAG") (at 20 30 0) (unit 1) (property "Reference" "#FLG02") (property "Value" "PWR_FLAG"))
+)
+"""
+    rep = audit_schematic_rules(sch)
+    assert not any(f["rule_id"] == "SCH10_POWER_RAIL_SHORT" for f in rep["findings"])

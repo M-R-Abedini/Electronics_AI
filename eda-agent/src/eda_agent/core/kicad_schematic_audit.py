@@ -1039,6 +1039,7 @@ def _extract_sch_connectivity(tree: list) -> dict[str, Any]:
         ref = props.get("Reference", "")
         val = props.get("Value", "")
         is_power = lib_is_power.get(str(lib_id), False) or ref.startswith("#PWR") or str(lib_id).startswith("power:")
+        is_pwr_flag = val.upper() == "PWR_FLAG" or "PWR_FLAG" in str(lib_id).upper()
 
         placed_pins: list[tuple[str, str, tuple[int, int]]] = []
         for pnum, pname, lx, ly in lib_pins.get(str(lib_id), []):
@@ -1046,13 +1047,14 @@ def _extract_sch_connectivity(tree: list) -> dict[str, Any]:
             pt = _pt_key(sx + rx, sy + ry)
             placed_pins.append((pnum, pname, pt))
             pin_pts.add(pt)
-            if is_power and val:
+            if is_power and val and not is_pwr_flag:
                 power_roots_by_name.setdefault(val, []).append(pt)
         if is_power and val and not placed_pins:
             pt = _pt_key(sx, sy)
             placed_pins.append(("1", val, pt))
             pin_pts.add(pt)
-            power_roots_by_name.setdefault(val, []).append(pt)
+            if not is_pwr_flag:
+                power_roots_by_name.setdefault(val, []).append(pt)
 
         symbols.append({
             "ref": ref,
@@ -1061,6 +1063,7 @@ def _extract_sch_connectivity(tree: list) -> dict[str, Any]:
             "unit": unit_str,
             "dnp": dnp_val,
             "is_power": is_power,
+            "is_pwr_flag": is_pwr_flag,
             "props": props,
             "pins": placed_pins,
             "prefix": _re.match(r"^([A-Za-z#]+)", ref).group(1).upper() if _re.match(r"^([A-Za-z#]+)", ref) else "",
@@ -1082,7 +1085,7 @@ def _extract_sch_connectivity(tree: list) -> dict[str, Any]:
         for _pnum, _pname, pt in sym["pins"]:
             r = _find(pt)
             sym_roots.add(r)
-            if sym["is_power"] and sym["value"]:
+            if sym["is_power"] and sym["value"] and not sym.get("is_pwr_flag"):
                 root_powers.setdefault(r, set()).add(sym["value"])
         for r in sym_roots:
             root_symbols.setdefault(r, []).append(sym)
