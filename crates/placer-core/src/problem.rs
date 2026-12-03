@@ -373,7 +373,8 @@ struct IcFrontGroup {
     zone_indices: Vec<usize>,
 }
 
-/// Fast PartIndex probe verifying a legal GND via landing site outward from a decap/ESD GND pad.
+/// Fast PartIndex probe verifying a legal GND via landing site outward (1-site) or
+/// across a 3-site pocket (`0 deg`, `+90 deg`, `-90 deg`) from a decap/ESD GND pad.
 #[derive(Clone, Debug)]
 pub struct ViaGapTerm {
     pub part: usize,
@@ -382,6 +383,8 @@ pub struct ViaGapTerm {
     pub via_radius: f64,
     pub probe_offset: f64,
     pub weight: f64,
+    pub probe_count: u8,
+    pub probe_rects: [Rect; 3],
     pub probe_rect: Rect,
     pub cached_cost: f64,
 }
@@ -435,8 +438,10 @@ pub struct Problem {
     front_groups: Vec<IcFrontGroup>,
     ic_front_group: Vec<Option<usize>>,
     pub is_front_blocker: Vec<bool>,
+    pub front_ic_mutual_scale: f64,
     front_cost: f64,
     pub via_gap_terms: Vec<ViaGapTerm>,
+    pub via_gap_3site: bool,
     part_via_gap: Vec<Option<usize>>,
     via_gap_cost: f64,
     pub domain_terms: Vec<DomainTerm>,
@@ -564,8 +569,10 @@ impl Problem {
             front_groups: Vec::new(),
             ic_front_group: vec![None; n_parts],
             is_front_blocker: vec![false; n_parts],
+            front_ic_mutual_scale: 1.0,
             front_cost: 0.0,
             via_gap_terms: Vec::new(),
+            via_gap_3site: false,
             part_via_gap: vec![None; n_parts],
             via_gap_cost: 0.0,
             domain_terms: Vec::new(),
@@ -1147,22 +1154,52 @@ impl Problem {
         bbox
     }
 
+    pub fn set_front_ic_mutual_scale(&mut self, scale: f64) {
+        self.front_ic_mutual_scale = if scale.is_finite() && scale >= 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        self.recompute_fronts();
+    }
+
+    pub fn set_via_gap_3site(&mut self, enabled: bool) {
+        self.via_gap_3site = enabled;
+        let cnt = if enabled { 3u8 } else { 1u8 };
+        for t in &mut self.via_gap_terms {
+            t.probe_count = cnt;
+        }
+        self.recompute_via_gaps();
+    }
+
     #[inline]
     fn front_blocker_cost_for_part(&self, part_idx: usize, part_rect: &Rect) -> f64 {
         if !self.is_front_blocker[part_idx] || !self.placed[part_idx] || self.front_groups.is_empty() {
             return 0.0;
         }
         let side = self.parts[part_idx].side;
+        let scale = if self.ic_front_group[part_idx].is_some() {
+            self.front_ic_mutual_scale
+        } else {
+            1.0
+        };
+        if scale <= 0.0 {
+            return 0.0;
+        }
         let mut pen = 0.0;
         for grp in &self.front_groups {
-            if grp.side != side || grp.ic_part == part_idx || part_rect.overlap(&grp.world_bbox) <= 1e-9 {
+            if grp.side != side
+                || grp.ic_part == part_idx
+                || !self.placed[grp.ic_part]
+                || part_rect.overlap(&grp.world_bbox) <= 1e-9
+            {
                 continue;
             }
             for &zid in &grp.zone_indices {
                 let fz = &self.front_zones[zid];
                 let ov = part_rect.overlap(&fz.world_rect);
                 if ov > 1e-9 && fz.exempt_parts.binary_search(&part_idx).is_err() {
-                    pen += fz.weight * ov;
+                    pen += fz.weight * ov * scale;
                 }
             }
         }
@@ -1183,13 +1220,21 @@ impl Problem {
             if j == ic_part || !self.placed[j] || !self.is_front_blocker[j] || self.parts[j].side != side {
                 continue;
             }
+            let scale = if self.ic_front_group[j].is_some() {
+                self.front_ic_mutual_scale
+            } else {
+                1.0
+            };
+            if scale <= 0.0 {
+                continue;
+            }
             let pj = &self.parts[j];
             let rj = placed_rect(&pj.local, pj.x, pj.y, pj.r);
             for &zid in &self.front_groups[gid].zone_indices {
                 let fz = &self.front_zones[zid];
                 let ov = rj.overlap(&fz.world_rect);
                 if ov > 1e-9 && fz.exempt_parts.binary_search(&j).is_err() {
-                    pen += fz.weight * ov;
+                    pen += fz.weight * ov * scale;
                 }
             }
         }
@@ -1241,6 +1286,7 @@ impl Problem {
                 continue;
             }
             let tid = self.via_gap_terms.len();
+            let zero = Rect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 };
             self.via_gap_terms.push(ViaGapTerm {
                 part,
                 gnd_pin,
@@ -1248,7 +1294,9 @@ impl Problem {
                 via_radius: via_radius.max(0.15),
                 probe_offset: probe_offset.max(0.25),
                 weight,
-                probe_rect: Rect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 },
+                probe_count: if self.via_gap_3site { 3 } else { 1 },
+                probe_rects: [zero; 3],
+                probe_rect: zero,
                 cached_cost: 0.0,
             });
             self.part_via_gap[part] = Some(tid);
@@ -1257,7 +1305,7 @@ impl Problem {
     }
 
     #[inline]
-    fn compute_via_probe_rect(&self, tid: usize) -> Rect {
+    fn compute_via_probe_rects(&self, tid: usize) -> (Rect, [Rect; 3]) {
         let t = &self.via_gap_terms[tid];
         let (gx, gy) = self.pin_xy(t.gnd_pin);
         let (sx, sy) = self.pin_xy(t.sig_pin);
@@ -1269,36 +1317,38 @@ impl Problem {
         } else {
             (1.0, 0.0)
         };
-        let cx = gx + ux * t.probe_offset;
-        let cy = gy + uy * t.probe_offset;
+        let off = t.probe_offset;
         let r = t.via_radius;
-        Rect {
+        let mk = |cx: f64, cy: f64| Rect {
             x0: cx - r,
             y0: cy - r,
             x1: cx + r,
             y1: cy + r,
+        };
+        let r0 = mk(gx + ux * off, gy + uy * off);
+        if t.probe_count <= 1 {
+            return (r0, [r0, r0, r0]);
         }
+        let r1 = mk(gx - uy * off, gy + ux * off);
+        let r2 = mk(gx + uy * off, gy - ux * off);
+        let bbox = Rect {
+            x0: r0.x0.min(r1.x0).min(r2.x0),
+            y0: r0.y0.min(r1.y0).min(r2.y0),
+            x1: r0.x1.max(r1.x1).max(r2.x1),
+            y1: r0.y1.max(r1.y1).max(r2.y1),
+        };
+        (bbox, [r0, r1, r2])
     }
 
-    fn eval_via_gap_term(&mut self, tid: usize) -> f64 {
-        let part = self.via_gap_terms[tid].part;
-        if !self.placed[part] {
-            return 0.0;
+    #[inline]
+    fn via_site_blocked(&self, part: usize, side: u8, probe: &Rect, cand: &[u32]) -> bool {
+        if !self.outline.contains_rect(probe) {
+            return true;
         }
-        let probe = self.via_gap_terms[tid].probe_rect;
-        let weight = self.via_gap_terms[tid].weight;
-        if !self.outline.contains_rect(&probe) {
-            return weight;
+        if self.hits_side_obstacle(side, probe) || self.hits_opp_side_obstacle(1 - side, probe) {
+            return true;
         }
-        let side = self.parts[part].side;
-        if self.hits_side_obstacle(side, &probe) || self.hits_opp_side_obstacle(1 - side, &probe) {
-            return weight;
-        }
-        let mut cand = std::mem::take(&mut self.scratch);
-        self.index.candidates(side, &probe, &mut cand);
-        self.index.candidates_append(1 - side, &probe, &mut cand);
-        let mut blocked = false;
-        for &j_u32 in &cand {
+        for &j_u32 in cand {
             let j = j_u32 as usize;
             if j == part || !self.placed[j] {
                 continue;
@@ -1307,19 +1357,54 @@ impl Problem {
             let rj = placed_rect(&pj.local, pj.x, pj.y, pj.r);
             if pj.side == side {
                 if probe.overlap(&rj) > 1e-9 {
-                    blocked = true;
-                    break;
+                    return true;
                 }
             } else if let Some(opp) = pj.opp_local {
                 let ro = placed_rect(&opp, pj.x, pj.y, pj.r);
                 if probe.overlap(&ro) > 1e-9 {
-                    blocked = true;
-                    break;
+                    return true;
                 }
             }
         }
+        false
+    }
+
+    fn eval_via_gap_term(&mut self, tid: usize) -> f64 {
+        let part = self.via_gap_terms[tid].part;
+        if !self.placed[part] {
+            return 0.0;
+        }
+        let probe_bbox = self.via_gap_terms[tid].probe_rect;
+        let probes = self.via_gap_terms[tid].probe_rects;
+        let count = self.via_gap_terms[tid].probe_count;
+        let weight = self.via_gap_terms[tid].weight;
+        let side = self.parts[part].side;
+
+        let mut cand = std::mem::take(&mut self.scratch);
+        self.index.candidates(side, &probe_bbox, &mut cand);
+        self.index.candidates_append(1 - side, &probe_bbox, &mut cand);
+        let cost = if count <= 1 {
+            if self.via_site_blocked(part, side, &probes[0], &cand) {
+                weight
+            } else {
+                0.0
+            }
+        } else {
+            let b0 = self.via_site_blocked(part, side, &probes[0], &cand);
+            if !b0 {
+                0.0
+            } else {
+                let b1 = self.via_site_blocked(part, side, &probes[1], &cand);
+                let b2 = self.via_site_blocked(part, side, &probes[2], &cand);
+                match (b1, b2) {
+                    (false, false) => 0.15 * weight,
+                    (false, true) | (true, false) => 0.35 * weight,
+                    (true, true) => weight,
+                }
+            }
+        };
         self.scratch = cand;
-        if blocked { weight } else { 0.0 }
+        cost
     }
 
     fn recompute_via_gaps(&mut self) {
@@ -1329,7 +1414,9 @@ impl Problem {
         }
         let mut total = 0.0;
         for tid in 0..self.via_gap_terms.len() {
-            self.via_gap_terms[tid].probe_rect = self.compute_via_probe_rect(tid);
+            let (bbox, rects) = self.compute_via_probe_rects(tid);
+            self.via_gap_terms[tid].probe_rect = bbox;
+            self.via_gap_terms[tid].probe_rects = rects;
             let c = self.eval_via_gap_term(tid);
             self.via_gap_terms[tid].cached_cost = c;
             total += c;
@@ -2069,8 +2156,11 @@ impl Problem {
         self.front_cost += front_delta;
         let old_vg_probe = if let Some(tid) = own_vg {
             let prev = self.via_gap_terms[tid].probe_rect;
-            self.via_gap_terms[tid].probe_rect = self.compute_via_probe_rect(tid);
-            Some((tid, prev))
+            let prev_rects = self.via_gap_terms[tid].probe_rects;
+            let (bbox, rects) = self.compute_via_probe_rects(tid);
+            self.via_gap_terms[tid].probe_rect = bbox;
+            self.via_gap_terms[tid].probe_rects = rects;
+            Some((tid, prev, prev_rects))
         } else {
             None
         };
@@ -2161,8 +2251,9 @@ impl Problem {
             self.refresh_ic_front_group_rects(gid);
         }
         self.front_cost -= u.front_delta;
-        if let Some((tid, old_pr)) = u.old_vg_probe {
+        if let Some((tid, old_pr, old_rects)) = u.old_vg_probe {
             self.via_gap_terms[tid].probe_rect = old_pr;
+            self.via_gap_terms[tid].probe_rects = old_rects;
         }
         for (tid, prev_c) in u.vg_old {
             self.via_gap_terms[tid].cached_cost = prev_c;
@@ -2228,7 +2319,7 @@ pub struct Undo {
     front_delta: f64,
     vg_delta: f64,
     vg_old: Vec<(usize, f64)>,
-    old_vg_probe: Option<(usize, Rect)>,
+    old_vg_probe: Option<(usize, Rect, [Rect; 3])>,
     domain_delta: f64,
 }
 
@@ -2744,5 +2835,128 @@ mod tests {
         assert!((p.cost() - full2.cost()).abs() < 1e-9);
         p.undo(u_fix);
         assert!((p.domain_cost() - snap0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn front_ic_mutual_scale_and_via_gap_3site_incremental_parity() {
+        // Parts:
+        // 0: IC-A (2x2 box at (10, 10)) with front zone extending +x: [1.0, -1.0]..[3.0, 1.0]
+        // 1: IC-B (2x2 box at (12.5, 10)) with front zone extending -x: [-3.0, -1.0]..[-1.0, 1.0]
+        // 2: 2-pin decap (1x1 box at (20, 10)) with sig_pin=(-0.4, 0) and gnd_pin=(+0.4, 0)
+        // 3: movable blocker (2x2 box) used to selectively block decap 2's 3-site via pocket & IC-A's front
+        let mk_part = |local: Rect, x: f64, y: f64| Part {
+            local,
+            outline_local: local,
+            obstacle_local: local,
+            sub_rects: Vec::new(),
+            cavity_eligible: true,
+            opp_local: None,
+            side: 0,
+            fixed: false,
+            can_rotate: true,
+            x,
+            y,
+            r: 0,
+        };
+        let parts = vec![
+            mk_part(Rect { x0: -1.0, y0: -1.0, x1: 1.0, y1: 1.0 }, 10.0, 10.0),
+            mk_part(Rect { x0: -1.0, y0: -1.0, x1: 1.0, y1: 1.0 }, 12.5, 10.0),
+            mk_part(Rect { x0: -0.5, y0: -0.5, x1: 0.5, y1: 0.5 }, 20.0, 10.0),
+            mk_part(Rect { x0: -1.0, y0: -1.0, x1: 1.0, y1: 1.0 }, 30.0, 30.0),
+        ];
+        let pins = vec![
+            Pin { part: 2, lx: -0.4, ly: 0.0 }, // sig_pin = 0
+            Pin { part: 2, lx: 0.4, ly: 0.0 },  // gnd_pin = 1
+        ];
+        let outline = Outline {
+            outers: vec![vec![(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)]],
+            holes: vec![],
+        };
+        let mut p = Problem::new(parts, pins, vec![], outline, 0.05, 1.0, 1.0);
+        // Mark all 4 movable parts as front blockers (G3a)
+        p.set_front_zones(
+            vec![
+                (0, Rect { x0: 1.0, y0: -1.0, x1: 3.0, y1: 1.0 }, vec![], 10.0),
+                (1, Rect { x0: -3.0, y0: -1.0, x1: -1.0, y1: 1.0 }, vec![], 10.0),
+            ],
+            vec![true, true, true, true],
+        );
+        // Full scale = 1.0: IC-A front [11..13, 9..11] overlaps IC-B [11.5..13.5, 9..11] by 1.5*2 = 3.0
+        // and IC-B front [9.5..11.5, 9..11] overlaps IC-A [9..11, 9..11] by 1.5*2 = 3.0 => total = 60.0.
+        let full_ic_front = p.front_cost();
+        assert!((full_ic_front - 60.0).abs() < 1e-9, "got {full_ic_front}");
+
+        // Enable G3b mutual IC dampening (0.5)
+        p.set_front_ic_mutual_scale(0.5);
+        assert!((p.front_cost() - 30.0).abs() < 1e-9, "got {}", p.front_cost());
+
+        // Move non-IC blocker 3 to (12.0, 10.0): [11..13, 9..11] overlaps IC-A front [11..13] by 4.0 (+40)
+        // and IC-B front [9.5..11.5] by 1.0 (+10) -> must keep 1.0x weight (not scaled by 0.5) => 30 + 50 = 80.0.
+        let u_blk = p.apply_pose(3, 12.0, 10.0, 0);
+        let mut ref_blk = p.clone();
+        ref_blk.rebuild();
+        assert!((p.front_cost() - ref_blk.front_cost()).abs() < 1e-9);
+        assert!((p.front_cost() - 80.0).abs() < 1e-9, "got {}", p.front_cost());
+        p.undo(u_blk);
+        assert!((p.front_cost() - 30.0).abs() < 1e-9);
+
+        // Move IC-A and IC-B sequentially and verify incremental == rebuild (< 1e-9) and undo (< 1e-9)
+        let u_a = p.apply_pose(0, 11.0, 10.5, 1);
+        let mut ref_a = p.clone();
+        ref_a.rebuild();
+        assert!((p.cost() - ref_a.cost()).abs() < 1e-9);
+        let u_b = p.apply_pose(1, 13.0, 10.5, 2);
+        let mut ref_b = p.clone();
+        ref_b.rebuild();
+        assert!((p.cost() - ref_b.cost()).abs() < 1e-9);
+        p.undo(u_b);
+        assert!((p.cost() - ref_a.cost()).abs() < 1e-9);
+        p.undo(u_a);
+        assert!((p.front_cost() - 30.0).abs() < 1e-9);
+
+        // Now test G3c 3-site via-gap pocket (weight = 6.0)
+        // Decap 2 at (20, 10), r=0: gnd_pin=(20.4, 10.0), sig_pin=(19.6, 10.0), u=(+1, 0), off=1.0, r=0.25:
+        //   site 0 (+x): center (21.4, 10.0), rect [21.15..21.65, 9.75..10.25]
+        //   site 1 (+y): center (20.4, 11.0), rect [20.15..20.65, 10.75..11.25]
+        //   site 2 (-y): center (20.4,  9.0), rect [20.15..20.65,  8.75.. 9.25]
+        p.set_via_gap_terms(vec![(2, 1, 0, 0.25, 1.0, 6.0)]);
+        p.set_via_gap_3site(true);
+        assert!(p.via_gap_cost().abs() < 1e-9); // all 3 sites open -> 0.0
+
+        // Block ONLY site 0 (place blocker 3 at (22.3, 10.0): rect [21.3..23.3, 9.0..11.0] overlaps site 0 only!)
+        let u_s0 = p.apply_pose(3, 22.3, 10.0, 0);
+        assert!((p.via_gap_cost() - 0.15 * 6.0).abs() < 1e-9, "got {}", p.via_gap_cost());
+        let mut ref_s0 = p.clone();
+        ref_s0.rebuild();
+        assert!((p.via_gap_cost() - ref_s0.via_gap_cost()).abs() < 1e-9);
+
+        // Block site 0 AND site 1 (place blocker 3 at (21.5, 10.8): rect [20.5..22.5, 9.8..11.8])
+        let u_s01 = p.apply_pose(3, 21.5, 10.8, 0);
+        assert!((p.via_gap_cost() - 0.35 * 6.0).abs() < 1e-9, "got {}", p.via_gap_cost());
+        let mut ref_s01 = p.clone();
+        ref_s01.rebuild();
+        assert!((p.via_gap_cost() - ref_s01.via_gap_cost()).abs() < 1e-9);
+
+        // Block ALL 3 sites by moving decap 2 right against right board edge x=39.4 -> site 0 out of outline,
+        // and move blocker 3 onto both side sites at (39.0, 10.0) wait: keep inside outline and cover all 3 with blocker 3 at (21.2, 10.0) [20.2..22.2, 9.0..11.0]
+        let u_all = p.apply_pose(3, 21.2, 10.0, 0);
+        assert!((p.via_gap_cost() - 6.0).abs() < 1e-9, "got {}", p.via_gap_cost());
+        let mut ref_all = p.clone();
+        ref_all.rebuild();
+        assert!((p.cost() - ref_all.cost()).abs() < 1e-9);
+
+        // Rotate decap 2 so its own probe_rects move & verify incremental + undo parity
+        let u_rot = p.apply_pose(2, 20.0, 10.0, 2);
+        let mut ref_rot = p.clone();
+        ref_rot.rebuild();
+        assert!((p.cost() - ref_rot.cost()).abs() < 1e-9);
+        p.undo(u_rot);
+        assert!((p.cost() - ref_all.cost()).abs() < 1e-9);
+        p.undo(u_all);
+        assert!((p.via_gap_cost() - 0.35 * 6.0).abs() < 1e-9);
+        p.undo(u_s01);
+        assert!((p.via_gap_cost() - 0.15 * 6.0).abs() < 1e-9);
+        p.undo(u_s0);
+        assert!(p.via_gap_cost().abs() < 1e-9);
     }
 }

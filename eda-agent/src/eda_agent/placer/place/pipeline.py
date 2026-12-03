@@ -133,13 +133,14 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
                floorplan: bool = False, reserve: bool = False, rigid_blocks: bool = False,
                budget_divisor: int = 1, w_reg: float | None = None, w_cross_override: float | None = None,
                soft_overlap_phase: bool = True, precision_terms: bool = True,
+               sa_flags: dict | None = None,
                _allow_domain_split: bool = True) -> tuple:
     """S1 to S5 on the IR with one global stage; returns (placed board, stage report)."""
     t0 = time.monotonic()
     timings: dict[str, float] = {}
     pb = problem.build(
         board, side_policy=side_policy, intent=intent, floorplan=floorplan,
-        reserve=reserve, precision_terms=precision_terms,
+        reserve=reserve, precision_terms=precision_terms, sa_flags=sa_flags,
     )
     if _allow_domain_split:
         doms = domains.decompose_isolated_domains(board, set(pb.fixed))
@@ -158,7 +159,7 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
                     intent=sub_intent, floorplan=floorplan, reserve=reserve,
                     rigid_blocks=rigid_blocks, budget_divisor=max(1, budget_divisor),
                     w_reg=w_reg, w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase,
-                    precision_terms=precision_terms,
+                    precision_terms=precision_terms, sa_flags=sa_flags,
                     _allow_domain_split=False,
                 )
                 for ref in dom_movable:
@@ -683,7 +684,8 @@ def _resolve_silk_graphic_overlaps(placed, pb, solver_pb, core, retained, macros
 def _solve(board, *, side_policy: str, mode: str, seed: int, intent: dict | None, floorplan: bool,
            reserve: bool = False, rigid_blocks: bool = False, budget_divisor: int = 1,
            w_reg: float | None = None, w_cross_override: float | None = None,
-           soft_overlap_phase: bool = True, precision_terms: bool = True) -> tuple:
+           soft_overlap_phase: bool = True, precision_terms: bool = True,
+           sa_flags: dict | None = None) -> tuple:
     """S1 to S5.  ``best`` (default) runs both global stages and keeps the legal result of lower cost.
 
     DG-F1 evidence: the analytical start won on ecc83 and pic_programmer, the
@@ -695,13 +697,13 @@ def _solve(board, *, side_policy: str, mode: str, seed: int, intent: dict | None
                           floorplan=floorplan, reserve=reserve, rigid_blocks=rigid_blocks,
                           budget_divisor=budget_divisor, w_reg=w_reg,
                           w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase,
-                          precision_terms=precision_terms)
+                          precision_terms=precision_terms, sa_flags=sa_flags)
     t0 = time.monotonic()
     results = [(m, *_solve_one(board, side_policy=side_policy, mode=m, seed=seed, intent=intent,
                                floorplan=floorplan, reserve=reserve, rigid_blocks=rigid_blocks,
                                budget_divisor=budget_divisor, w_reg=w_reg,
                                w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase,
-                               precision_terms=precision_terms))
+                               precision_terms=precision_terms, sa_flags=sa_flags))
                for m in MODES]
 
     def rank(item):
@@ -745,7 +747,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
           intent: dict | None = None, floorplan: bool = False, parallel: bool = True,
           restarts: int | None = None, w_reg: float | None = None,
           w_cross_override: float | None = None, soft_overlap_phase: bool = True,
-          precision_terms: bool = True) -> tuple:
+          precision_terms: bool = True, sa_flags: dict | None = None) -> tuple:
     """Place the board, comparing independent floorplan candidates when requested."""
     t0 = time.monotonic()
     original = board
@@ -785,6 +787,8 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
         budget["soft_overlap_phase"] = False
     if not precision_terms:
         budget["precision_terms"] = False
+    if sa_flags is not None:
+        budget["sa_flags"] = dict(sa_flags)
 
     def blocked_exits(escape_audit):
         return {(r["ref"], r["pin"], r["net"]) for r in escape_audit.get("blocked", [])}
@@ -903,6 +907,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
         placed, audit, congestion_refinement = _refine_congestion(
             placed, info, audit, intent=intent, variant=variant,
             reservations_used=reservations_used, seed=seed, measure=measure, t0=t0,
+            sa_flags=sa_flags,
         )
         if congestion_refinement and congestion_refinement["accepted_rounds"] > 0:
             info.setdefault("cost_final_stage", "before_congestion_refinement")
@@ -1007,7 +1012,8 @@ def _legality_key(info: dict) -> tuple:
 
 
 def _refine_congestion(placed, info: dict, audit: dict, *, intent: dict | None, variant: str,
-                       reservations_used: bool, seed: int, measure, t0: float) -> tuple:
+                       reservations_used: bool, seed: int, measure, t0: float,
+                       sa_flags: dict | None = None) -> tuple:
     """F5 guarded Cell Inflation loop (up to 3 rounds) driven by Rust PathFinder overflow or near-saturation."""
     cur_pf = congestion.estimate(placed)
     report: dict = {
@@ -1049,7 +1055,7 @@ def _refine_congestion(placed, info: dict, audit: dict, *, intent: dict | None, 
         inf_pb = problem.build(
             cur_placed, side_policy="expert", intent=intent,
             floorplan=(variant in ("blocks", "combined")), reserve=reservations_used,
-            inflations=infl, fixed_override=fixed_map,
+            inflations=infl, fixed_override=fixed_map, sa_flags=sa_flags,
         )
         inf_core = problem.rust_problem(inf_pb, w_cross=W_CROSS)
         start_poses = inf_pb.poses()

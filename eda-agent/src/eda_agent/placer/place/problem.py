@@ -44,6 +44,30 @@ SHEET_COHESION_WEIGHT = 0.35  # gentle sub-sheet macro cohesion on multi-sheet h
 LOCAL_BLOCK_ROLES = frozenset({"crystal", "crystal_load_cap", "crystal_aux", "converter_inductor", "converter_diode",
                                "converter_control", "regulator_input_cap", "regulator_output_cap", "esd", "led_resistor"})
 _NON_OVERHANGING_PREFIXES = frozenset({"TP", "C", "CP", "R", "RN", "L", "FB"})
+DEFAULT_SA_FLAGS: dict[str, object] = {
+    "front_blockers_all_movable": False,
+    "front_ic_mutual_scale": 1.0,
+    "via_gap_3site": False,
+    "via_gap_weight": 2.0,
+}
+
+
+def resolve_sa_flags(sa_flags: dict | None = None) -> dict[str, object]:
+    """Merge optional G3 SA feature flags with defaults, rejecting unknown keys."""
+    out = dict(DEFAULT_SA_FLAGS)
+    if not sa_flags:
+        return out
+    unknown = set(sa_flags) - set(DEFAULT_SA_FLAGS)
+    if unknown:
+        raise ValueError(f"unknown sa_flags keys: {sorted(unknown)}")
+    for k, v in sa_flags.items():
+        if v is not None:
+            out[k] = v
+    out["front_blockers_all_movable"] = bool(out["front_blockers_all_movable"])
+    out["front_ic_mutual_scale"] = float(out["front_ic_mutual_scale"])
+    out["via_gap_3site"] = bool(out["via_gap_3site"])
+    out["via_gap_weight"] = float(out["via_gap_weight"])
+    return out
 
 
 def _is_real_net(net: str | None) -> bool:
@@ -331,7 +355,9 @@ class PlaceProblem:
     matched_pairs: list[tuple[int, int, int | None, float, float]] = field(default_factory=list)
     front_zones: list[tuple[int, float, float, float, float, list[int], float]] = field(default_factory=list)
     front_blockers: list[bool] = field(default_factory=list)
+    front_ic_mutual_scale: float = 1.0
     via_gap_terms: list[tuple[int, int, int, float, float, float]] = field(default_factory=list)
+    via_gap_3site: bool = False
     part_heights: list[float] = field(default_factory=list)
     height_zones: list[tuple[float, float, float, float, int, float]] = field(default_factory=list)
     domain_terms: list[tuple[int, list[list[tuple[float, float]]], list[int], bool, float]] = field(default_factory=list)
@@ -683,11 +709,19 @@ def _populate_precision_terms(
     parts_meta: dict[str, dict],
     *,
     include_auto: bool,
+    sa_flags: dict | None = None,
 ) -> None:
     """Populate Phase 1A Rust O(1) precision terms (polarity, chains, matched_pairs, fronts, via_gap)."""
+    flags = resolve_sa_flags(sa_flags)
+    all_movable_blockers = bool(flags["front_blockers_all_movable"])
+    via_gap_weight = float(flags["via_gap_weight"])
+    pb.front_ic_mutual_scale = float(flags["front_ic_mutual_scale"])
+    pb.via_gap_3site = bool(flags["via_gap_3site"])
+
     n_parts = len(board.footprints)
     pb.reg_axis_exempt = [False] * n_parts
     pb.front_blockers = [False] * n_parts
+    is_small_mask = [False] * n_parts
 
     # Map pin index -> local (lx, ly) and part index
     part_pin_indices: list[list[int]] = [[] for _ in range(n_parts)]
@@ -699,7 +733,11 @@ def _populate_precision_terms(
     ic_indices: list[int] = []
     for idx, fp in enumerate(board.footprints):
         is_small = 2 <= len(fp.pads) <= 4 and fp.prefix in ("C", "R", "L", "FB", "D")
-        pb.front_blockers[idx] = is_small
+        is_small_mask[idx] = is_small
+        if all_movable_blockers:
+            pb.front_blockers[idx] = (not pb.parts[idx][5]) and fp.prefix not in ("H", "MH", "FID", "TP")
+        else:
+            pb.front_blockers[idx] = is_small
         if len(fp.pads) >= 8 and fp.prefix not in ("J", "P", "H", "MH", "TP", "CN", "CON"):
             ic_indices.append(idx)
             pidxs = part_pin_indices[idx]
@@ -805,7 +843,7 @@ def _populate_precision_terms(
         role = ((parts_meta.get(fp.ref, {}).get("role") or {}).get("value")) or ""
         if role in ("decap", "esd", "crystal_load_cap", "regulator_input_cap", "regulator_output_cap"):
             pb.reg_axis_exempt[idx] = True
-        if pb.parts[idx][5] or len(fp.pads) != 2 or not pb.front_blockers[idx]:
+        if pb.parts[idx][5] or len(fp.pads) != 2 or not is_small_mask[idx]:
             continue
         gnd_pads = [p for p in fp.pads if p.net and is_ground_net(p.net)]
         sig_pads = [p for p in fp.pads if p.net and not is_ground_net(p.net)]
@@ -840,7 +878,7 @@ def _populate_precision_terms(
             pad_span = max(float(gnd_pads[0].size[0]), float(gnd_pads[0].size[1]))
             via_r_probe = via_d / 2.0 + 0.5 * clr
             probe_off = max(pad_span * 0.5 + via_r_probe + 0.04, 0.58)
-            pb.via_gap_terms.append((idx, g_pidx, s_pidx, via_r_probe, probe_off, 2.0))
+            pb.via_gap_terms.append((idx, g_pidx, s_pidx, via_r_probe, probe_off, via_gap_weight))
 
     # 3. Auto-derived matched pairs: crystal load caps + diff-pair symmetric 2-pin passives
     xtal_caps: dict[str, list[str]] = {}
@@ -1029,7 +1067,8 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
           floorplan: bool = False, reserve: bool | None = None,
           inflations: dict[str, float] | None = None,
           fixed_override: dict[str, str] | None = None,
-          precision_terms: bool | None = None) -> PlaceProblem:
+          precision_terms: bool | None = None,
+          sa_flags: dict | None = None) -> PlaceProblem:
     from .mechanical import access_geometry
 
     fixed = dict(fixed_override) if fixed_override is not None else fixed_parts(board, intent)
@@ -1598,7 +1637,7 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
     _inject_power_w_repulsions(board, pb, intent, ref_to_idx)
     _populate_split_plane_domains(board, pb, part_pins, ref_to_idx)
     _populate_precision_terms(
-        board, pb, intent, part_pins, ref_to_idx, pin_of, parts, include_auto=use_precision
+        board, pb, intent, part_pins, ref_to_idx, pin_of, parts, include_auto=use_precision, sa_flags=sa_flags,
     )
     return pb
 
@@ -1754,8 +1793,12 @@ def rust_problem(pb: PlaceProblem, *, w_hpwl: float = 1.0, w_cross: float = 2.0,
     if pb.front_zones:
         kwargs["front_zones"] = pb.front_zones
         kwargs["front_blockers"] = pb.front_blockers
+        if abs(float(pb.front_ic_mutual_scale) - 1.0) > 1e-12:
+            kwargs["front_ic_mutual_scale"] = float(pb.front_ic_mutual_scale)
     if pb.via_gap_terms:
         kwargs["via_gap_terms"] = pb.via_gap_terms
+        if pb.via_gap_3site:
+            kwargs["via_gap_3site"] = True
     if pb.height_zones and any(h > 0.0 for h in pb.part_heights):
         kwargs["part_heights"] = pb.part_heights
         kwargs["height_zones"] = pb.height_zones
