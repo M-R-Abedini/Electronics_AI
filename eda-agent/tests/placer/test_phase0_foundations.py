@@ -259,7 +259,7 @@ def test_dual_kicad_backend_seam_and_env_isolation(tmp_path, monkeypatch):
     monkeypatch.setattr(kicad_backend, "kicad", lambda allow_11_ipc=True: fake_install_11)
     b11 = kicad_backend.select_backend("auto")
     assert isinstance(b11, kicad_backend.Kicad11IpcBackend)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(toolchain.ToolchainError):
         b11.read_board(tmp_path / "x.kicad_pcb")
 
 

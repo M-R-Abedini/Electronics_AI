@@ -229,6 +229,13 @@ def canonical(intent: dict) -> dict:
             doc["height_zones"],
             key=lambda c: (c["value"]["side"], natural_key(c["value"]["name"])),
         )
+    if "bus_groups" in doc:
+        for item in doc["bus_groups"]:
+            item["value"]["nets"] = _sorted_unique(item["value"]["nets"])
+        doc["bus_groups"] = sorted(
+            doc["bus_groups"],
+            key=lambda c: natural_key(c["value"]["name"]),
+        )
     return doc
 
 

@@ -231,6 +231,11 @@ def validate(intent: dict, board: Board) -> dict:
         val = item["value"]
         if any(not (math.isfinite(pt[0]) and math.isfinite(pt[1])) for pt in val["polygon"]):
             errors.append(f"height_zones/{val['name']}: polygon coordinates must be finite")
+    for item in intent.get("bus_groups", []):
+        val = item["value"]
+        for nname in val["nets"]:
+            if nname not in nets:
+                errors.append(f"bus_groups/{val['name']}: no such net {nname}")
 
     unclaimed = sorted(set(fps) - set(intent["parts"]), key=model.natural_key)
     if unclaimed:
@@ -254,6 +259,7 @@ def validate(intent: dict, board: Board) -> dict:
         + intent.get("chains", [])
         + intent.get("matched_pairs", [])
         + intent.get("height_zones", [])
+        + intent.get("bus_groups", [])
     )
     by_source: dict[str, int] = {}
     for c in claims:

@@ -312,25 +312,36 @@ class Kicad11IpcBackend:
         return HeadlessApiServer(process=proc, socket_uri=sock_uri, cli=cli, state_dir=state_dir)
 
     def capabilities(self) -> dict[str, Any]:
+        from . import kicad11_ipc
+
         probe = self._cached_probe or self.probe_cli()
+        has_srv = bool(probe.get("has_api_server"))
+        has_ipc_py = kicad11_ipc.find_ipc_python() is not None
+        has_desc = kicad11_ipc.find_api_desc(Path(probe["root"])) is not None if probe.get("root") else False
+        ready = has_srv and has_ipc_py and has_desc
         return {
             "backend": self.kind,
             "swig_frozen": SWIG_FROZEN,
             "kicad_version": probe.get("version"),
-            "headless_pcb_ipc": bool(probe.get("has_api_server")),
-            "headless_sch_ipc": bool(probe.get("has_api_server")),
-            "native_dsn_job": bool(probe.get("has_api_server")),
-            "native_ses_import": False,  # Provided by ses_ipc_import.py in Phase 2
-            "can_read_board": False,  # Phase 2 milestone
-            "can_write_board": False,  # Phase 2 milestone
-            "can_export_dsn": False,  # Phase 2 milestone
-            "can_import_ses": False,  # Phase 2 milestone
+            "headless_pcb_ipc": has_srv,
+            "headless_sch_ipc": has_srv,
+            "native_dsn_job": ready,
+            "native_ses_import": ready,
+            "can_read_board": ready,
+            "can_write_board": ready,
+            "can_export_dsn": ready,
+            "can_import_ses": ready,
         }
 
     def read_board(self, path: Path) -> Board:
-        raise NotImplementedError(
-            "Kicad11IpcBackend.read_board completes in Phase 2; use Kicad10SwigBackend for KiCad 10.x"
+        from . import kicad11_ipc
+
+        cli, _root = self._resolve_cli()
+        data = kicad11_ipc.run_ipc_op(
+            "read_board",
+            {"cli_path": str(cli), "board_path": str(Path(path).resolve())},
         )
+        return kicad11_ipc.dict_to_board_ir(data)
 
     def write_board(
         self,
@@ -341,9 +352,26 @@ class Kicad11IpcBackend:
         strip_routing: bool = False,
         clean_silkscreen: bool = False,
     ) -> Path:
-        raise NotImplementedError(
-            "Kicad11IpcBackend.write_board completes in Phase 2; use Kicad10SwigBackend for KiCad 10.x"
+        from . import kicad11_ipc
+
+        _ = clean_silkscreen  # Reserved for silkscreen cleanup pass
+        cli, _root = self._resolve_cli()
+        poses = {
+            fp.ref: {"x": fp.x, "y": fp.y, "rotation": fp.rotation, "side": fp.side}
+            for fp in board.footprints
+        }
+        out_dst = Path(dst).resolve()
+        kicad11_ipc.run_ipc_op(
+            "write_board",
+            {
+                "cli_path": str(cli),
+                "board_path": str(Path(src).resolve()),
+                "out_board": str(out_dst),
+                "poses": poses,
+                "strip_routing": strip_routing,
+            },
         )
+        return out_dst
 
     def export_dsn(
         self,
@@ -353,9 +381,23 @@ class Kicad11IpcBackend:
         out_dsn: Path,
         out_json: Path,
     ) -> str:
-        raise NotImplementedError(
-            "Kicad11IpcBackend.export_dsn (RunBoardJobExportSpecctraDsn) completes in Phase 2"
+        import json
+
+        from . import kicad11_ipc
+
+        _ = plane_zones_json
+        cli, _root = self._resolve_cli()
+        res = kicad11_ipc.run_ipc_op(
+            "export_dsn",
+            {
+                "cli_path": str(cli),
+                "board_path": str(Path(board_path).resolve()),
+                "out_board": str(Path(out_board).resolve()),
+                "out_dsn": str(Path(out_dsn).resolve()),
+            },
         )
+        Path(out_json).write_text(json.dumps(res, indent=2), encoding="utf-8")
+        return json.dumps(res)
 
     def import_ses(
         self,
@@ -364,14 +406,40 @@ class Kicad11IpcBackend:
         out_board: Path,
         out_json: Path,
     ) -> str:
-        raise NotImplementedError(
-            "Kicad11IpcBackend.import_ses (ses_ipc_import.py) completes in Phase 2"
+        import json
+
+        from . import kicad11_ipc
+
+        cli, _root = self._resolve_cli()
+        res = kicad11_ipc.run_ipc_op(
+            "import_ses",
+            {
+                "cli_path": str(cli),
+                "board_path": str(Path(board_path).resolve()),
+                "ses_path": str(Path(ses_path).resolve()),
+                "out_board": str(Path(out_board).resolve()),
+                "replace_unlocked": True,
+                "refill_zones": True,
+            },
         )
+        Path(out_json).write_text(json.dumps(res, indent=2), encoding="utf-8")
+        return json.dumps(res)
 
     def refill_zones(self, board_path: Path, out_board: Path) -> str:
-        raise NotImplementedError(
-            "Kicad11IpcBackend.refill_zones completes in Phase 2"
+        import json
+
+        from . import kicad11_ipc
+
+        cli, _root = self._resolve_cli()
+        res = kicad11_ipc.run_ipc_op(
+            "refill_zones",
+            {
+                "cli_path": str(cli),
+                "board_path": str(Path(board_path).resolve()),
+                "out_board": str(Path(out_board).resolve()),
+            },
         )
+        return json.dumps(res)
 
 
 def select_backend(

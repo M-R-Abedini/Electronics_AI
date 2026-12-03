@@ -266,6 +266,9 @@ def closed(g: Geometry) -> float | None:
     return None
 
 
+_SOLVE_WIDTH_CACHE: dict[tuple, dict | None] = {}
+
+
 def solve_width_for_target(
     structure: str,
     target_ohms: float,
@@ -293,6 +296,24 @@ def solve_width_for_target(
     if coupled and (S1 is None or S1 <= 0.0):
         return None
 
+    cache_key = (
+        structure,
+        round(float(target_ohms), 4),
+        round(float(H1), 6),
+        round(float(T1), 6),
+        round(float(Er1), 4),
+        None if H2 is None else round(float(H2), 6),
+        None if Er2 is None else round(float(Er2), 4),
+        None if S1 is None else round(float(S1), 6),
+        round(float(w_min), 6),
+        round(float(w_max), 6),
+        round(float(tol_ohms), 4),
+        int(max_iter),
+    )
+    if cache_key in _SOLVE_WIDTH_CACHE:
+        cached = _SOLVE_WIDTH_CACHE[cache_key]
+        return dict(cached) if cached is not None else None
+
     def _eval(w: float) -> float:
         g = Geometry(structure=structure, H1=H1, W1=w, T1=T1, Er1=Er1, H2=H2, Er2=Er2, S1=S1)
         if not coupled:
@@ -305,6 +326,7 @@ def solve_width_for_target(
     z_hi = _eval(w_min)
     z_lo = _eval(w_max)
     if target_ohms > z_hi + tol_ohms or target_ohms < z_lo - tol_ohms:
+        _SOLVE_WIDTH_CACHE[cache_key] = None
         return None
     lo, hi = w_min, w_max
     best_w, best_z = lo, z_hi
@@ -320,13 +342,15 @@ def solve_width_for_target(
             lo = mid
         else:
             hi = mid
-    return {
+    result = {
         "width_mm": round(best_w, 4),
         "gap_mm": round(S1, 4) if S1 is not None else None,
         "achieved_ohms": round(best_z, 2),
         "target_ohms": round(target_ohms, 2),
         "structure": structure,
     }
+    _SOLVE_WIDTH_CACHE[cache_key] = result
+    return dict(result)
 
 
 def pair_rule_from_stackup(
@@ -336,11 +360,14 @@ def pair_rule_from_stackup(
     target_zdiff: float = 90.0,
     min_width_mm: float = 0.10,
     gap_mm: float | None = None,
+    min_gap_mm: float = 0.0,
 ) -> tuple[float, float] | None:
     """Compute stackup-matched ``(width_mm, gap_mm)`` for an outer/inner differential pair.
 
     Returns ``None`` cleanly whenever ``board.stackup.source != 'file'`` or dielectric
     thickness cannot be determined, allowing callers to fall back to netclass rules.
+    When ``gap_mm`` is omitted and a tight stripline cannot reach ``target_zdiff`` at the
+    minimum gap without violating ``min_width_mm``, steps to wider legal edge-to-edge gaps.
     """
     stackup = getattr(board, "stackup", None)
     if stackup is None or getattr(stackup, "source", "missing") != "file" or not stackup.layers:
@@ -370,16 +397,104 @@ def pair_rule_from_stackup(
         er = sum(t * e for t, e in zip(thicks, ers, strict=True)) / total
         return total, er
 
-    s_gap = max(float(gap_mm or 0.0), float(board.rules.get("min_clearance") or 0.10), 0.10)
+    base_gap = max(
+        float(gap_mm or 0.0),
+        float(min_gap_mm or 0.0),
+        float(board.rules.get("min_clearance") or 0.10),
+        0.10,
+    )
+    if gap_mm is not None:
+        gap_candidates = [round(base_gap, 4)]
+    else:
+        gap_candidates = sorted({
+            round(base_gap, 4),
+            round(max(base_gap * 1.5, 0.20), 4),
+            round(max(base_gap * 2.0, 0.28), 4),
+            round(max(base_gap * 3.0, 0.40), 4),
+        })
+
+    w_lo = max(0.08, float(min_width_mm))
     if is_outer:
+        if len(cu_indices) < 2:
+            return None
+        adj_cu = cu_indices[1] if pos_in_cu == 0 else cu_indices[-2]
+        d1 = _diel_between(target_si, adj_cu)
+        if d1 is None:
+            return None
+        h1, er1 = d1
+        for s_gap in gap_candidates:
+            sol = solve_width_for_target(
+                "edge_coupled_surface_microstrip", target_zdiff,
+                H1=h1, T1=t_cu, Er1=er1, S1=s_gap, w_min=w_lo, w_max=1.5,
+            )
+            if sol is not None:
+                return (float(sol["width_mm"]), round(s_gap, 4))
+        return None
+    if pos_in_cu - 1 < 0 or pos_in_cu + 1 >= len(cu_indices):
+        return None
+    d_below = _diel_between(target_si, cu_indices[pos_in_cu - 1])
+    d_above = _diel_between(target_si, cu_indices[pos_in_cu + 1])
+    if d_below is None or d_above is None:
+        return None
+    h1, er1 = d_below
+    h2, er2 = d_above
+    for s_gap in gap_candidates:
+        sol = solve_width_for_target(
+            "edge_coupled_offset_stripline", target_zdiff,
+            H1=h1, H2=h2 + t_cu, T1=t_cu, Er1=er1, Er2=er2, S1=s_gap,
+            w_min=w_lo, w_max=1.5,
+        )
+        if sol is not None:
+            return (float(sol["width_mm"]), round(s_gap, 4))
+    return None
+
+
+def single_ended_width_from_stackup(
+    board,
+    layer_canon: str,
+    *,
+    target_z0: float = 50.0,
+    min_width_mm: float = 0.10,
+) -> float | None:
+    """Compute stackup-matched single-ended trace width (mm) for target Z0 (e.g. 50 ohm RF)."""
+    stackup = getattr(board, "stackup", None)
+    if stackup is None or getattr(stackup, "source", "missing") != "file" or not stackup.layers:
+        return None
+    ordered_cu = sorted(board.copper_layers, key=lambda c: c.index)
+    by_canon = {cl.canonical: cl.name for cl in ordered_cu}
+    target_name = by_canon.get(layer_canon, layer_canon)
+    cu_indices = [i for i, sl in enumerate(stackup.layers) if sl.type == "copper"]
+    target_si = next((i for i in cu_indices if stackup.layers[i].name in (target_name, layer_canon)), None)
+    if target_si is None:
+        return None
+    t_cu = float(stackup.layers[target_si].thickness_mm or 0.035)
+    pos_in_cu = cu_indices.index(target_si)
+    is_outer = pos_in_cu in (0, len(cu_indices) - 1)
+
+    def _diel_between(a: int, b: int) -> tuple[float, float] | None:
+        lo, hi = min(a, b), max(a, b)
+        thicks, ers = [], []
+        for sl in stackup.layers[lo + 1 : hi]:
+            if sl.type in ("core", "prepreg") and sl.thickness_mm:
+                thicks.append(float(sl.thickness_mm))
+                ers.append(float(sl.epsilon_r or 4.5))
+        if not thicks:
+            return None
+        total = sum(thicks)
+        er = sum(t * e for t, e in zip(thicks, ers, strict=True)) / total
+        return total, er
+
+    if is_outer:
+        if len(cu_indices) < 2:
+            return None
         adj_cu = cu_indices[1] if pos_in_cu == 0 else cu_indices[-2]
         d1 = _diel_between(target_si, adj_cu)
         if d1 is None:
             return None
         h1, er1 = d1
         sol = solve_width_for_target(
-            "edge_coupled_surface_microstrip", target_zdiff,
-            H1=h1, T1=t_cu, Er1=er1, S1=s_gap, w_min=max(0.08, min_width_mm), w_max=1.5,
+            "surface_microstrip", target_z0,
+            H1=h1, T1=t_cu, Er1=er1, w_min=max(0.08, min_width_mm), w_max=3.0,
         )
     else:
         if pos_in_cu - 1 < 0 or pos_in_cu + 1 >= len(cu_indices):
@@ -391,10 +506,33 @@ def pair_rule_from_stackup(
         h1, er1 = d_below
         h2, er2 = d_above
         sol = solve_width_for_target(
-            "edge_coupled_offset_stripline", target_zdiff,
-            H1=h1, H2=h2 + t_cu, T1=t_cu, Er1=er1, Er2=er2, S1=s_gap,
-            w_min=max(0.08, min_width_mm), w_max=1.5,
+            "offset_stripline", target_z0,
+            H1=h1, H2=h2 + t_cu, T1=t_cu, Er1=er1, Er2=er2,
+            w_min=max(0.08, min_width_mm), w_max=3.0,
         )
-    if sol is None:
-        return None
-    return (float(sol["width_mm"]), round(s_gap, 4))
+    return float(sol["width_mm"]) if sol is not None else None
+
+
+def pair_layer_rules_from_stackup(
+    board,
+    layers: list[str],
+    *,
+    target_zdiff: float = 90.0,
+    min_width_mm: float = 0.10,
+    gap_mm: float | None = None,
+    min_gap_mm: float = 0.0,
+) -> dict[str, tuple[float, float]]:
+    """Solve per-layer ``{layer_canon: (width_mm, gap_mm)}`` across outer microstrip and inner stripline layers."""
+    out: dict[str, tuple[float, float]] = {}
+    for lyr in layers:
+        solved = pair_rule_from_stackup(
+            board,
+            lyr,
+            target_zdiff=target_zdiff,
+            min_width_mm=min_width_mm,
+            gap_mm=gap_mm,
+            min_gap_mm=min_gap_mm,
+        )
+        if solved is not None:
+            out[lyr] = solved
+    return out

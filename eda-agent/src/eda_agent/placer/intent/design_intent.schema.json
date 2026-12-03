@@ -105,6 +105,11 @@
       "type": "array",
       "items": {"$ref": "#/$defs/height_zone_claim"}
     },
+    "bus_groups": {
+      "description": "Inter-net / inter-pair length-matching bus groups (DDR, RGMII, SPI, LVDS) with skew tolerances.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/bus_group_claim"}
+    },
     "questions": {
       "description": "Open questions the draft could not settle. Informational; not part of the canonical hash.",
       "type": "array",
@@ -196,7 +201,8 @@
       "properties": {
         "class": {"allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {"enum": [
           "POWER_HIGH_CURRENT", "SW_NODE", "DIFF_PAIR", "HIGH_SPEED", "RF", "CLOCK", "SENSITIVE_ANALOG", "GENERAL"]}}}]},
-        "rail": {"allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {"enum": ["power", "ground", "signal"]}}}]}
+        "rail": {"allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {"enum": ["power", "ground", "signal"]}}}]},
+        "target_z0_ohm": {"allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {"type": "number", "minimum": 20, "maximum": 150}}}]}
       }
     },
     "pair_claim": {
@@ -204,7 +210,10 @@
         "type": "object", "required": ["positive", "negative"], "additionalProperties": false,
         "properties": {"positive": {"type": "string"}, "negative": {"type": "string"},
                        "kind": {"enum": ["usb", "lvds", "ethernet", "mipi", "pcie", "sata", "hdmi", "can", "rf", "analog_audio", "other"]},
-                       "routing_eligible": {"type": "boolean"}}}}}]
+                       "routing_eligible": {"type": "boolean"},
+                       "target_zdiff_ohm": {"type": "number", "minimum": 30, "maximum": 200},
+                       "max_skew_mm": {"type": "number", "minimum": 0.02, "maximum": 5.0},
+                       "bus_group": {"type": "string", "minLength": 1}}}}}]
     },
     "block_claim": {
       "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
@@ -311,6 +320,17 @@
           "side": {"enum": ["F", "B", "both"]},
           "max_height_mm": {"type": "number", "minimum": 0.0, "maximum": 200.0},
           "polygon": {"type": "array", "minItems": 3, "items": {"$ref": "#/$defs/mating_point"}}
+        }}}}]
+    },
+    "bus_group_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["name", "nets"], "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "nets": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 2, "uniqueItems": true},
+          "kind": {"enum": ["ddr", "rgmii", "spi", "lvds", "other"]},
+          "max_skew_mm": {"type": "number", "minimum": 0.05, "maximum": 10.0},
+          "target_z0_ohm": {"type": "number", "minimum": 20, "maximum": 150}
         }}}}]
     }
   }
