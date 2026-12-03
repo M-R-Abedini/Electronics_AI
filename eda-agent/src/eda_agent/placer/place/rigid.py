@@ -12,7 +12,7 @@ from shapely.ops import unary_union
 
 from ..eval.legality import board_polygon, check, courtyard_polygon
 from ..eval.metrics import critical_loops_intent, crossings
-from ..geometry import box_overlap_area, rotated_box, transform
+from ..geometry import box_overlap_area, rotate, rotated_box, transform
 from ..ir import Board, is_ground_net
 from ..macro import Macro, MacroPart, Port, Transform, instantiate, to_local
 from .problem import PlaceProblem
@@ -210,10 +210,91 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
             x, y = transform((x, y), (part.x, part.y), part.rotation)
             i = root
         pins.append((indexes[i], x, y))
+
+    def _remap(idx: int) -> int:
+        return indexes[owner[idx][0]] if idx in owner else indexes[idx]
+
+    reg_groups = [pb.reg_groups[i] if i < len(pb.reg_groups) else 0 for i in retained]
+    reg_axis_exempt = [pb.reg_axis_exempt[i] if i < len(pb.reg_axis_exempt) else False for i in retained]
+    front_blockers = [pb.front_blockers[i] if i < len(pb.front_blockers) else False for i in retained]
+    for root, macro in macros.items():
+        r_idx = indexes[root]
+        if any(pb.front_blockers[by_ref[p.ref]] for p in macro.parts if by_ref[p.ref] < len(pb.front_blockers)):
+            front_blockers[r_idx] = True
+
+    polarity_terms = []
+    for part_i, sig_p, gnd_p, targets, w in pb.polarity_terms:
+        if part_i in owner:
+            continue
+        new_targets = []
+        for ic_p, nx, ny in targets:
+            orig_ic = pb.pins[ic_p][0]
+            if orig_ic in owner:
+                _, mp = owner[orig_ic]
+                nx, ny = rotate(nx, ny, mp.rotation)
+            new_targets.append((ic_p, nx, ny))
+        if new_targets:
+            polarity_terms.append((indexes[part_i], sig_p, gnd_p, new_targets, w))
+
+    chain_terms = []
+    for parts_seq, hops, w, rf_inline in pb.chain_terms:
+        mapped_seq: list[int] = []
+        for p_idx in parts_seq:
+            np_idx = _remap(p_idx)
+            if not mapped_seq or mapped_seq[-1] != np_idx:
+                mapped_seq.append(np_idx)
+        if len(mapped_seq) >= 3 and len(set(mapped_seq)) == len(mapped_seq):
+            mapped_hops = [
+                (pa_pin, pb_pin)
+                for pa_pin, pb_pin in hops
+                if pins[pa_pin][0] != pins[pb_pin][0]
+            ]
+            chain_terms.append((mapped_seq, mapped_hops, w, rf_inline))
+
+    matched_pairs = []
+    for pa, pb_idx, anc, w, max_sep in pb.matched_pairs:
+        if pa in owner or pb_idx in owner:
+            continue
+        new_pa, new_pb = indexes[pa], indexes[pb_idx]
+        new_anc = _remap(anc) if anc is not None else None
+        if new_anc in (new_pa, new_pb):
+            new_anc = None
+        matched_pairs.append((new_pa, new_pb, new_anc, w, max_sep))
+
+    front_zones = []
+    for ic_i, fx0, fy0, fx1, fy1, exempt, w in pb.front_zones:
+        if ic_i in owner:
+            root, mp = owner[ic_i]
+            fx0, fy0, fx1, fy1 = rotated_box((fx0, fy0, fx1, fy1), (mp.x, mp.y), mp.rotation)
+            new_ic = indexes[root]
+        else:
+            new_ic = indexes[ic_i]
+        new_exempt = sorted({_remap(ep) for ep in exempt})
+        front_zones.append((new_ic, fx0, fy0, fx1, fy1, new_exempt, w))
+
+    via_gap_terms = [
+        (indexes[part_i], sig_p, gnd_p, pdist, rad, w)
+        for part_i, sig_p, gnd_p, pdist, rad, w in pb.via_gap_terms
+        if part_i not in owner
+    ]
+
+    part_heights = [pb.part_heights[i] if i < len(pb.part_heights) else 0.0 for i in retained]
+    for root, macro in macros.items():
+        r_idx = indexes[root]
+        part_heights[r_idx] = max(
+            (pb.part_heights[by_ref[p.ref]] for p in macro.parts if by_ref[p.ref] < len(pb.part_heights)),
+            default=0.0,
+        )
+
     return replace(
         pb, parts=parts, pins=pins, refs=[pb.refs[i] for i in retained],
         sub_rects=sub_rects, cavity_eligible=cavity_eligible,
         outline_locals=outline_locals, obstacle_locals=obstacle_locals, opp_locals=opp_locals,
+        reg_groups=reg_groups, reg_axis_exempt=reg_axis_exempt,
+        polarity_terms=polarity_terms, chain_terms=chain_terms,
+        matched_pairs=matched_pairs, front_zones=front_zones,
+        front_blockers=front_blockers, via_gap_terms=via_gap_terms,
+        part_heights=part_heights,
         clusters=[], repulsions=[],
     ), retained
 

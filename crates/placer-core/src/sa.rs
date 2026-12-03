@@ -274,6 +274,21 @@ pub fn anneal(
             part_cluster[anchor] = Some(ci);
         }
     }
+    // Coupled movable same-side matched pairs for atomic pair-translate / pair-rotate / P-N swap.
+    let mut part_pair_partner: Vec<Option<usize>> = vec![None; n_parts];
+    for mp in &p.matched_pairs {
+        let (a, b) = (mp.part_a, mp.part_b);
+        if a < n_parts
+            && b < n_parts
+            && a != b
+            && !p.parts[a].fixed
+            && !p.parts[b].fixed
+            && p.parts[a].side == p.parts[b].side
+        {
+            part_pair_partner[a].get_or_insert(b);
+            part_pair_partner[b].get_or_insert(a);
+        }
+    }
     let mut group_moves: Vec<(usize, f64, f64, u8)> = Vec::with_capacity(16);
     let mut undos = Vec::with_capacity(16);
     for k in 0..iters {
@@ -282,10 +297,87 @@ pub fn anneal(
         let radius = r0 * (r1 / r0).powf(f);
         let i = movable[rng.random_range(0..movable.len())];
         let before = p.cost();
-        let kind = rng.random_range(0..10u8);
+        // Temperature-phased move sampling:
+        // Early (f < 0.35): favor swaps, cluster moves, and affinity jumps to resolve global topology.
+        // Late  (f >= 0.65): favor fine local translation, polarity/orientation rotations, peer-align, and pair alignment.
+        let roll = rng.random_range(0..20u8);
+        let kind: u8 = if f < 0.35 {
+            match roll {
+                0..=2 => 4,  // cluster move (15%)
+                3..=4 => 5,  // affinity jump (10%)
+                5..=6 => 6,  // matched-pair coupled move (or translate) (10%)
+                7..=12 => 0, // translate (30%)
+                13..=14 => 7,// rotate (10%)
+                _ => 8,      // swap (25%)
+            }
+        } else if f >= 0.65 {
+            match roll {
+                0 => 4,      // cluster move (5%)
+                1 => 5,      // affinity jump (5%)
+                2..=4 => 3,  // peer-align (15%)
+                5..=7 => 6,  // matched-pair coupled move (or translate) (15%)
+                8..=13 => 0, // fine local translate (30%)
+                14..=17 => 7,// rotation / polarity refinement (20%)
+                _ => 8,      // swap (10%)
+            }
+        } else {
+            roll / 2 // balanced 0..=9 mid-schedule
+        };
         let (x, y, r) = (p.parts[i].x, p.parts[i].y, p.parts[i].r);
         undos.clear();
-        if kind == 4 && part_cluster[i].is_some() {
+        if kind == 6 && part_pair_partner[i].is_some() {
+            // Coupled matched-pair operator: translate together, align rotation together, or swap P/N.
+            let j = part_pair_partner[i].unwrap();
+            let op = rng.random_range(0..4u8);
+            if op < 2 {
+                // Coupled translation preserving relative pair geometry.
+                let dx = round3(rng.random_range(-radius..=radius));
+                let dy = round3(rng.random_range(-radius..=radius));
+                group_moves.clear();
+                group_moves.push((i, round3(x + dx), round3(y + dy), r));
+                group_moves.push((j, round3(p.parts[j].x + dx), round3(p.parts[j].y + dy), p.parts[j].r));
+                stats.iterations += 1;
+                if !p.can_place_group(&group_moves) {
+                    stats.illegal += 1;
+                    continue;
+                }
+                for &(m, nx, ny, nr) in &group_moves {
+                    undos.push(p.apply_pose(m, nx, ny, nr));
+                }
+            } else if op == 2 && p.parts[i].can_rotate && p.parts[j].can_rotate {
+                // Coupled identical rotation around each member's body center.
+                let nr = (r + rng.random_range(1..4u8)) & 3;
+                let (cix, ciy) = body_center(&p.parts[i]);
+                let (cjx, cjy) = body_center(&p.parts[j]);
+                let (nxi, nyi) = pose_for_center(&p.parts[i], cix, ciy, nr);
+                let (nxj, nyj) = pose_for_center(&p.parts[j], cjx, cjy, nr);
+                group_moves.clear();
+                group_moves.push((i, nxi, nyi, nr));
+                group_moves.push((j, nxj, nyj, nr));
+                stats.iterations += 1;
+                if !p.can_place_group(&group_moves) {
+                    stats.illegal += 1;
+                    continue;
+                }
+                for &(m, nx, ny, mnr) in &group_moves {
+                    undos.push(p.apply_pose(m, nx, ny, mnr));
+                }
+            } else {
+                // P/N position swap preserving identical rotation.
+                let (cix, ciy) = body_center(&p.parts[i]);
+                let (cjx, cjy) = body_center(&p.parts[j]);
+                let rj = p.parts[j].r;
+                let (nxi, nyi) = pose_for_center(&p.parts[i], cjx, cjy, r);
+                let (nxj, nyj) = pose_for_center(&p.parts[j], cix, ciy, rj);
+                stats.iterations += 1;
+                if !p.can_swap(i, nxi, nyi, r, j, nxj, nyj, rj) {
+                    stats.illegal += 1;
+                    continue;
+                }
+                undos.push(p.apply_pose(i, nxi, nyi, r));
+                undos.push(p.apply_pose(j, nxj, nyj, rj));
+            }
+        } else if kind == 4 && part_cluster[i].is_some() {
             // Soft cluster move: translate or rigid-rotate anchor + tightly coupled movable children atomically.
             let cid = part_cluster[i].unwrap();
             group_moves.clear();
@@ -396,7 +488,10 @@ pub fn anneal(
             } else {
                 (if jit == 0.0 { x } else { round3(x + rng.random_range(-jit..=jit)) }, jy)
             };
-            let nr = if p.parts[i].can_rotate && rng.random_bool(0.70) {
+            let nr = if p.parts[i].can_rotate
+                && !p.reg_axis_exempt.get(i).copied().unwrap_or(false)
+                && rng.random_bool(0.70)
+            {
                 (jr & 1) | (r & 2)
             } else {
                 r
@@ -407,7 +502,7 @@ pub fn anneal(
                 continue;
             }
             undos.push(p.apply_pose(i, nx, ny, nr));
-        } else if kind < 6 || (kind < 8 && !p.parts[i].can_rotate) || (kind >= 8 && !swap) {
+        } else if kind < 7 || (kind < 8 && !p.parts[i].can_rotate) || (kind >= 8 && !swap) {
             let nx = round3(x + rng.random_range(-radius..=radius));
             let ny = round3(y + rng.random_range(-radius..=radius));
             stats.iterations += 1;
@@ -608,15 +703,11 @@ pub fn rail_snap_pass(p: &mut Problem) -> usize {
                 if dx * dx + dy * dy > rad2 {
                     continue;
                 }
-                if dx > 1e-4 && dx <= max_snap {
-                    if best_cand.is_none_or(|c| dx < c.2) {
-                        best_cand = Some((jx, iy, dx));
-                    }
+                if dx > 1e-4 && dx <= max_snap && best_cand.is_none_or(|c| dx < c.2) {
+                    best_cand = Some((jx, iy, dx));
                 }
-                if dy > 1e-4 && dy <= max_snap {
-                    if best_cand.is_none_or(|c| dy < c.2) {
-                        best_cand = Some((ix, jy, dy));
-                    }
+                if dy > 1e-4 && dy <= max_snap && best_cand.is_none_or(|c| dy < c.2) {
+                    best_cand = Some((ix, jy, dy));
                 }
             }
             if let Some((nx, ny, _)) = best_cand {
@@ -624,8 +715,18 @@ pub fn rail_snap_pass(p: &mut Problem) -> usize {
                     continue;
                 }
                 let before = p.cost();
+                let pol_before = p.polarity_cost();
+                let chain_before = p.chain_cost();
+                let pair_before = p.pair_cost();
+                let front_before = p.front_cost();
+                let vg_before = p.via_gap_cost();
                 let undo = p.apply_pose(i, nx, ny, ir);
-                if p.cost() <= before + 1e-6 {
+                let precision_ok = p.polarity_cost() <= pol_before + 1e-9
+                    && p.chain_cost() <= chain_before + 1e-9
+                    && p.pair_cost() <= pair_before + 1e-9
+                    && p.front_cost() <= front_before + 1e-9
+                    && p.via_gap_cost() <= vg_before + 1e-9;
+                if precision_ok && p.cost() <= before + 1e-6 {
                     snapped += 1;
                 } else {
                     p.undo(undo);
@@ -742,5 +843,46 @@ mod tests {
             p.parts.iter().map(|q| (q.x, q.y, q.r)).collect::<Vec<_>>()
         };
         assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn anneal_fixes_backwards_polarity_and_aligns_matched_pair() {
+        use crate::problem::{MatchedPairTerm, PolarityTerm};
+        let mut p = chain(4);
+        // Part 0 fixed IC at (10,10); Part 1 decap placed backwards (r=2) at (14,10);
+        // Parts 2 & 3 matched pair with mismatched rotations (r=0 and r=1).
+        p.parts[0].x = 10.0;
+        p.parts[0].y = 10.0;
+        p.parts[1].x = 14.0;
+        p.parts[1].y = 10.0;
+        p.parts[1].r = 2;
+        p.parts[2].x = 5.0;
+        p.parts[2].y = 15.0;
+        p.parts[2].r = 0;
+        p.parts[3].x = 22.0;
+        p.parts[3].y = 22.0;
+        p.parts[3].r = 1;
+        p.rebuild();
+        p.set_polarity_terms(vec![PolarityTerm {
+            part: 1,
+            sig_pin: 2, // lx=-0.8 on part 1
+            gnd_pin: 3, // lx=+0.8 on part 1
+            targets: vec![(1, 1.0, 0.0)], // right edge of part 0
+            weight: 8.0,
+        }]);
+        p.set_matched_pairs(vec![MatchedPairTerm {
+            part_a: 2,
+            part_b: 3,
+            anchor: Some(0),
+            weight: 4.0,
+            max_sep_mm: 4.0,
+        }]);
+        let start_pol = p.polarity_cost();
+        let start_pair = p.pair_cost();
+        assert!(start_pol > 8.0);
+        let _ = anneal(&mut p, 15_000, 99, 5.0, 0.1, 0.0, true);
+        assert!(p.illegal_parts().is_empty());
+        assert!(p.polarity_cost() < start_pol - 5.0, "polarity should be fixed by SA");
+        assert!(p.pair_cost() < start_pair, "matched pair symmetry should improve");
     }
 }

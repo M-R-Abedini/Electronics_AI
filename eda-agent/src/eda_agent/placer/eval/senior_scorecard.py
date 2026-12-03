@@ -305,7 +305,12 @@ def evaluate_senior_scorecard(
     decap_dist = (m.get("critical_loops") or {}).get("decap_pin_distance") or {}
     lint_rep = m.get("lint") or {}
     pro_placement = ev["pro_score"] or {}
+    pro_v2_placement = ev.get("pro_score_v2") or {}
     pro_routed = score.pro_score(score.components(m, route_metrics)) if route_metrics else None
+    pro_v2_routed = (
+        score.pro_score_v2(score.components_v2(board, intent, m, route_metrics))
+        if route_metrics else None
+    )
     leg_violations = int(ev["legality"].get("violations", 0))
     hpwl_dict = m.get("hpwl") or {}
 
@@ -318,6 +323,9 @@ def evaluate_senior_scorecard(
         "legality_by_kind": dict(ev["legality"].get("by_kind") or {}),
         "pro_score_v1": pro_placement.get("score"),
         "pro_score_v1_routed": pro_routed.get("score") if pro_routed else None,
+        "pro_score_v2": pro_v2_placement.get("score"),
+        "pro_score_v2_routed": pro_v2_routed.get("score") if pro_v2_routed else None,
+        "pro_score_v2_components": pro_v2_placement.get("components"),
         "hpwl_mm": round(float(hpwl_dict.get("signal_mm", hpwl_dict.get("all_mm", 0.0))), 2),
         "hpwl_all_mm": round(float(hpwl_dict.get("all_mm", 0.0)), 2),
         "crossings": int((m.get("crossings") or {}).get("count", 0)),

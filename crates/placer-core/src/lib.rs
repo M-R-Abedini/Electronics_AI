@@ -19,7 +19,7 @@ use std::time::Instant;
 use pyo3::prelude::*;
 
 use geom::{Outline, Rect};
-use problem::{Net, Part, Pin, Problem};
+use problem::{ChainTerm, MatchedPairTerm, Net, Part, Pin, PolarityTerm, Problem};
 
 /// Half-perimeter wire length of each net, summed.
 ///
@@ -64,6 +64,12 @@ fn hpwl(xs: Vec<f64>, ys: Vec<f64>, nets: Vec<Vec<usize>>) -> PyResult<f64> {
 type PartRow = (f64, f64, f64, f64, u8, bool, bool, f64, f64, u8);
 type SubRectRow = (f64, f64, f64, f64);
 type SideObstacleRow = (f64, f64, f64, f64, u8);
+type PolarityRow = (usize, usize, usize, Vec<(usize, f64, f64)>, f64);
+type ChainRow = (Vec<usize>, Vec<(usize, usize)>, f64, bool);
+type MatchedPairRow = (usize, usize, Option<usize>, f64, f64);
+type FrontZoneRow = (usize, f64, f64, f64, f64, Vec<usize>, f64);
+type ViaGapRow = (usize, usize, usize, f64, f64, f64);
+type HeightZoneRow = (f64, f64, f64, f64, u8, f64);
 
 /// A placement problem: parts (local courtyard box, side, fixed, rotatable, pose), pins, nets, outline.
 #[pyclass]
@@ -74,7 +80,7 @@ struct PlacementProblem {
 #[pymethods]
 impl PlacementProblem {
     #[new]
-    #[pyo3(signature = (parts, pins, nets, outers, holes, gap, w_hpwl, w_cross, affinities=None, sub_rects=None, cavity_eligible=None, clusters=None, repulsions=None, outline_locals=None, both_sides=None, side_obstacles=None, obstacle_locals=None, opp_locals=None, reg_groups=None, w_reg=0.0))]
+    #[pyo3(signature = (parts, pins, nets, outers, holes, gap, w_hpwl, w_cross, affinities=None, sub_rects=None, cavity_eligible=None, clusters=None, repulsions=None, outline_locals=None, both_sides=None, side_obstacles=None, obstacle_locals=None, opp_locals=None, reg_groups=None, w_reg=0.0, reg_axis_exempt=None, polarity_terms=None, chain_terms=None, matched_pairs=None, front_zones=None, front_blockers=None, via_gap_terms=None, part_heights=None, height_zones=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         parts: Vec<PartRow>,
@@ -97,6 +103,15 @@ impl PlacementProblem {
         opp_locals: Option<Vec<Option<SubRectRow>>>,
         reg_groups: Option<Vec<u16>>,
         w_reg: f64,
+        reg_axis_exempt: Option<Vec<bool>>,
+        polarity_terms: Option<Vec<PolarityRow>>,
+        chain_terms: Option<Vec<ChainRow>>,
+        matched_pairs: Option<Vec<MatchedPairRow>>,
+        front_zones: Option<Vec<FrontZoneRow>>,
+        front_blockers: Option<Vec<bool>>,
+        via_gap_terms: Option<Vec<ViaGapRow>>,
+        part_heights: Option<Vec<f64>>,
+        height_zones: Option<Vec<HeightZoneRow>>,
     ) -> PyResult<Self> {
         let n = parts.len();
         if let Some(bad) = pins.iter().find(|p| p.0 >= n) {
@@ -239,6 +254,70 @@ impl PlacementProblem {
         if let Some(rg) = reg_groups {
             inner.set_regularity(rg, w_reg);
         }
+        if let Some(exempt) = reg_axis_exempt {
+            inner.set_reg_axis_exempt(exempt);
+        }
+        if let Some(pts) = polarity_terms {
+            inner.set_polarity_terms(
+                pts.into_iter()
+                    .map(|(part, sig_pin, gnd_pin, targets, weight)| PolarityTerm {
+                        part,
+                        sig_pin,
+                        gnd_pin,
+                        targets,
+                        weight,
+                    })
+                    .collect(),
+            );
+        }
+        if let Some(chs) = chain_terms {
+            inner.set_chain_terms(
+                chs.into_iter()
+                    .map(|(parts, hop_pins, weight, rf_inline)| ChainTerm {
+                        parts,
+                        hop_pins,
+                        weight,
+                        rf_inline,
+                    })
+                    .collect(),
+            );
+        }
+        if let Some(mps) = matched_pairs {
+            inner.set_matched_pairs(
+                mps.into_iter()
+                    .map(|(part_a, part_b, anchor, weight, max_sep_mm)| MatchedPairTerm {
+                        part_a,
+                        part_b,
+                        anchor,
+                        weight,
+                        max_sep_mm,
+                    })
+                    .collect(),
+            );
+        }
+        if let Some(fzs) = front_zones {
+            let blockers = front_blockers.unwrap_or_default();
+            inner.set_front_zones(
+                fzs.into_iter()
+                    .map(|(ic_part, x0, y0, x1, y1, exempt, weight)| {
+                        (ic_part, Rect { x0, y0, x1, y1 }, exempt, weight)
+                    })
+                    .collect(),
+                blockers,
+            );
+        }
+        if let Some(vgs) = via_gap_terms {
+            inner.set_via_gap_terms(vgs);
+        }
+        if let Some(hzs) = height_zones {
+            let phs = part_heights.unwrap_or_default();
+            inner.set_height_zones(
+                phs,
+                hzs.into_iter()
+                    .map(|(x0, y0, x1, y1, side, max_h)| (Rect { x0, y0, x1, y1 }, side, max_h))
+                    .collect(),
+            );
+        }
         Ok(PlacementProblem { inner })
     }
 
@@ -264,6 +343,11 @@ impl PlacementProblem {
             ("hpwl".to_string(), self.inner.hpwl()),
             ("crossings".to_string(), self.inner.crossings() as f64),
             ("regularity".to_string(), self.inner.regularity_cost()),
+            ("polarity".to_string(), self.inner.polarity_cost()),
+            ("chains".to_string(), self.inner.chain_cost()),
+            ("matched_pairs".to_string(), self.inner.pair_cost()),
+            ("fronts".to_string(), self.inner.front_cost()),
+            ("via_gap".to_string(), self.inner.via_gap_cost()),
             ("total".to_string(), self.inner.cost()),
         ])
     }
@@ -357,6 +441,56 @@ fn grid_astar(py: Python<'_>, nx: usize, ny: usize, nl: usize, blocked: &[u8], v
     Ok(py.detach(|| grid_route::astar(&grid, &starts, &goals, &costs, max_expansions)))
 }
 
+/// Local-window dual-order sequential A* escape witness (Phase 1B).
+#[pyfunction]
+#[pyo3(signature = (nx, ny, nl, blocked, via_ok, pin_starts, inflate_cells=1, via_cost=5.0, turn45=0.2, turn90=0.5, max_expansions_per_pin=12000))]
+#[allow(clippy::too_many_arguments)]
+fn grid_escape_witness<'py>(
+    py: Python<'py>,
+    nx: usize,
+    ny: usize,
+    nl: usize,
+    blocked: &[u8],
+    via_ok: &[u8],
+    pin_starts: Vec<Vec<(usize, usize, usize)>>,
+    inflate_cells: usize,
+    via_cost: f64,
+    turn45: f64,
+    turn90: f64,
+    max_expansions_per_pin: usize,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    if blocked.len() != nx * ny * nl || via_ok.len() != nx * ny {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "grid sizes do not match nx, ny, nl",
+        ));
+    }
+    let costs = grid_route::Costs {
+        via: via_cost,
+        turn45,
+        turn90,
+    };
+    let res = py.detach(|| {
+        grid_route::escape_witness_local(
+            nx,
+            ny,
+            nl,
+            blocked,
+            via_ok,
+            &pin_starts,
+            inflate_cells,
+            &costs,
+            max_expansions_per_pin,
+        )
+    });
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("escaped_shortest_first", res.escaped_shortest_first)?;
+    dict.set_item("escaped_longest_first", res.escaped_longest_first)?;
+    dict.set_item("blocked_shortest_first", res.blocked_shortest_first)?;
+    dict.set_item("blocked_longest_first", res.blocked_longest_first)?;
+    dict.set_item("blocked_both", res.blocked_both)?;
+    Ok(dict)
+}
+
 /// Coarse-grid PathFinder congestion estimator (plan F5).
 #[pyfunction]
 #[pyo3(signature = (nx, ny, cap_h, cap_v, nets, iterations=8, history_inc=0.5, present_fac=1.0, present_mult=1.5))]
@@ -406,6 +540,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(hpwl, m)?)?;
     m.add_function(wrap_pyfunction!(grid_astar, m)?)?;
+    m.add_function(wrap_pyfunction!(grid_escape_witness, m)?)?;
     m.add_function(wrap_pyfunction!(pathfinder_estimate, m)?)?;
     m.add_class::<PlacementProblem>()?;
     Ok(())

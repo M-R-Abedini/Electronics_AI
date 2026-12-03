@@ -319,6 +319,71 @@ impl PartIndex {
 
 pub const MAX_CROSSING_PINS: usize = 16;
 
+/// Pin-facing polarity term for a 2-pin decap/ESD/shunt passive serving IC/connector pin(s).
+#[derive(Clone, Debug)]
+pub struct PolarityTerm {
+    pub part: usize,
+    pub sig_pin: usize,
+    pub gnd_pin: usize,
+    /// Candidate target pins with outward IC-edge unit normal `(target_pin_idx, nx, ny)`.
+    pub targets: Vec<(usize, f64, f64)>,
+    pub weight: f64,
+}
+
+/// Ordered monotonic signal/power/RF chain `[p0, p1, ..., pk-1]` (len >= 3).
+#[derive(Clone, Debug)]
+pub struct ChainTerm {
+    pub parts: Vec<usize>,
+    /// Optional per-hop `(exit_pin_of_parts[k], entry_pin_of_parts[k+1])` for 2-pad series twist detection.
+    pub hop_pins: Vec<(usize, usize)>,
+    pub weight: f64,
+    pub rf_inline: bool,
+}
+
+/// Symmetric matched pair (e.g. diff-pair AC coupling caps, crystal load caps, P/N terminations).
+#[derive(Clone, Debug)]
+pub struct MatchedPairTerm {
+    pub part_a: usize,
+    pub part_b: usize,
+    pub anchor: Option<usize>,
+    pub weight: f64,
+    pub max_sep_mm: f64,
+}
+
+/// One IC perimeter pin's fanout corridor in IC-local coordinates.
+#[derive(Clone, Debug)]
+pub struct FrontZone {
+    pub ic_part: usize,
+    pub side: u8,
+    pub local_rect: Rect,
+    pub world_rect: Rect,
+    /// Sorted part indices connected to this pin (allowed in the corridor).
+    pub exempt_parts: Vec<usize>,
+    pub weight: f64,
+}
+
+/// Grouped IC fanout corridors for 2-ns AABB rejection when non-adjacent passives move.
+#[derive(Clone, Debug)]
+struct IcFrontGroup {
+    ic_part: usize,
+    side: u8,
+    world_bbox: Rect,
+    zone_indices: Vec<usize>,
+}
+
+/// Fast PartIndex probe verifying a legal GND via landing site outward from a decap/ESD GND pad.
+#[derive(Clone, Debug)]
+pub struct ViaGapTerm {
+    pub part: usize,
+    pub gnd_pin: usize,
+    pub sig_pin: usize,
+    pub via_radius: f64,
+    pub probe_offset: f64,
+    pub weight: f64,
+    pub probe_rect: Rect,
+    pub cached_cost: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Problem {
     pub parts: Vec<Part>,
@@ -336,11 +401,31 @@ pub struct Problem {
     repulsion_cost: f64,
     pub reg_groups: Vec<u16>,
     pub reg_members: Vec<Vec<usize>>,
+    pub reg_axis_exempt: Vec<bool>,
     pub w_reg: f64,
     reg_axis_counts: [usize; 2],
     reg_cost: f64,
+    pub polarity_terms: Vec<PolarityTerm>,
+    part_polarities: Vec<Vec<usize>>,
+    polarity_cost: f64,
+    pub chain_terms: Vec<ChainTerm>,
+    part_chains: Vec<Vec<usize>>,
+    chain_cost: f64,
+    pub matched_pairs: Vec<MatchedPairTerm>,
+    part_matched_pairs: Vec<Vec<usize>>,
+    pair_cost: f64,
+    pub front_zones: Vec<FrontZone>,
+    front_groups: Vec<IcFrontGroup>,
+    ic_front_group: Vec<Option<usize>>,
+    pub is_front_blocker: Vec<bool>,
+    front_cost: f64,
+    pub via_gap_terms: Vec<ViaGapTerm>,
+    part_via_gap: Vec<Option<usize>>,
+    via_gap_cost: f64,
     pub side_obstacles: [Vec<Rect>; 2],
     pub opp_side_obstacles: [Vec<Rect>; 2],
+    pub part_heights: Vec<f64>,
+    pub height_zones: [Vec<(Rect, f64)>; 2],
     pub placed: Vec<bool>, // parts present in the overlap index (all, except during legalization)
     bounds: Rect,
     index: PartIndex,
@@ -442,11 +527,31 @@ impl Problem {
             repulsion_cost: 0.0,
             reg_groups: vec![0; n_parts],
             reg_members: Vec::new(),
+            reg_axis_exempt: vec![false; n_parts],
             w_reg: 0.0,
             reg_axis_counts: [0, 0],
             reg_cost: 0.0,
+            polarity_terms: Vec::new(),
+            part_polarities: vec![Vec::new(); n_parts],
+            polarity_cost: 0.0,
+            chain_terms: Vec::new(),
+            part_chains: vec![Vec::new(); n_parts],
+            chain_cost: 0.0,
+            matched_pairs: Vec::new(),
+            part_matched_pairs: vec![Vec::new(); n_parts],
+            pair_cost: 0.0,
+            front_zones: Vec::new(),
+            front_groups: Vec::new(),
+            ic_front_group: vec![None; n_parts],
+            is_front_blocker: vec![false; n_parts],
+            front_cost: 0.0,
+            via_gap_terms: Vec::new(),
+            part_via_gap: vec![None; n_parts],
+            via_gap_cost: 0.0,
             side_obstacles: [Vec::new(), Vec::new()],
             opp_side_obstacles: [Vec::new(), Vec::new()],
+            part_heights: vec![0.0; n_parts],
+            height_zones: [Vec::new(), Vec::new()],
             placed: vec![true; n_parts],
             bounds,
             index: PartIndex::new(bounds, cell),
@@ -501,6 +606,42 @@ impl Problem {
             .any(|obs| r.overlap(obs) > 1e-9)
     }
 
+    #[inline]
+    fn hits_height_zone(&self, i: usize, side: u8, r: &Rect) -> bool {
+        let zones = &self.height_zones[side as usize];
+        if zones.is_empty() {
+            return false;
+        }
+        let h = self.part_heights[i];
+        if h <= 0.0 {
+            return false;
+        }
+        zones
+            .iter()
+            .any(|(zr, max_h)| h > *max_h + 1e-9 && r.overlap(zr) > 1e-9)
+    }
+
+    pub fn set_height_zones(&mut self, part_heights: Vec<f64>, zones: Vec<(Rect, u8, f64)>) {
+        self.part_heights = vec![0.0; self.parts.len()];
+        for (i, h) in part_heights.into_iter().enumerate() {
+            if i < self.part_heights.len() && h.is_finite() && h > 0.0 {
+                self.part_heights[i] = h;
+            }
+        }
+        self.height_zones = [Vec::new(), Vec::new()];
+        for (rect, side, max_h) in zones {
+            if !max_h.is_finite() || max_h < 0.0 {
+                continue;
+            }
+            if side == 0 || side == 2 {
+                self.height_zones[0].push((rect, max_h));
+            }
+            if side == 1 || side == 2 {
+                self.height_zones[1].push((rect, max_h));
+            }
+        }
+    }
+
     pub fn set_side_obstacles(&mut self, obstacles: Vec<(Rect, u8)>) {
         self.side_obstacles = [Vec::new(), Vec::new()];
         self.opp_side_obstacles = [Vec::new(), Vec::new()];
@@ -545,6 +686,11 @@ impl Problem {
         self.crossings = self.edges.crossings_against(&all, &skip) / 2;
         self.repulsion_cost = self.recompute_repulsion();
         self.recompute_regularity();
+        self.polarity_cost = self.recompute_polarity();
+        self.chain_cost = self.recompute_chains();
+        self.pair_cost = self.recompute_matched_pairs();
+        self.recompute_fronts();
+        self.recompute_via_gaps();
     }
 
     pub fn set_clusters(&mut self, clusters: Vec<Vec<usize>>) {
@@ -621,7 +767,7 @@ impl Problem {
             return;
         }
         for (i, &g) in self.reg_groups.iter().enumerate() {
-            if g > 0 {
+            if g > 0 && !self.reg_axis_exempt[i] {
                 self.reg_axis_counts[(self.parts[i].r & 1) as usize] += 1;
             }
         }
@@ -634,6 +780,526 @@ impl Problem {
 
     pub fn regularity_cost(&self) -> f64 {
         self.reg_cost
+    }
+
+    pub fn set_reg_axis_exempt(&mut self, exempt: Vec<bool>) {
+        let n = self.parts.len();
+        self.reg_axis_exempt = vec![false; n];
+        for (i, &v) in exempt.iter().take(n).enumerate() {
+            self.reg_axis_exempt[i] = v;
+        }
+        self.recompute_regularity();
+    }
+
+    // --------------------------------------------------- precision terms (Phase 1A)
+    pub fn set_polarity_terms(&mut self, terms: Vec<PolarityTerm>) {
+        let n = self.parts.len();
+        self.part_polarities = vec![Vec::new(); n];
+        let mut valid = Vec::with_capacity(terms.len());
+        for t in terms {
+            if t.part >= n
+                || t.sig_pin >= self.pins.len()
+                || t.gnd_pin >= self.pins.len()
+                || t.targets.is_empty()
+                || !t.weight.is_finite()
+                || t.weight <= 0.0
+            {
+                continue;
+            }
+            let tid = valid.len();
+            self.part_polarities[t.part].push(tid);
+            self.reg_axis_exempt[t.part] = true;
+            for &(tpin, _, _) in &t.targets {
+                if tpin < self.pins.len() {
+                    let tp = self.pins[tpin].part;
+                    if !self.part_polarities[tp].contains(&tid) {
+                        self.part_polarities[tp].push(tid);
+                    }
+                }
+            }
+            valid.push(t);
+        }
+        self.polarity_terms = valid;
+        self.polarity_cost = self.recompute_polarity();
+        self.recompute_regularity();
+    }
+
+    #[inline]
+    fn polarity_term_cost(&self, tid: usize) -> f64 {
+        let t = &self.polarity_terms[tid];
+        let (sx, sy) = self.pin_xy(t.sig_pin);
+        let (gx, gy) = self.pin_xy(t.gnd_pin);
+        let mx = 0.5 * (sx + gx);
+        let my = 0.5 * (sy + gy);
+        let mut best_d2 = f64::INFINITY;
+        let mut best_target = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for &(tpin, lnx, lny) in &t.targets {
+            if tpin >= self.pins.len() {
+                continue;
+            }
+            let (tx, ty) = self.pin_xy(tpin);
+            let d2 = (mx - tx) * (mx - tx) + (my - ty) * (my - ty);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                let tr = self.parts[self.pins[tpin].part].r;
+                let (wnx, wny) = rot90(lnx, lny, tr);
+                best_target = (tx, ty, wnx, wny);
+            }
+        }
+        if !best_d2.is_finite() {
+            return 0.0;
+        }
+        let (tx, ty, wnx, wny) = best_target;
+        let d_sig = (sx - tx).hypot(sy - ty);
+        let d_gnd = (gx - tx).hypot(gy - ty);
+        let mut pen = 0.0;
+        if d_gnd + 0.05 < d_sig {
+            // Hard step + linear ramp strongly disincentivizes backwards decap/ESD flips.
+            pen += t.weight * (1.5 + (d_sig - d_gnd));
+        }
+        let vx = gx - sx;
+        let vy = gy - sy;
+        let vlen = vx.hypot(vy);
+        let nlen = wnx.hypot(wny);
+        if vlen > 1e-6 && nlen > 1e-6 {
+            let cos_a = ((vx * wnx + vy * wny) / (vlen * nlen)).clamp(-1.0, 1.0);
+            pen += 0.12 * t.weight * (1.0 - cos_a);
+        }
+        pen
+    }
+
+    fn recompute_polarity(&self) -> f64 {
+        (0..self.polarity_terms.len())
+            .map(|tid| self.polarity_term_cost(tid))
+            .sum()
+    }
+
+    pub fn polarity_cost(&self) -> f64 {
+        self.polarity_cost
+    }
+
+    pub fn set_chain_terms(&mut self, terms: Vec<ChainTerm>) {
+        let n = self.parts.len();
+        self.part_chains = vec![Vec::new(); n];
+        let mut valid = Vec::with_capacity(terms.len());
+        for c in terms {
+            if c.parts.len() < 3
+                || !c.weight.is_finite()
+                || c.weight <= 0.0
+                || c.parts.iter().any(|&p| p >= n)
+            {
+                continue;
+            }
+            let cid = valid.len();
+            for (idx, &p) in c.parts.iter().enumerate() {
+                if !self.part_chains[p].contains(&cid) {
+                    self.part_chains[p].push(cid);
+                }
+                // Interior chain passives follow signal flow axis, not global board passive axis.
+                if idx > 0 && idx + 1 < c.parts.len() {
+                    self.reg_axis_exempt[p] = true;
+                }
+            }
+            valid.push(c);
+        }
+        self.chain_terms = valid;
+        self.chain_cost = self.recompute_chains();
+        self.recompute_regularity();
+    }
+
+    fn chain_term_cost(&self, cid: usize) -> f64 {
+        let c = &self.chain_terms[cid];
+        let m = c.parts.len();
+        if m < 3 {
+            return 0.0;
+        }
+        let (ax, ay) = self.part_center(c.parts[0]);
+        let (bx, by) = self.part_center(c.parts[m - 1]);
+        let dx = bx - ax;
+        let dy = by - ay;
+        let span = dx.hypot(dy);
+        let mut pen = 0.0;
+        if span > 1e-3 {
+            let ux = dx / span;
+            let uy = dy / span;
+            let perp_w = if c.rf_inline { 0.8 } else { 0.35 };
+            let mut prev_proj = 0.0_f64;
+            for k in 1..m {
+                let (px, py) = self.part_center(c.parts[k]);
+                let rx = px - ax;
+                let ry = py - ay;
+                let proj = rx * ux + ry * uy;
+                if proj < prev_proj {
+                    // Backtracking penalty in mm along the chain axis.
+                    pen += 2.0 * c.weight * (prev_proj - proj);
+                }
+                if k + 1 < m {
+                    let perp = (rx * (-uy) + ry * ux).abs();
+                    pen += perp_w * c.weight * perp;
+                }
+                prev_proj = proj;
+            }
+        }
+        // Optional 2-pad series twist penalty along consecutive hop pin pairs.
+        if c.hop_pins.len() + 1 == m {
+            for k in 1..(m - 1) {
+                let (prev_exit, cur_entry) = c.hop_pins[k - 1];
+                let (cur_exit, next_entry) = c.hop_pins[k];
+                if prev_exit < self.pins.len()
+                    && cur_entry < self.pins.len()
+                    && cur_exit < self.pins.len()
+                    && next_entry < self.pins.len()
+                {
+                    let pe = self.pin_xy(prev_exit);
+                    let ce = self.pin_xy(cur_entry);
+                    let cx = self.pin_xy(cur_exit);
+                    let ne = self.pin_xy(next_entry);
+                    let straight = (ce.0 - pe.0).hypot(ce.1 - pe.1) + (ne.0 - cx.0).hypot(ne.1 - cx.1);
+                    let twisted = (cx.0 - pe.0).hypot(cx.1 - pe.1) + (ne.0 - ce.0).hypot(ne.1 - ce.1);
+                    if twisted + 0.05 < straight {
+                        pen += 1.5 * c.weight * (straight - twisted);
+                    }
+                }
+            }
+        }
+        pen
+    }
+
+    fn recompute_chains(&self) -> f64 {
+        (0..self.chain_terms.len())
+            .map(|cid| self.chain_term_cost(cid))
+            .sum()
+    }
+
+    pub fn chain_cost(&self) -> f64 {
+        self.chain_cost
+    }
+
+    pub fn set_matched_pairs(&mut self, pairs: Vec<MatchedPairTerm>) {
+        let n = self.parts.len();
+        self.part_matched_pairs = vec![Vec::new(); n];
+        let mut valid = Vec::with_capacity(pairs.len());
+        for mp in pairs {
+            if mp.part_a >= n
+                || mp.part_b >= n
+                || mp.part_a == mp.part_b
+                || !mp.weight.is_finite()
+                || mp.weight <= 0.0
+            {
+                continue;
+            }
+            if let Some(anc) = mp.anchor
+                && anc >= n
+            {
+                continue;
+            }
+            let pid = valid.len();
+            self.part_matched_pairs[mp.part_a].push(pid);
+            self.part_matched_pairs[mp.part_b].push(pid);
+            self.reg_axis_exempt[mp.part_a] = true;
+            self.reg_axis_exempt[mp.part_b] = true;
+            if let Some(anc) = mp.anchor
+                && anc != mp.part_a
+                && anc != mp.part_b
+            {
+                self.part_matched_pairs[anc].push(pid);
+            }
+            valid.push(mp);
+        }
+        self.matched_pairs = valid;
+        self.pair_cost = self.recompute_matched_pairs();
+        self.recompute_regularity();
+    }
+
+    #[inline]
+    fn matched_pair_term_cost(&self, pid: usize) -> f64 {
+        let mp = &self.matched_pairs[pid];
+        let pa = &self.parts[mp.part_a];
+        let pb = &self.parts[mp.part_b];
+        let mut pen = 0.0;
+        if (pa.r & 1) != (pb.r & 1) {
+            pen += 1.2 * mp.weight;
+        } else if pa.r != pb.r {
+            pen += 0.4 * mp.weight;
+        }
+        let (ax, ay) = self.part_center(mp.part_a);
+        let (bx, by) = self.part_center(mp.part_b);
+        let d_ab = (ax - bx).hypot(ay - by);
+        if d_ab > mp.max_sep_mm {
+            pen += 0.6 * mp.weight * (d_ab - mp.max_sep_mm);
+        }
+        if let Some(anc) = mp.anchor {
+            let (cx, cy) = self.part_center(anc);
+            let da = (ax - cx).hypot(ay - cy);
+            let db = (bx - cx).hypot(by - cy);
+            pen += 0.8 * mp.weight * (da - db).abs();
+        }
+        pen
+    }
+
+    fn recompute_matched_pairs(&self) -> f64 {
+        (0..self.matched_pairs.len())
+            .map(|pid| self.matched_pair_term_cost(pid))
+            .sum()
+    }
+
+    pub fn pair_cost(&self) -> f64 {
+        self.pair_cost
+    }
+
+    pub fn set_front_zones(&mut self, zones: Vec<(usize, Rect, Vec<usize>, f64)>, blockers: Vec<bool>) {
+        let n = self.parts.len();
+        self.is_front_blocker = vec![false; n];
+        for (i, &b) in blockers.iter().take(n).enumerate() {
+            self.is_front_blocker[i] = b;
+        }
+        self.front_zones.clear();
+        self.front_groups.clear();
+        self.ic_front_group = vec![None; n];
+        let mut by_ic: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+        for (ic_part, local_rect, mut exempt_parts, weight) in zones {
+            if ic_part >= n || !weight.is_finite() || weight <= 0.0 {
+                continue;
+            }
+            exempt_parts.sort_unstable();
+            exempt_parts.dedup();
+            let ic = &self.parts[ic_part];
+            let world_rect = placed_rect(&local_rect, ic.x, ic.y, ic.r);
+            let zid = self.front_zones.len();
+            self.front_zones.push(FrontZone {
+                ic_part,
+                side: ic.side,
+                local_rect,
+                world_rect,
+                exempt_parts,
+                weight,
+            });
+            by_ic.entry(ic_part).or_default().push(zid);
+        }
+        for (ic_part, zone_indices) in by_ic {
+            let gid = self.front_groups.len();
+            let side = self.parts[ic_part].side;
+            let world_bbox = self.compute_front_group_bbox(&zone_indices);
+            self.front_groups.push(IcFrontGroup {
+                ic_part,
+                side,
+                world_bbox,
+                zone_indices,
+            });
+            self.ic_front_group[ic_part] = Some(gid);
+        }
+        self.recompute_fronts();
+    }
+
+    fn compute_front_group_bbox(&self, zone_indices: &[usize]) -> Rect {
+        let mut bbox = Rect {
+            x0: f64::INFINITY,
+            y0: f64::INFINITY,
+            x1: f64::NEG_INFINITY,
+            y1: f64::NEG_INFINITY,
+        };
+        for &zid in zone_indices {
+            let r = &self.front_zones[zid].world_rect;
+            bbox.x0 = bbox.x0.min(r.x0);
+            bbox.y0 = bbox.y0.min(r.y0);
+            bbox.x1 = bbox.x1.max(r.x1);
+            bbox.y1 = bbox.y1.max(r.y1);
+        }
+        bbox
+    }
+
+    #[inline]
+    fn front_blocker_cost_for_part(&self, part_idx: usize, part_rect: &Rect) -> f64 {
+        if !self.is_front_blocker[part_idx] || !self.placed[part_idx] || self.front_groups.is_empty() {
+            return 0.0;
+        }
+        let side = self.parts[part_idx].side;
+        let mut pen = 0.0;
+        for grp in &self.front_groups {
+            if grp.side != side || grp.ic_part == part_idx || part_rect.overlap(&grp.world_bbox) <= 1e-9 {
+                continue;
+            }
+            for &zid in &grp.zone_indices {
+                let fz = &self.front_zones[zid];
+                let ov = part_rect.overlap(&fz.world_rect);
+                if ov > 1e-9 && fz.exempt_parts.binary_search(&part_idx).is_err() {
+                    pen += fz.weight * ov;
+                }
+            }
+        }
+        pen
+    }
+
+    fn front_group_cost(&mut self, gid: usize) -> f64 {
+        let ic_part = self.front_groups[gid].ic_part;
+        let side = self.front_groups[gid].side;
+        let world_bbox = self.front_groups[gid].world_bbox;
+        let mut cand = std::mem::take(&mut self.scratch);
+        self.index.candidates(side, &world_bbox, &mut cand);
+        cand.sort_unstable();
+        cand.dedup();
+        let mut pen = 0.0;
+        for &j_u32 in &cand {
+            let j = j_u32 as usize;
+            if j == ic_part || !self.placed[j] || !self.is_front_blocker[j] || self.parts[j].side != side {
+                continue;
+            }
+            let pj = &self.parts[j];
+            let rj = placed_rect(&pj.local, pj.x, pj.y, pj.r);
+            for &zid in &self.front_groups[gid].zone_indices {
+                let fz = &self.front_zones[zid];
+                let ov = rj.overlap(&fz.world_rect);
+                if ov > 1e-9 && fz.exempt_parts.binary_search(&j).is_err() {
+                    pen += fz.weight * ov;
+                }
+            }
+        }
+        self.scratch = cand;
+        pen
+    }
+
+    fn refresh_ic_front_group_rects(&mut self, gid: usize) {
+        let ic_part = self.front_groups[gid].ic_part;
+        let (ix, iy, ir) = (self.parts[ic_part].x, self.parts[ic_part].y, self.parts[ic_part].r);
+        let zids = self.front_groups[gid].zone_indices.clone();
+        for &zid in &zids {
+            self.front_zones[zid].world_rect = placed_rect(&self.front_zones[zid].local_rect, ix, iy, ir);
+        }
+        self.front_groups[gid].world_bbox = self.compute_front_group_bbox(&zids);
+    }
+
+    fn recompute_fronts(&mut self) {
+        if self.front_groups.is_empty() {
+            self.front_cost = 0.0;
+            return;
+        }
+        for gid in 0..self.front_groups.len() {
+            self.refresh_ic_front_group_rects(gid);
+        }
+        let mut total = 0.0;
+        for gid in 0..self.front_groups.len() {
+            total += self.front_group_cost(gid);
+        }
+        self.front_cost = total;
+    }
+
+    pub fn front_cost(&self) -> f64 {
+        self.front_cost
+    }
+
+    pub fn set_via_gap_terms(&mut self, terms: Vec<(usize, usize, usize, f64, f64, f64)>) {
+        let n = self.parts.len();
+        self.via_gap_terms.clear();
+        self.part_via_gap = vec![None; n];
+        for (part, gnd_pin, sig_pin, via_radius, probe_offset, weight) in terms {
+            if part >= n
+                || gnd_pin >= self.pins.len()
+                || sig_pin >= self.pins.len()
+                || self.part_via_gap[part].is_some()
+                || !weight.is_finite()
+                || weight <= 0.0
+            {
+                continue;
+            }
+            let tid = self.via_gap_terms.len();
+            self.via_gap_terms.push(ViaGapTerm {
+                part,
+                gnd_pin,
+                sig_pin,
+                via_radius: via_radius.max(0.15),
+                probe_offset: probe_offset.max(0.25),
+                weight,
+                probe_rect: Rect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 },
+                cached_cost: 0.0,
+            });
+            self.part_via_gap[part] = Some(tid);
+        }
+        self.recompute_via_gaps();
+    }
+
+    #[inline]
+    fn compute_via_probe_rect(&self, tid: usize) -> Rect {
+        let t = &self.via_gap_terms[tid];
+        let (gx, gy) = self.pin_xy(t.gnd_pin);
+        let (sx, sy) = self.pin_xy(t.sig_pin);
+        let vx = gx - sx;
+        let vy = gy - sy;
+        let vlen = vx.hypot(vy);
+        let (ux, uy) = if vlen > 1e-6 {
+            (vx / vlen, vy / vlen)
+        } else {
+            (1.0, 0.0)
+        };
+        let cx = gx + ux * t.probe_offset;
+        let cy = gy + uy * t.probe_offset;
+        let r = t.via_radius;
+        Rect {
+            x0: cx - r,
+            y0: cy - r,
+            x1: cx + r,
+            y1: cy + r,
+        }
+    }
+
+    fn eval_via_gap_term(&mut self, tid: usize) -> f64 {
+        let part = self.via_gap_terms[tid].part;
+        if !self.placed[part] {
+            return 0.0;
+        }
+        let probe = self.via_gap_terms[tid].probe_rect;
+        let weight = self.via_gap_terms[tid].weight;
+        if !self.outline.contains_rect(&probe) {
+            return weight;
+        }
+        let side = self.parts[part].side;
+        if self.hits_side_obstacle(side, &probe) || self.hits_opp_side_obstacle(1 - side, &probe) {
+            return weight;
+        }
+        let mut cand = std::mem::take(&mut self.scratch);
+        self.index.candidates(side, &probe, &mut cand);
+        self.index.candidates_append(1 - side, &probe, &mut cand);
+        let mut blocked = false;
+        for &j_u32 in &cand {
+            let j = j_u32 as usize;
+            if j == part || !self.placed[j] {
+                continue;
+            }
+            let pj = &self.parts[j];
+            let rj = placed_rect(&pj.local, pj.x, pj.y, pj.r);
+            if pj.side == side {
+                if probe.overlap(&rj) > 1e-9 {
+                    blocked = true;
+                    break;
+                }
+            } else if let Some(opp) = pj.opp_local {
+                let ro = placed_rect(&opp, pj.x, pj.y, pj.r);
+                if probe.overlap(&ro) > 1e-9 {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        self.scratch = cand;
+        if blocked { weight } else { 0.0 }
+    }
+
+    fn recompute_via_gaps(&mut self) {
+        if self.via_gap_terms.is_empty() {
+            self.via_gap_cost = 0.0;
+            return;
+        }
+        let mut total = 0.0;
+        for tid in 0..self.via_gap_terms.len() {
+            self.via_gap_terms[tid].probe_rect = self.compute_via_probe_rect(tid);
+            let c = self.eval_via_gap_term(tid);
+            self.via_gap_terms[tid].cached_cost = c;
+            total += c;
+        }
+        self.via_gap_cost = total;
+    }
+
+    pub fn via_gap_cost(&self) -> f64 {
+        self.via_gap_cost
     }
 
     pub fn set_repulsions(&mut self, repulsions: Vec<(usize, usize, f64, f64)>) {
@@ -831,6 +1497,11 @@ impl Problem {
             + self.w_cross * self.crossings as f64
             + self.repulsion_cost
             + self.reg_cost
+            + self.polarity_cost
+            + self.chain_cost
+            + self.pair_cost
+            + self.front_cost
+            + self.via_gap_cost
     }
 
     // ------------------------------------------------------------- legality
@@ -855,12 +1526,17 @@ impl Problem {
             }
             if self.parts[i].sub_rects.is_empty() {
                 let obs_box = placed_rect(&self.parts[i].obstacle_local, x, y, r);
-                if self.hits_side_obstacle(self.parts[i].side, &obs_box) {
+                if self.hits_side_obstacle(self.parts[i].side, &obs_box)
+                    || self.hits_height_zone(i, self.parts[i].side, &obs_box)
+                {
                     return false;
                 }
             } else {
                 for sr in &self.parts[i].sub_rects {
-                    if self.hits_side_obstacle(self.parts[i].side, &placed_rect(sr, x, y, r)) {
+                    let srb = placed_rect(sr, x, y, r);
+                    if self.hits_side_obstacle(self.parts[i].side, &srb)
+                        || self.hits_height_zone(i, self.parts[i].side, &srb)
+                    {
                         return false;
                     }
                 }
@@ -913,7 +1589,9 @@ impl Problem {
                     return None;
                 }
                 let obs_box = placed_rect(&self.parts[i].obstacle_local, x, y, r);
-                if self.hits_side_obstacle(self.parts[i].side, &obs_box) {
+                if self.hits_side_obstacle(self.parts[i].side, &obs_box)
+                    || self.hits_height_zone(i, self.parts[i].side, &obs_box)
+                {
                     return None;
                 }
             } else {
@@ -925,7 +1603,10 @@ impl Problem {
                     }
                 }
                 for sr in &self.parts[i].sub_rects {
-                    if self.hits_side_obstacle(self.parts[i].side, &placed_rect(sr, x, y, r)) {
+                    let srb = placed_rect(sr, x, y, r);
+                    if self.hits_side_obstacle(self.parts[i].side, &srb)
+                        || self.hits_height_zone(i, self.parts[i].side, &srb)
+                    {
                         return None;
                     }
                 }
@@ -1050,12 +1731,17 @@ impl Problem {
                 }
                 if self.parts[i].sub_rects.is_empty() {
                     let obs_box = placed_rect(&self.parts[i].obstacle_local, x, y, r);
-                    if self.hits_side_obstacle(self.parts[i].side, &obs_box) {
+                    if self.hits_side_obstacle(self.parts[i].side, &obs_box)
+                        || self.hits_height_zone(i, self.parts[i].side, &obs_box)
+                    {
                         return false;
                     }
                 } else {
                     for sr in &self.parts[i].sub_rects {
-                        if self.hits_side_obstacle(self.parts[i].side, &placed_rect(sr, x, y, r)) {
+                        let srb = placed_rect(sr, x, y, r);
+                        if self.hits_side_obstacle(self.parts[i].side, &srb)
+                            || self.hits_height_zone(i, self.parts[i].side, &srb)
+                        {
                             return false;
                         }
                     }
@@ -1141,7 +1827,49 @@ impl Problem {
         } else {
             self.part_repulsions[i].iter().map(|&ri| self.repulsion_term(ri)).sum()
         };
+        let pol_before: f64 = if self.part_polarities[i].is_empty() {
+            0.0
+        } else {
+            self.part_polarities[i].iter().map(|&tid| self.polarity_term_cost(tid)).sum()
+        };
+        let chain_before: f64 = if self.part_chains[i].is_empty() {
+            0.0
+        } else {
+            self.part_chains[i].iter().map(|&cid| self.chain_term_cost(cid)).sum()
+        };
+        let pair_before: f64 = if self.part_matched_pairs[i].is_empty() {
+            0.0
+        } else {
+            self.part_matched_pairs[i].iter().map(|&pid| self.matched_pair_term_cost(pid)).sum()
+        };
+        let old_body = placed_rect(&self.parts[i].local, old.0, old.1, old.2);
+        let new_body = placed_rect(&self.parts[i].local, x, y, r);
+        let old_opp = self.parts[i].opp_local.map(|o| placed_rect(&o, old.0, old.1, old.2));
+        let new_opp = self.parts[i].opp_local.map(|o| placed_rect(&o, x, y, r));
+        let mut front_before = self.front_blocker_cost_for_part(i, &old_body);
+        if let Some(gid) = self.ic_front_group[i] {
+            front_before += self.front_group_cost(gid);
+        }
+        let own_vg = self.part_via_gap[i];
+        let mut vg_old: Vec<(usize, f64)> = Vec::new();
+        if !self.via_gap_terms.is_empty() {
+            for tid in 0..self.via_gap_terms.len() {
+                if Some(tid) == own_vg {
+                    vg_old.push((tid, self.via_gap_terms[tid].cached_cost));
+                    continue;
+                }
+                let pr = &self.via_gap_terms[tid].probe_rect;
+                let hits = pr.overlap(&old_body) > 1e-9
+                    || pr.overlap(&new_body) > 1e-9
+                    || old_opp.is_some_and(|o| pr.overlap(&o) > 1e-9)
+                    || new_opp.is_some_and(|o| pr.overlap(&o) > 1e-9);
+                if hits {
+                    vg_old.push((tid, self.via_gap_terms[tid].cached_cost));
+                }
+            }
+        }
         let reg_g = if self.w_reg > 0.0 { self.reg_groups[i] as usize } else { 0 };
+        let reg_ax_counted = reg_g > 0 && !self.reg_axis_exempt[i];
         let reg_before = if reg_g > 0 {
             self.group_align_penalty(reg_g) + self.axis_penalty()
         } else {
@@ -1159,11 +1887,13 @@ impl Problem {
             self.index_insert_part(i, &new_rect);
         }
         let reg_delta = if reg_g > 0 {
-            let old_ax = (old.2 & 1) as usize;
-            let new_ax = (r & 1) as usize;
-            if old_ax != new_ax {
-                self.reg_axis_counts[old_ax] = self.reg_axis_counts[old_ax].saturating_sub(1);
-                self.reg_axis_counts[new_ax] += 1;
+            if reg_ax_counted {
+                let old_ax = (old.2 & 1) as usize;
+                let new_ax = (r & 1) as usize;
+                if old_ax != new_ax {
+                    self.reg_axis_counts[old_ax] = self.reg_axis_counts[old_ax].saturating_sub(1);
+                    self.reg_axis_counts[new_ax] += 1;
+                }
             }
             let reg_after = self.group_align_penalty(reg_g) + self.axis_penalty();
             let d = self.w_reg * (reg_after - reg_before);
@@ -1180,6 +1910,53 @@ impl Problem {
             self.repulsion_cost += d;
             d
         };
+        let polarity_delta = if self.part_polarities[i].is_empty() {
+            0.0
+        } else {
+            let pol_after: f64 = self.part_polarities[i].iter().map(|&tid| self.polarity_term_cost(tid)).sum();
+            let d = pol_after - pol_before;
+            self.polarity_cost += d;
+            d
+        };
+        let chain_delta = if self.part_chains[i].is_empty() {
+            0.0
+        } else {
+            let chain_after: f64 = self.part_chains[i].iter().map(|&cid| self.chain_term_cost(cid)).sum();
+            let d = chain_after - chain_before;
+            self.chain_cost += d;
+            d
+        };
+        let pair_delta = if self.part_matched_pairs[i].is_empty() {
+            0.0
+        } else {
+            let pair_after: f64 = self.part_matched_pairs[i].iter().map(|&pid| self.matched_pair_term_cost(pid)).sum();
+            let d = pair_after - pair_before;
+            self.pair_cost += d;
+            d
+        };
+        if let Some(gid) = self.ic_front_group[i] {
+            self.refresh_ic_front_group_rects(gid);
+        }
+        let mut front_after = self.front_blocker_cost_for_part(i, &new_body);
+        if let Some(gid) = self.ic_front_group[i] {
+            front_after += self.front_group_cost(gid);
+        }
+        let front_delta = front_after - front_before;
+        self.front_cost += front_delta;
+        let old_vg_probe = if let Some(tid) = own_vg {
+            let prev = self.via_gap_terms[tid].probe_rect;
+            self.via_gap_terms[tid].probe_rect = self.compute_via_probe_rect(tid);
+            Some((tid, prev))
+        } else {
+            None
+        };
+        let mut vg_delta = 0.0;
+        for &(tid, prev_c) in &vg_old {
+            let new_c = self.eval_via_gap_term(tid);
+            self.via_gap_terms[tid].cached_cost = new_c;
+            vg_delta += new_c - prev_c;
+        }
+        self.via_gap_cost += vg_delta;
         let n_nets = self.part_nets[i].len();
         let mut net_old = Vec::with_capacity(n_nets);
         for idx in 0..n_nets {
@@ -1226,6 +2003,13 @@ impl Problem {
             cross_delta,
             rep_delta,
             reg_delta,
+            polarity_delta,
+            chain_delta,
+            pair_delta,
+            front_delta,
+            vg_delta,
+            vg_old,
+            old_vg_probe,
         }
     }
 
@@ -1244,12 +2028,28 @@ impl Problem {
             self.index_insert_part(i, &r);
         }
         self.repulsion_cost -= u.rep_delta;
+        self.polarity_cost -= u.polarity_delta;
+        self.chain_cost -= u.chain_delta;
+        self.pair_cost -= u.pair_delta;
+        if let Some(gid) = self.ic_front_group[i] {
+            self.refresh_ic_front_group_rects(gid);
+        }
+        self.front_cost -= u.front_delta;
+        if let Some((tid, old_pr)) = u.old_vg_probe {
+            self.via_gap_terms[tid].probe_rect = old_pr;
+        }
+        for (tid, prev_c) in u.vg_old {
+            self.via_gap_terms[tid].cached_cost = prev_c;
+        }
+        self.via_gap_cost -= u.vg_delta;
         if self.w_reg > 0.0 && self.reg_groups[i] > 0 {
-            let cur_ax = (cur_r & 1) as usize;
-            let old_ax = (u.old.2 & 1) as usize;
-            if cur_ax != old_ax {
-                self.reg_axis_counts[cur_ax] = self.reg_axis_counts[cur_ax].saturating_sub(1);
-                self.reg_axis_counts[old_ax] += 1;
+            if !self.reg_axis_exempt[i] {
+                let cur_ax = (cur_r & 1) as usize;
+                let old_ax = (u.old.2 & 1) as usize;
+                if cur_ax != old_ax {
+                    self.reg_axis_counts[cur_ax] = self.reg_axis_counts[cur_ax].saturating_sub(1);
+                    self.reg_axis_counts[old_ax] += 1;
+                }
             }
             self.reg_cost -= u.reg_delta;
         }
@@ -1296,6 +2096,13 @@ pub struct Undo {
     cross_delta: isize,
     rep_delta: f64,
     reg_delta: f64,
+    polarity_delta: f64,
+    chain_delta: f64,
+    pair_delta: f64,
+    front_delta: f64,
+    vg_delta: f64,
+    vg_old: Vec<(usize, f64)>,
+    old_vg_probe: Option<(usize, Rect)>,
 }
 
 #[inline]
@@ -1612,5 +2419,135 @@ mod tests {
         p.set_side_obstacles(vec![(Rect { x0: 14.0, y0: 2.0, x1: 18.0, y1: 6.0 }, 3)]);
         assert!(!p.can_place_at(0, 16.0, 4.0, 0, None));
         assert!(p.can_place_at(2, 16.0, 4.0, 0, None));
+    }
+
+    #[test]
+    fn phase1a_precision_terms_incremental_matches_full_and_undo() {
+        // Part 0: IC at (10, 10) with pin 0 at right edge (+1.0, 0.0)
+        // Part 1: Decap at (13, 10) with sig_pin=1 (-0.5,0) and gnd_pin=2 (+0.5,0)
+        // Part 2: Intruder passive at (12, 10) blocking IC right front corridor
+        // Part 3 & 4: Matched pair + chain endpoints
+        let parts = vec![
+            part(10.0, 10.0),
+            part(14.0, 10.0),
+            part(11.8, 10.0),
+            part(5.0, 5.0),
+            part(15.0, 15.0),
+        ];
+        let pins = vec![
+            Pin { part: 0, lx: 1.0, ly: 0.0 },   // 0: IC right edge pin
+            Pin { part: 1, lx: -0.5, ly: 0.0 },  // 1: decap sig
+            Pin { part: 1, lx: 0.5, ly: 0.0 },   // 2: decap gnd
+            Pin { part: 2, lx: -0.5, ly: 0.0 },  // 3: intruder
+            Pin { part: 3, lx: 0.5, ly: 0.0 },   // 4: pair A
+            Pin { part: 4, lx: -0.5, ly: 0.0 },  // 5: pair B
+        ];
+        let mut p = Problem::new(parts, pins, vec![], square(), 0.05, 1.0, 2.0);
+        p.set_regularity(vec![0, 1, 1, 1, 1], 2.0);
+        p.set_polarity_terms(vec![PolarityTerm {
+            part: 1,
+            sig_pin: 1,
+            gnd_pin: 2,
+            targets: vec![(0, 1.0, 0.0)],
+            weight: 6.0,
+        }]);
+        p.set_chain_terms(vec![ChainTerm {
+            parts: vec![3, 0, 4],
+            hop_pins: vec![],
+            weight: 2.5,
+            rf_inline: true,
+        }]);
+        p.set_matched_pairs(vec![MatchedPairTerm {
+            part_a: 3,
+            part_b: 4,
+            anchor: Some(0),
+            weight: 3.0,
+            max_sep_mm: 5.0,
+        }]);
+        p.set_front_zones(
+            vec![(0, Rect { x0: 1.0, y0: -0.4, x1: 3.0, y1: 0.4 }, vec![1], 5.0)],
+            vec![false, true, true, true, true],
+        );
+        p.set_via_gap_terms(vec![(1, 2, 1, 0.35, 0.75, 4.0)]);
+
+        // Polarity-exempt part 1 should NOT contribute to global reg_axis_counts.
+        assert!(p.reg_axis_exempt[1]);
+        assert!(p.reg_axis_exempt[3]);
+        assert!(p.reg_axis_exempt[4]);
+        // Intruder part 2 overlaps IC front zone while exempt part 1 does not.
+        assert!(p.front_cost() > 0.0);
+        // Backwards decap rotation (r=2) strictly increases polarity_cost.
+        let pol_good = p.polarity_cost();
+        let u_flip = p.apply_pose(1, 14.0, 10.0, 2);
+        assert!(p.polarity_cost() > pol_good + 5.0);
+        p.undo(u_flip);
+        assert!((p.polarity_cost() - pol_good).abs() < 1e-12);
+
+        // Move every part (both passives AND IC 0!) and assert exact parity with rebuild() + exact undo().
+        let moves = [
+            (1, 15.5, 10.0, 2u8),  // decap flipped + moved near via obstacle / edge
+            (2, 15.2, 10.0, 1u8),  // intruder leaves front zone and blocks part 1's GND via probe
+            (0, 9.0, 11.0, 1u8),   // IC moves & rotates (rotates front zones & polarity target normal!)
+            (3, 6.0, 7.0, 1u8),    // pair A + chain endpoint
+            (4, 14.0, 12.0, 3u8),  // pair B + chain endpoint
+        ];
+        for (idx, nx, ny, nr) in moves {
+            let snap = (
+                p.cost(),
+                p.polarity_cost(),
+                p.chain_cost(),
+                p.pair_cost(),
+                p.front_cost(),
+                p.via_gap_cost(),
+                p.regularity_cost(),
+            );
+            let u = p.apply_pose(idx, nx, ny, nr);
+            let inc = (
+                p.cost(),
+                p.polarity_cost(),
+                p.chain_cost(),
+                p.pair_cost(),
+                p.front_cost(),
+                p.via_gap_cost(),
+                p.regularity_cost(),
+            );
+            let mut full = p.clone();
+            full.rebuild();
+            assert!((inc.0 - full.cost()).abs() < 1e-9, "total mismatch on part {idx}: {inc:?} vs {}", full.cost());
+            assert!((inc.1 - full.polarity_cost()).abs() < 1e-9, "polarity mismatch on part {idx}");
+            assert!((inc.2 - full.chain_cost()).abs() < 1e-9, "chain mismatch on part {idx}");
+            assert!((inc.3 - full.pair_cost()).abs() < 1e-9, "pair mismatch on part {idx}");
+            assert!((inc.4 - full.front_cost()).abs() < 1e-9, "front mismatch on part {idx}");
+            assert!((inc.5 - full.via_gap_cost()).abs() < 1e-9, "via_gap mismatch on part {idx}");
+            assert!((inc.6 - full.regularity_cost()).abs() < 1e-9, "reg mismatch on part {idx}");
+            p.undo(u);
+            assert!((p.cost() - snap.0).abs() < 1e-9, "undo total mismatch on part {idx}");
+            assert!((p.polarity_cost() - snap.1).abs() < 1e-9);
+            assert!((p.chain_cost() - snap.2).abs() < 1e-9);
+            assert!((p.pair_cost() - snap.3).abs() < 1e-9);
+            assert!((p.front_cost() - snap.4).abs() < 1e-9);
+            assert!((p.via_gap_cost() - snap.5).abs() < 1e-9);
+            assert!((p.regularity_cost() - snap.6).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn height_zones_block_tall_parts_only() {
+        let mut p = Problem::new(
+            vec![part(5.0, 5.0), part(15.0, 5.0)],
+            vec![],
+            vec![],
+            square(),
+            0.02,
+            1.0,
+            2.0,
+        );
+        p.set_height_zones(
+            vec![8.0, 0.5],
+            vec![(Rect { x0: 0.0, y0: 0.0, x1: 9.0, y1: 9.0 }, 0, 2.0)],
+        );
+        assert!(!p.can_place_at(0, 5.0, 5.0, 0, None), "8mm tall part must be blocked in 2mm ceiling zone");
+        assert!(p.can_place_at(0, 15.0, 15.0, 0, None), "8mm tall part allowed outside ceiling zone");
+        assert!(p.can_place_at(1, 5.0, 5.0, 0, Some(0)), "0.5mm short part allowed inside 2mm ceiling zone");
     }
 }

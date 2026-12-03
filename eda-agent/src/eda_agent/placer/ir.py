@@ -33,7 +33,7 @@ ROLE_PLANE_SHARE = 0.80  # ... and that net must hold >= 80 % of the layer's cou
 ROLE_SIGNAL_TRACK_MM = 5.0  # ... and the input may route at most this much of other nets on it (else: mixed)
 CAPACITY_WARN = 0.70  # courtyard area / usable area of a side above this is reported
 
-GROUND_HINTS = ("GND", "VSS", "AGND", "DGND", "PGND", "GNDA", "GNDD", "EARTH", "0V")
+GROUND_HINTS = ("GND", "VSS", "AGND", "DGND", "PGND", "GNDA", "GNDD", "GNDB", "GNDISO", "EARTH", "0V")
 
 
 @dataclass
@@ -504,7 +504,17 @@ def is_ground_net(name: str | None) -> bool:
     if not name:
         return False
     upper = name.upper().lstrip("/")
-    return any(upper == h or upper.startswith(h + "_") or upper.endswith("_" + h) for h in GROUND_HINTS)
+    tail = upper.rsplit("/", 1)[-1]
+    for token in (upper, tail):
+        if any(token == h or token.startswith(h + "_") or token.endswith("_" + h) for h in GROUND_HINTS):
+            return True
+        # Match numbered/isolated ground domains like GND1, GND2, AGND1, PGND2, VSS1, ISO_GND2
+        for base in ("GND", "AGND", "DGND", "PGND", "VSS"):
+            if token.startswith(base) and len(token) > len(base) and token[len(base):].isdigit():
+                return True
+            if token.endswith(base) and len(token) > len(base) and token[-(len(base) + 1)] in ("_", "-"):
+                return True
+    return False
 
 
 def _is_return_net(name: str | None) -> bool:

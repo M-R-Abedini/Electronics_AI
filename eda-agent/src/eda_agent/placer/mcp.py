@@ -289,7 +289,7 @@ class PlacerService:
               "Takes 1 to 10 minutes. Never modifies the input board."),
              {"board_path": _STRING,
               "side_policy": {"type": "string",
-                              "enum": ["expert", "top_only", "level2_passives_back", "level3_two_sided"]},
+                              "enum": ["expert", "top_only", "level2_passives_back", "level3_two_sided", "auto_bga_backside"]},
               "seed": {"type": "integer", "minimum": 0, "default": 0}, "route": {"type": "boolean", "default": True},
               "s6a": {"type": "boolean", "default": True},
               "silkscreen_policy": {"type": "string",
@@ -351,10 +351,12 @@ class PlacerService:
               "include_images": {"type": "boolean", "default": False}}, ["runs"], True),
             ("diagnose",
              ("Review a placement or route-check run with localized findings, numeric evidence, suggested actions, "
-              "and PNG crops. Reads existing artifacts only. Supports filtering by kinds and pagination via offset."),
+              "and PNG crops. Reads existing artifacts only. Supports filtering by kinds, pagination via offset, "
+              "and priority-based blocker attribution + local escape witness via conflicts=true."),
              {"run": _STRING, "limit": {"type": "integer", "minimum": 1, "maximum": 24},
               "kinds": {"type": "array", "items": _STRING},
               "offset": {"type": "integer", "minimum": 0, "default": 0},
+              "conflicts": {"type": "boolean", "default": False},
               "include_images": {"type": "boolean", "default": True}}, ["run"], True),
             ("refine",
              ("Experimentally test one local placement proposal ('change') or an atomic multi-part batch ('changes', "
@@ -808,10 +810,11 @@ class PlacerService:
         include_images: bool = True,
         kinds: list[str] | None = None,
         offset: int = 0,
+        conflicts: bool = False,
     ) -> dict[str, Any] | types.CallToolResult:
         from .diagnose import diagnose
 
-        value, boards = diagnose(run, limit, kinds=kinds, offset=offset)
+        value, boards = diagnose(run, limit, kinds=kinds, offset=offset, conflicts=conflicts)
         if not include_images:
             return value
         images = []

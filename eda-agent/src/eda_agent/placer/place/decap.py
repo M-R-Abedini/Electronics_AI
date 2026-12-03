@@ -970,6 +970,108 @@ def align_passives(board: Board, intent: dict | None, fixed: set[str], *,
         sig_refs = {fp.ref for fp in result.footprints
                     if any(p.net and p.net in tracker.edges_by_net for p in fp.pads)}
 
+        # Phase 1A Hard Non-Regression Guards for align_passives:
+        # Never flip pad polarity backwards, break matched_pairs axis parity, backtrack chains,
+        # or newly block an IC signal pin's fanout corridor during cosmetic passive alignment.
+        from ..eval.senior_scorecard import audit_pad_polarity
+        from ..ir import is_ground_net as _is_gnd
+
+        _by_ref_res = {f.ref: f for f in result.footprints}
+        _ic_pads_by_net: dict[str, list[tuple[float, float]]] = {}
+        for _fp in result.footprints:
+            if len(_fp.pads) >= 8 and _fp.prefix not in ("J", "P", "H", "MH", "TP", "CN", "CON"):
+                for _p in _fp.pads:
+                    if _p.net and not _is_gnd(_p.net):
+                        _ic_pads_by_net.setdefault(_p.net, []).append(_fp.pad_world(_p))
+
+        _parts_meta_ap = (intent or {}).get("parts") or {}
+        _polarity_specs: dict[str, tuple[object, object, list[tuple[float, float]]]] = {}
+        for _fp in result.footprints:
+            if len(_fp.pads) != 2 or _passive_prefix(_fp.ref) not in ("C", "R", "L", "FB", "D"):
+                continue
+            _gp = [p for p in _fp.pads if p.net and _is_gnd(p.net)]
+            _sp = [p for p in _fp.pads if p.net and not _is_gnd(p.net)]
+            if len(_gp) != 1 or len(_sp) != 1:
+                continue
+            _tref = ((_parts_meta_ap.get(_fp.ref) or {}).get("target") or {}).get("value", {}).get("ref")
+            _cands = (
+                [_by_ref_res[_tref].pad_world(p) for p in _by_ref_res[_tref].pads if p.net == _sp[0].net]
+                if (_tref and _tref in _by_ref_res) else []
+            ) or _ic_pads_by_net.get(_sp[0].net, [])
+            if _cands:
+                _polarity_specs[_fp.ref] = (_sp[0], _gp[0], _cands)
+
+        def _is_backwards(fp_item) -> bool:
+            spec = _polarity_specs.get(fp_item.ref)
+            if spec is None:
+                return False
+            sp, gp, cands = spec
+            txy = min(cands, key=lambda q: math.dist((fp_item.x, fp_item.y), q))
+            d_sig = math.dist(fp_item.pad_world(sp), txy)
+            d_gnd = math.dist(fp_item.pad_world(gp), txy)
+            return min(d_sig, d_gnd) <= 10.0 and (d_gnd + 0.05 < d_sig)
+
+        _base_backwards = {r for r in _polarity_specs if _is_backwards(_by_ref_res[r])}
+
+        _matched_pair_list: list[tuple[str, str]] = []
+        for _mp in (intent or {}).get("matched_pairs", []):
+            _mv = _mp.get("value") or {}
+            if _mv.get("ref_a") in _by_ref_res and _mv.get("ref_b") in _by_ref_res:
+                _matched_pair_list.append((_mv["ref_a"], _mv["ref_b"]))
+        _pair_partners: dict[str, list[str]] = defaultdict(list)
+        for _ra, _rb in _matched_pair_list:
+            _pair_partners[_ra].append(_rb)
+            _pair_partners[_rb].append(_ra)
+        _base_pair_axis_ok = {
+            (ra, rb): (round(_by_ref_res[ra].rotation) % 180 == round(_by_ref_res[rb].rotation) % 180)
+            for ra, rb in _matched_pair_list
+        }
+
+        _chain_lists: list[list[str]] = [
+            [r for r in (c.get("value") or {}).get("refs", ()) if r in _by_ref_res]
+            for c in (intent or {}).get("chains", [])
+        ]
+        _chain_lists = [ch for ch in _chain_lists if len(ch) >= 3]
+        _part_chains_ap: dict[str, list[int]] = defaultdict(list)
+        for _ci, _ch in enumerate(_chain_lists):
+            for _r in _ch:
+                _part_chains_ap[_r].append(_ci)
+
+        def _chain_backtrack(ch_refs: list[str]) -> float:
+            ax, ay = _by_ref_res[ch_refs[0]].x, _by_ref_res[ch_refs[0]].y
+            bx, by = _by_ref_res[ch_refs[-1]].x, _by_ref_res[ch_refs[-1]].y
+            span = math.hypot(bx - ax, by - ay)
+            if span <= 1e-3:
+                return 0.0
+            ux, uy = (bx - ax) / span, (by - ay) / span
+            prev, bt = 0.0, 0.0
+            for r in ch_refs[1:]:
+                p_fp = _by_ref_res[r]
+                proj = (p_fp.x - ax) * ux + (p_fp.y - ay) * uy
+                if proj < prev:
+                    bt += prev - proj
+                prev = proj
+            return bt
+
+        _base_chain_bt = [_chain_backtrack(ch) for ch in _chain_lists]
+        _axis_exempt_refs = set(_polarity_specs) | set(_pair_partners) | set(_part_chains_ap) | decap_refs
+        _init_pol_total = audit_pad_polarity(result, intent)["backwards_count"]
+
+        def _precision_guard_ok(moved_fps: tuple) -> bool:
+            for f in moved_fps:
+                if f.ref in _polarity_specs and f.ref not in _base_backwards and _is_backwards(f):
+                    return False
+                for partner in _pair_partners.get(f.ref, ()):
+                    pk = (f.ref, partner) if (f.ref, partner) in _base_pair_axis_ok else (partner, f.ref)
+                    if _base_pair_axis_ok.get(pk) and (
+                        round(f.rotation) % 180 != round(_by_ref_res[partner].rotation) % 180
+                    ):
+                        return False
+                for ci in _part_chains_ap.get(f.ref, ()):
+                    if _chain_backtrack(_chain_lists[ci]) > _base_chain_bt[ci] + 0.05:
+                        return False
+            return True
+
         def _mark_moved(ref: str) -> None:
             if ref not in moved_set:
                 moved.append(ref)
@@ -987,6 +1089,8 @@ def align_passives(board: Board, intent: dict | None, fixed: set[str], *,
         def _full_accept_ok(moved_fps: tuple, orig_boxes: list[tuple[float, float, float, float, str]]) -> tuple[bool, dict, dict]:
             nonlocal trials
             if trials >= max_trials or time.monotonic() >= deadline:
+                return False, cur_res, cur_all
+            if not _precision_guard_ok(moved_fps):
                 return False, cur_res, cur_all
             if any(f.ref in decap_refs for f in moved_fps):
                 ok_d, n_res, n_all = _decap_ok(result, intent, has_res, has_all, before_res, before_all)
@@ -1017,7 +1121,7 @@ def align_passives(board: Board, intent: dict | None, fixed: set[str], *,
                 continue
             ordered0 = sorted(grp, key=lambda f: f.ref)
             for a in ordered0:
-                if a.ref in fixed or a.locked or trials >= max_trials or time.monotonic() >= deadline:
+                if a.ref in fixed or a.locked or a.ref in _axis_exempt_refs or trials >= max_trials or time.monotonic() >= deadline:
                     continue
                 ox, oy, orot = a.x, a.y, a.rotation
                 orig_boxes = [(*box(a), a.side)]
@@ -1388,7 +1492,10 @@ def align_passives(board: Board, intent: dict | None, fixed: set[str], *,
             if not round_changed:
                 break
 
-        if moved and any(not f.fixed for f in legality.check(result, fixed=fixed)):
+        if moved and (
+            any(not f.fixed for f in legality.check(result, fixed=fixed))
+            or audit_pad_polarity(result, intent)["backwards_count"] > _init_pol_total
+        ):
             return board, {**report, "trials": trials, "moved": []}
         report.update(after=metrics.regularity(result), trials=trials, moved=moved)
         return (result if moved else board), report
