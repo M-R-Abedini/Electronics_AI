@@ -19,7 +19,7 @@ use std::time::Instant;
 use pyo3::prelude::*;
 
 use geom::{Outline, Rect};
-use problem::{Net, Part, Pin, Problem};
+use problem::{ChainTerm, DomainTerm, MatchedPairTerm, Net, Part, Pin, PolarityTerm, Problem};
 
 /// Half-perimeter wire length of each net, summed.
 ///
@@ -64,6 +64,13 @@ fn hpwl(xs: Vec<f64>, ys: Vec<f64>, nets: Vec<Vec<usize>>) -> PyResult<f64> {
 type PartRow = (f64, f64, f64, f64, u8, bool, bool, f64, f64, u8);
 type SubRectRow = (f64, f64, f64, f64);
 type SideObstacleRow = (f64, f64, f64, f64, u8);
+type PolarityRow = (usize, usize, usize, Vec<(usize, f64, f64)>, f64);
+type ChainRow = (Vec<usize>, Vec<(usize, usize)>, f64, bool);
+type MatchedPairRow = (usize, usize, Option<usize>, f64, f64);
+type FrontZoneRow = (usize, f64, f64, f64, f64, Vec<usize>, f64);
+type ViaGapRow = (usize, usize, usize, f64, f64, f64);
+type HeightZoneRow = (f64, f64, f64, f64, u8, f64);
+type DomainRow = (usize, Vec<Vec<(f64, f64)>>, Vec<usize>, bool, f64);
 
 /// A placement problem: parts (local courtyard box, side, fixed, rotatable, pose), pins, nets, outline.
 #[pyclass]
@@ -74,7 +81,7 @@ struct PlacementProblem {
 #[pymethods]
 impl PlacementProblem {
     #[new]
-    #[pyo3(signature = (parts, pins, nets, outers, holes, gap, w_hpwl, w_cross, affinities=None, sub_rects=None, cavity_eligible=None, clusters=None, repulsions=None, outline_locals=None, both_sides=None, side_obstacles=None, obstacle_locals=None, opp_locals=None, reg_groups=None, w_reg=0.0))]
+    #[pyo3(signature = (parts, pins, nets, outers, holes, gap, w_hpwl, w_cross, affinities=None, sub_rects=None, cavity_eligible=None, clusters=None, repulsions=None, outline_locals=None, both_sides=None, side_obstacles=None, obstacle_locals=None, opp_locals=None, reg_groups=None, w_reg=0.0, reg_axis_exempt=None, polarity_terms=None, chain_terms=None, matched_pairs=None, front_zones=None, front_blockers=None, via_gap_terms=None, part_heights=None, height_zones=None, domain_terms=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         parts: Vec<PartRow>,
@@ -97,6 +104,16 @@ impl PlacementProblem {
         opp_locals: Option<Vec<Option<SubRectRow>>>,
         reg_groups: Option<Vec<u16>>,
         w_reg: f64,
+        reg_axis_exempt: Option<Vec<bool>>,
+        polarity_terms: Option<Vec<PolarityRow>>,
+        chain_terms: Option<Vec<ChainRow>>,
+        matched_pairs: Option<Vec<MatchedPairRow>>,
+        front_zones: Option<Vec<FrontZoneRow>>,
+        front_blockers: Option<Vec<bool>>,
+        via_gap_terms: Option<Vec<ViaGapRow>>,
+        part_heights: Option<Vec<f64>>,
+        height_zones: Option<Vec<HeightZoneRow>>,
+        domain_terms: Option<Vec<DomainRow>>,
     ) -> PyResult<Self> {
         let n = parts.len();
         if let Some(bad) = pins.iter().find(|p| p.0 >= n) {
@@ -239,6 +256,83 @@ impl PlacementProblem {
         if let Some(rg) = reg_groups {
             inner.set_regularity(rg, w_reg);
         }
+        if let Some(exempt) = reg_axis_exempt {
+            inner.set_reg_axis_exempt(exempt);
+        }
+        if let Some(pts) = polarity_terms {
+            inner.set_polarity_terms(
+                pts.into_iter()
+                    .map(|(part, sig_pin, gnd_pin, targets, weight)| PolarityTerm {
+                        part,
+                        sig_pin,
+                        gnd_pin,
+                        targets,
+                        weight,
+                    })
+                    .collect(),
+            );
+        }
+        if let Some(chs) = chain_terms {
+            inner.set_chain_terms(
+                chs.into_iter()
+                    .map(|(parts, hop_pins, weight, rf_inline)| ChainTerm {
+                        parts,
+                        hop_pins,
+                        weight,
+                        rf_inline,
+                    })
+                    .collect(),
+            );
+        }
+        if let Some(mps) = matched_pairs {
+            inner.set_matched_pairs(
+                mps.into_iter()
+                    .map(|(part_a, part_b, anchor, weight, max_sep_mm)| MatchedPairTerm {
+                        part_a,
+                        part_b,
+                        anchor,
+                        weight,
+                        max_sep_mm,
+                    })
+                    .collect(),
+            );
+        }
+        if let Some(fzs) = front_zones {
+            let blockers = front_blockers.unwrap_or_default();
+            inner.set_front_zones(
+                fzs.into_iter()
+                    .map(|(ic_part, x0, y0, x1, y1, exempt, weight)| {
+                        (ic_part, Rect { x0, y0, x1, y1 }, exempt, weight)
+                    })
+                    .collect(),
+                blockers,
+            );
+        }
+        if let Some(vgs) = via_gap_terms {
+            inner.set_via_gap_terms(vgs);
+        }
+        if let Some(hzs) = height_zones {
+            let phs = part_heights.unwrap_or_default();
+            inner.set_height_zones(
+                phs,
+                hzs.into_iter()
+                    .map(|(x0, y0, x1, y1, side, max_h)| (Rect { x0, y0, x1, y1 }, side, max_h))
+                    .collect(),
+            );
+        }
+        if let Some(dts) = domain_terms {
+            inner.set_domain_terms(
+                dts.into_iter()
+                    .map(|(part, rings, target_pins, include_center, weight)| DomainTerm {
+                        part,
+                        rings,
+                        target_pins,
+                        include_center,
+                        weight,
+                    })
+                    .collect(),
+            );
+        }
         Ok(PlacementProblem { inner })
     }
 
@@ -264,6 +358,12 @@ impl PlacementProblem {
             ("hpwl".to_string(), self.inner.hpwl()),
             ("crossings".to_string(), self.inner.crossings() as f64),
             ("regularity".to_string(), self.inner.regularity_cost()),
+            ("polarity".to_string(), self.inner.polarity_cost()),
+            ("chains".to_string(), self.inner.chain_cost()),
+            ("matched_pairs".to_string(), self.inner.pair_cost()),
+            ("fronts".to_string(), self.inner.front_cost()),
+            ("via_gap".to_string(), self.inner.via_gap_cost()),
+            ("domain".to_string(), self.inner.domain_cost()),
             ("total".to_string(), self.inner.cost()),
         ])
     }
@@ -357,6 +457,229 @@ fn grid_astar(py: Python<'_>, nx: usize, ny: usize, nl: usize, blocked: &[u8], v
     Ok(py.detach(|| grid_route::astar(&grid, &starts, &goals, &costs, max_expansions)))
 }
 
+/// Local-window dual-order sequential A* escape witness (Phase 1B).
+#[pyfunction]
+#[pyo3(signature = (nx, ny, nl, blocked, via_ok, pin_starts, inflate_cells=1, via_cost=5.0, turn45=0.2, turn90=0.5, max_expansions_per_pin=12000))]
+#[allow(clippy::too_many_arguments)]
+fn grid_escape_witness<'py>(
+    py: Python<'py>,
+    nx: usize,
+    ny: usize,
+    nl: usize,
+    blocked: &[u8],
+    via_ok: &[u8],
+    pin_starts: Vec<Vec<(usize, usize, usize)>>,
+    inflate_cells: usize,
+    via_cost: f64,
+    turn45: f64,
+    turn90: f64,
+    max_expansions_per_pin: usize,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    if blocked.len() != nx * ny * nl || via_ok.len() != nx * ny {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "grid sizes do not match nx, ny, nl",
+        ));
+    }
+    let costs = grid_route::Costs {
+        via: via_cost,
+        turn45,
+        turn90,
+    };
+    let res = py.detach(|| {
+        grid_route::escape_witness_local(
+            nx,
+            ny,
+            nl,
+            blocked,
+            via_ok,
+            &pin_starts,
+            inflate_cells,
+            &costs,
+            max_expansions_per_pin,
+        )
+    });
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("escaped_shortest_first", res.escaped_shortest_first)?;
+    dict.set_item("escaped_longest_first", res.escaped_longest_first)?;
+    dict.set_item("blocked_shortest_first", res.blocked_shortest_first)?;
+    dict.set_item("blocked_longest_first", res.blocked_longest_first)?;
+    dict.set_item("blocked_both", res.blocked_both)?;
+    Ok(dict)
+}
+
+/// Phase 2: Persistent 1 mm tiled obstacle field & bidirectional A* router (zero Python bitmap rasterization).
+#[pyclass]
+struct TiledGridRouter {
+    field: grid_route::TiledObstacleField,
+}
+
+#[pymethods]
+impl TiledGridRouter {
+    #[new]
+    #[pyo3(signature = (origin_x, origin_y, res_mm, nx, ny, nl, tile_mm=1.0))]
+    fn new(
+        origin_x: f32,
+        origin_y: f32,
+        res_mm: f32,
+        nx: usize,
+        ny: usize,
+        nl: usize,
+        tile_mm: f32,
+    ) -> Self {
+        Self {
+            field: grid_route::TiledObstacleField::new(
+                origin_x, origin_y, res_mm, nx, ny, nl, tile_mm,
+            ),
+        }
+    }
+
+    fn set_board_inner_bounds(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
+        self.field.set_board_inner_bounds(x0, y0, x1, y1);
+    }
+
+    fn add_circle(&mut self, x: f32, y: f32, r: f32, layer_mask: u32, net_id: i32) {
+        self.field.add_circle(x, y, r, layer_mask, net_id);
+    }
+
+    fn add_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, layer_mask: u32, net_id: i32) {
+        self.field.add_rect(x0, y0, x1, y1, layer_mask, net_id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_segment(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        half_w: f32,
+        layer_mask: u32,
+        net_id: i32,
+    ) {
+        self.field
+            .add_segment(x0, y0, x1, y1, half_w, layer_mask, net_id);
+    }
+
+    fn add_drill_hole(&mut self, x: f32, y: f32, drill_r: f32, net_id: i32) {
+        self.field.add_drill_hole(x, y, drill_r, net_id);
+    }
+
+    fn obstacle_count(&self) -> usize {
+        self.field.obstacle_count()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (x, y, via_radius_mm, drill_radius_mm, clearance_mm, hole_clearance_mm, net_id=-1, spanned_layer_mask=u32::MAX))]
+    fn via_clear_at(
+        &self,
+        x: f32,
+        y: f32,
+        via_radius_mm: f32,
+        drill_radius_mm: f32,
+        clearance_mm: f32,
+        hole_clearance_mm: f32,
+        net_id: i32,
+        spanned_layer_mask: u32,
+    ) -> bool {
+        self.field.via_clear_at(
+            x,
+            y,
+            via_radius_mm,
+            drill_radius_mm,
+            clearance_mm,
+            hole_clearance_mm,
+            net_id,
+            spanned_layer_mask,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        starts,
+        goals,
+        net_id=-1,
+        nominal_width_mm=0.20,
+        min_track_width_mm=0.10,
+        clearance_mm=0.15,
+        via_diameter_mm=0.50,
+        via_drill_mm=0.25,
+        hole_clearance_mm=0.25,
+        allow_via=true,
+        allowed_layer_mask=u32::MAX,
+        free_exit_mm=0.20,
+        neckdown_dist_mm=1.0,
+        allow_pinch_neckdown=true,
+        neckdown_penalty=0.6,
+        bidirectional=true,
+        reverse_from_goal=true,
+        heuristic_weight=1.15,
+        via_cost=40.0,
+        turn45_cost=2.0,
+        turn90_cost=6.0,
+        max_expansions=500_000,
+    ))]
+    fn route<'py>(
+        &self,
+        py: Python<'py>,
+        starts: Vec<(usize, usize, usize)>,
+        goals: Vec<(usize, usize, usize)>,
+        net_id: i32,
+        nominal_width_mm: f32,
+        min_track_width_mm: f32,
+        clearance_mm: f32,
+        via_diameter_mm: f32,
+        via_drill_mm: f32,
+        hole_clearance_mm: f32,
+        allow_via: bool,
+        allowed_layer_mask: u32,
+        free_exit_mm: f32,
+        neckdown_dist_mm: f32,
+        allow_pinch_neckdown: bool,
+        neckdown_penalty: f32,
+        bidirectional: bool,
+        reverse_from_goal: bool,
+        heuristic_weight: f32,
+        via_cost: f32,
+        turn45_cost: f32,
+        turn90_cost: f32,
+        max_expansions: usize,
+    ) -> PyResult<Option<Bound<'py, pyo3::types::PyDict>>> {
+        let query = grid_route::TiledRouteQuery {
+            net_id,
+            nominal_width_mm,
+            min_track_width_mm,
+            clearance_mm,
+            via_diameter_mm,
+            via_drill_mm,
+            hole_clearance_mm,
+            allow_via,
+            allowed_layer_mask,
+            free_exit_mm,
+            neckdown_dist_mm,
+            allow_pinch_neckdown,
+            neckdown_penalty,
+            bidirectional,
+            reverse_from_goal,
+            heuristic_weight,
+            via_cost,
+            turn45_cost,
+            turn90_cost,
+            max_expansions,
+        };
+        let res = py.detach(|| grid_route::tiled_astar(&self.field, &starts, &goals, &query));
+        let Some(r) = res else {
+            return Ok(None);
+        };
+        let dict = pyo3::types::PyDict::new(py);
+        dict.set_item("path", r.path)?;
+        dict.set_item("narrowed_cells", r.narrowed_cells)?;
+        dict.set_item("vias", r.vias)?;
+        dict.set_item("expansions", r.expansions)?;
+        dict.set_item("cost", r.cost)?;
+        Ok(Some(dict))
+    }
+}
+
 /// Coarse-grid PathFinder congestion estimator (plan F5).
 #[pyfunction]
 #[pyo3(signature = (nx, ny, cap_h, cap_v, nets, iterations=8, history_inc=0.5, present_fac=1.0, present_mult=1.5))]
@@ -406,8 +729,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(hpwl, m)?)?;
     m.add_function(wrap_pyfunction!(grid_astar, m)?)?;
+    m.add_function(wrap_pyfunction!(grid_escape_witness, m)?)?;
     m.add_function(wrap_pyfunction!(pathfinder_estimate, m)?)?;
     m.add_class::<PlacementProblem>()?;
+    m.add_class::<TiledGridRouter>()?;
     Ok(())
 }
 

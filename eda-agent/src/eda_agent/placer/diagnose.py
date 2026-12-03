@@ -152,6 +152,7 @@ def diagnose(
     *,
     kinds: list[str] | None = None,
     offset: int = 0,
+    conflicts: bool = False,
 ) -> tuple[dict, dict]:
     report_path = Path(run).resolve()
     if report_path.is_dir():
@@ -409,6 +410,25 @@ def diagnose(
                        "stop": stop, "unrouted": unrouted, "localized_open_links": localized,
                        "unlocalized_open_links": unlocalized, "locations_status": locations_status},
              "findings": page}
+    if conflicts:
+        from .eval import rf_and_escape
+        from .intent import infer
+
+        saved_i = report.get("inputs", {}).get("intent") or {}
+        try:
+            c_intent, _ = resolve(board, saved_i.get("path"))
+        except (OSError, IntentError):
+            c_intent = infer.draft(board)
+        conf_rep = rf_and_escape.audit_conflicts(board, c_intent)
+        esc_rep = rf_and_escape.local_escape_witness(board, c_intent)
+        value["conflicts"] = conf_rep["conflicts"][: max(limit, 12)]
+        value["conflict_count"] = conf_rep["conflict_count"]
+        value["pin_swap_suggestions"] = conf_rep["pin_swap_suggestions"]
+        value["escape_witness"] = esc_rep
+        for crow in conf_rep["conflicts"][:6]:
+            act = crow.get("suggested_action")
+            if act:
+                value["suggested_actions"].append({"kind": crow["kind"], **act})
     boards = {source: board}
     if route_path and any(finding["source"] == route_path for finding in value["findings"]):
         boards[route_path] = read_board(routed_path)

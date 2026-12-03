@@ -63,6 +63,25 @@ class PairRule:
     via_drill: float
     skew_max: float = 0.15
     max_vias_per_leg: int = 2  # architecture 7.1, short differential pairs
+    layer_rules: dict[str, tuple[float, float]] = field(default_factory=dict)
+    allowed_layers: tuple[str, ...] | None = None
+    target_zdiff_ohm: float | None = None
+
+    def width_for(self, layer: str | None) -> float:
+        if layer and layer in self.layer_rules:
+            return self.layer_rules[layer][0]
+        return self.width
+
+    def gap_for(self, layer: str | None) -> float:
+        if layer and layer in self.layer_rules:
+            return self.layer_rules[layer][1]
+        return self.gap
+
+    def pitch_for(self, layer: str | None) -> float:
+        return self.width_for(layer) + self.gap_for(layer)
+
+    def via_pitch_for(self, layer: str | None) -> float:
+        return max(self.via_d + self.clearance, self.pitch_for(layer))
 
     @property
     def pitch(self) -> float:  # leg centre to leg centre
@@ -623,6 +642,13 @@ def _route_order(board: Board, terms: list[Terminal], pos: str, neg: str,
                  segment_skew: float | None = None) -> PairRoute:
     res = PairRoute(pos, neg)
     layers = _pair_routing_layers(board)
+    if rule.allowed_layers:
+        allowed_set = set(rule.allowed_layers)
+        filtered = [lay for lay in layers if lay in allowed_set]
+        if not filtered:
+            res.failed = f"net_layer_rules allows {list(rule.allowed_layers)}, none available for pair routing"
+            return res
+        layers = filtered
     fixed = list(fixed)
     holes = _existing_holes(board, fixed)
     hole_clearance = board.rules.get("hole_to_hole", 0.0)
@@ -720,14 +746,14 @@ def _cells_to_copper(win: Window, path, layers, net: str, rule: PairRule) -> tup
         p = win.xy(i, j)
         if run_layer is not None and layers[k] != run_layer:
             if len(run) > 1:
-                tracks.append({"layer": run_layer, "width": rule.width, "net": net, "points": _simplify(run)})
+                tracks.append({"layer": run_layer, "width": rule.width_for(run_layer), "net": net, "points": _simplify(run)})
             vias.append({"x": p[0], "y": p[1], "diameter": rule.via_d, "drill": rule.via_drill, "net": net,
                          "layers": ["F.Cu", "B.Cu"]})
             run = []
         run_layer = layers[k]
         run.append(p)
     if len(run) > 1:
-        tracks.append({"layer": run_layer, "width": rule.width, "net": net, "points": _simplify(run)})
+        tracks.append({"layer": run_layer, "width": rule.width_for(run_layer), "net": net, "points": _simplify(run)})
     return tracks, vias
 
 
@@ -784,7 +810,7 @@ def _breakout(win: Window, raw: dict[str, np.ndarray], layers, own_copper: list[
                 g = Point(item["x"], item["y"]).buffer(item["diameter"] / 2 + rule.clearance + MARGIN_MM)
             m |= win.raster(g)
         grown[lay] = m
-    blocked = {lay: ndimage.binary_dilation(m, structure=_disk(rule.width / 2 / win.res)) for lay, m in grown.items()}
+    blocked = {lay: ndimage.binary_dilation(m, structure=_disk(rule.width_for(lay) / 2 / win.res)) for lay, m in grown.items()}
     if allow_via:
         union = np.zeros((win.ny, win.nx), bool)
         for m in grown.values():
@@ -810,7 +836,7 @@ def _breakout(win: Window, raw: dict[str, np.ndarray], layers, own_copper: list[
     if not tracks and not vias:
         lead = _pad_exit_dogleg(start_xy, end_xy)
         if lead:
-            tracks.append({"layer": sl, "width": rule.width, "net": net, "points": lead})
+            tracks.append({"layer": sl, "width": rule.width_for(sl), "net": net, "points": lead})
     elif len(tracks) == 1 and not vias and len(tracks[0]["points"]) == 2 and sl == el and _is_octilinear(start_xy, end_xy):
         if start_xy != end_xy:
             tracks[0]["points"] = [start_xy, end_xy]
@@ -830,7 +856,7 @@ def _breakout(win: Window, raw: dict[str, np.ndarray], layers, own_copper: list[
                 else:
                     track["points"] = track["points"] + lead[1:]
             else:
-                tracks.append({"layer": layer, "width": rule.width, "net": net, "points": lead})
+                tracks.append({"layer": layer, "width": rule.width_for(layer), "net": net, "points": lead})
     if not _copper_separated(tracks, vias, own_copper, rule.clearance):
         return None
     return tracks, vias
@@ -923,8 +949,9 @@ def _tune(win: Window, leg_raw: dict[str, dict[str, np.ndarray]], tracks: list[d
             near = min(others_xy, key=lambda pt: math.dist(pt, mid))
             if (mid[0] - near[0]) * nrm[0] + (mid[1] - near[1]) * nrm[1] < 0:
                 nrm = (-nrm[0], -nrm[1])
+        w_l = rule.width_for(t["layer"])
         blocked = ndimage.binary_dilation(raw[t["layer"]] | partner[t["layer"]],
-                                          structure=_disk(rule.width / 2 / win.res))
+                                          structure=_disk(w_l / 2 / win.res))
         chamfer_loss = 8.0 - 4.0 * math.sqrt(2.0)  # 4 beveled corners of leg c save (8 - 4*sqrt(2))*c vs 90 deg
         c_max = 0.20 * base  # keeps top flat >= 0.20*base and every corner strictly 45 degrees (135 deg interior)
         for h in TUNE_HEIGHTS:
@@ -961,7 +988,7 @@ def _tune(win: Window, leg_raw: dict[str, dict[str, np.ndarray]], tracks: list[d
                 a1 = (a0[0] + d[0] * base, a0[1] + d[1] * base)
                 pts += [a0, p1, p2, p3, p4, p5, p6, a1]
             pts.append(q)
-            new_geom = LineString(pts).buffer(rule.width / 2).difference(LineString([p, q]).buffer(rule.width / 2 + 1e-3))
+            new_geom = LineString(pts).buffer(w_l / 2).difference(LineString([p, q]).buffer(w_l / 2 + 1e-3))
             if (win.raster(new_geom) & blocked).any():
                 continue
             t["points"] = t["points"][:si] + pts + t["points"][si + 2:]
@@ -997,8 +1024,10 @@ def _route_segment(board, a: Terminal, b: Terminal, rule: PairRule, layers, fixe
     res = COARSE_GRID_MM if coarse else GRID_MM
     sectors = COARSE_SECTORS if coarse else SECTORS
     try_combos = COARSE_COMBOS if coarse else TRY_COMBOS
+    coupled_layers = list(layers)
+    win_layers = list(dict.fromkeys(coupled_layers + [a.layer, b.layer]))
     win = Window(board, (min(xs) - WINDOW_MM, min(ys) - WINDOW_MM, max(xs) + WINDOW_MM, max(ys) + WINDOW_MM),
-                 layers, res=res)
+                 win_layers, res=res)
     blocked_drills = np.zeros((win.ny, win.nx), bool)
     hole_clearance = board.rules.get("hole_to_hole", 0.0)
     _block_drills(win, blocked_drills, _existing_holes(board, fixed), rule.via_drill, hole_clearance)
@@ -1009,14 +1038,19 @@ def _route_segment(board, a: Terminal, b: Terminal, rule: PairRule, layers, fixe
     # a leg's breakout: everything except its own net, so the partner's pads and copper are obstacles
     leg_raw = {leg: obstacles(board, win, rule, fixed, skip_pad_nets={term_net}, skip_copper_nets={term_net})
                for leg, term_net in (("pos", a.pads["pos"][1].net), ("neg", a.pads["neg"][1].net))}
-    half = (rule.pitch / 2 + rule.width / 2) / win.res  # centreline to the outer edge of a leg
     own_pads = {lay: np.zeros_like(m) for lay, m in raw.items()}
     for term in (a, b):
         for fp, pad in term.pads.values():
             g = pad_polygon(fp, pad, rule.clearance + MARGIN_MM)
-            for lay in pad_layers(fp, pad, layers):
+            for lay in pad_layers(fp, pad, win_layers):
                 own_pads[lay] |= win.raster(g)
-    center_blocked = {lay: ndimage.binary_dilation(m | own_pads[lay], structure=_disk(half)) for lay, m in raw.items()}
+    center_blocked = {
+        lay: ndimage.binary_dilation(
+            m | own_pads[lay],
+            structure=_disk((rule.pitch_for(lay) / 2 + rule.width_for(lay) / 2) / win.res),
+        )
+        for lay, m in raw.items()
+    }
     info = {"from": a.refs, "to": b.refs}
     if coarse:
         info["grid_mm"] = res
@@ -1024,11 +1058,11 @@ def _route_segment(board, a: Terminal, b: Terminal, rule: PairRule, layers, fixe
     norm = float(np.hypot(*direction)) or 1.0
     toward = (direction[0] / norm, direction[1] / norm)
     nets = {"pos": a.pads["pos"][1].net, "neg": a.pads["neg"][1].net}
-    # the coupled section runs on one layer; both are tried, the terminals' own layer first
-    order = sorted(layers, key=lambda lay: (lay != b.layer, lay != a.layer))
+    # the coupled section runs on one layer; allowed layers are tried, the terminals' own layer first
+    order = sorted(coupled_layers, key=lambda lay: (lay != b.layer, lay != a.layer))
     # pads a couple of millimetres apart on one layer (connector pin to its protection part) are joined
     # pad to pad, as an expert does: no vias, nothing shorter exists
-    direct = _direct_terminal_link(win, leg_raw, a, b, nets, rule, core)
+    direct = _direct_terminal_link(win, leg_raw, a, b, nets, rule, core) if a.layer in coupled_layers else None
     if direct is not None:
         tracks, uncoupled, skew = direct
         info.update(direct_layer=a.layer, uncoupled_mm=round(uncoupled, 3), skew_mm=round(skew, 3))
@@ -1071,7 +1105,7 @@ def _route_segment(board, a: Terminal, b: Terminal, rule: PairRule, layers, fixe
                     continue
             uncoupled, ok = 0.0, True
             for term, which in ((a, 0), (b, -1)):
-                t_add, v_add, why = _breakouts_at(win, leg_raw, layers, term, ends, which, nets, rule, core,
+                t_add, v_add, why = _breakouts_at(win, leg_raw, win_layers, term, ends, which, nets, rule, core,
                                                   tracks, vias, cl, blocked_drills, hole_clearance)
                 if why:
                     reasons.append(why)
@@ -1148,7 +1182,6 @@ def _legs(win: Window, path, layers, a: Terminal, b: Terminal, rule: PairRule) -
             runs.append((layers[k], [p]))
     runs = [(lay, _simplify(pts) if len(pts) > 1 else pts) for lay, pts in runs]
     nets = {"pos": a.pads["pos"][1].net, "neg": a.pads["neg"][1].net}
-    half, vhalf = rule.pitch / 2, rule.via_pitch / 2
     # which leg is on the left: the pad of that leg lies left of the first direction of travel
     d0 = _unit(runs[0][1][0], runs[0][1][1]) if len(runs[0][1]) > 1 else _unit(a.mid, b.mid)
     start = runs[0][1][0]
@@ -1162,38 +1195,43 @@ def _legs(win: Window, path, layers, a: Terminal, b: Terminal, rule: PairRule) -
     vias: list[dict] = []
     leg_ends: dict[str, list[tuple[str, tuple[float, float]]]] = {"pos": [], "neg": []}
     for r, (layer, pts) in enumerate(runs):
+        w_l = rule.width_for(layer)
+        half_l = rule.pitch_for(layer) / 2
         if len(pts) >= 2:
             line = LineString(pts)
             for leg in ("pos", "neg"):
                 sign = 1 if side_of[leg] == "left" else -1
-                off = line.offset_curve(sign * half, join_style="mitre")
+                off = line.offset_curve(sign * half_l, join_style="mitre")
                 if off.is_empty or off.geom_type != "LineString":
                     raise OffsetError("the centreline folds back too tightly to offset")
                 coords = list(off.coords)
-                tracks.append({"layer": layer, "width": rule.width, "net": nets[leg], "points": coords})
+                tracks.append({"layer": layer, "width": w_l, "net": nets[leg], "points": coords})
                 leg_ends[leg] += [(layer, coords[0]), (layer, coords[-1])]
         else:  # a one-cell run: the legs' places across the direction of travel
             c, nl = pts[0], (-d0[1], d0[0])
             for leg in ("pos", "neg"):
                 sign = 1 if side_of[leg] == "left" else -1
-                leg_ends[leg].append((layer, (c[0] + sign * nl[0] * half, c[1] + sign * nl[1] * half)))
+                leg_ends[leg].append((layer, (c[0] + sign * nl[0] * half_l, c[1] + sign * nl[1] * half_l)))
         if r + 1 < len(runs):  # a via pair at the junction, across the incoming direction
             c = pts[-1]
             din = _unit(pts[-2], pts[-1]) if len(pts) > 1 else d0
             nleft = (-din[1], din[0])
             nxt_layer, nxt = runs[r + 1]
+            w_nxt = rule.width_for(nxt_layer)
+            half_nxt = rule.pitch_for(nxt_layer) / 2
+            vhalf_l = max(rule.via_pitch_for(layer), rule.via_pitch_for(nxt_layer)) / 2
             dout = _unit(nxt[0], nxt[1]) if len(nxt) > 1 else din
             nleft2 = (-dout[1], dout[0])
             for leg in ("pos", "neg"):
                 sign = 1 if side_of[leg] == "left" else -1
-                v = (c[0] + sign * nleft[0] * vhalf, c[1] + sign * nleft[1] * vhalf)
+                v = (c[0] + sign * nleft[0] * vhalf_l, c[1] + sign * nleft[1] * vhalf_l)
                 vias.append({"x": v[0], "y": v[1], "diameter": rule.via_d, "drill": rule.via_drill, "net": nets[leg],
                              "layers": ["F.Cu", "B.Cu"]})
-                end_in = (c[0] + sign * nleft[0] * half, c[1] + sign * nleft[1] * half)
-                start_out = (nxt[0][0] + sign * nleft2[0] * half, nxt[0][1] + sign * nleft2[1] * half)
-                for lay, p, q in ((layer, end_in, v), (nxt_layer, v, start_out)):
+                end_in = (c[0] + sign * nleft[0] * half_l, c[1] + sign * nleft[1] * half_l)
+                start_out = (nxt[0][0] + sign * nleft2[0] * half_nxt, nxt[0][1] + sign * nleft2[1] * half_nxt)
+                for lay, w_seg, p, q in ((layer, w_l, end_in, v), (nxt_layer, w_nxt, v, start_out)):
                     if math.dist(p, q) > 1e-6:
-                        tracks.append({"layer": lay, "width": rule.width, "net": nets[leg], "points": [p, q]})
+                        tracks.append({"layer": lay, "width": w_seg, "net": nets[leg], "points": [p, q]})
                 leg_ends[leg] += [(layer, v), (nxt_layer, v)]  # a via is reachable on both layers
     first_layer, last_layer = runs[0][0], runs[-1][0]
     ends = {}
@@ -1205,20 +1243,119 @@ def _legs(win: Window, path, layers, a: Terminal, b: Terminal, rule: PairRule) -
     return tracks, vias, ends
 
 
-def rule_for(board: Board, net: str, *, target_zdiff: float | None = None) -> PairRule:
+_DEFAULT_ZDIFF_BY_KIND: dict[str, float] = {
+    "usb": 90.0,
+    "lvds": 100.0,
+    "ethernet": 100.0,
+    "mipi": 100.0,
+    "hdmi": 100.0,
+    "pcie": 85.0,
+    "sata": 100.0,
+    "can": 120.0,
+}
+
+
+def rule_for(
+    board: Board,
+    net: str,
+    *,
+    target_zdiff: float | None = None,
+    intent: dict | None = None,
+    pair_claim: dict | None = None,
+    neg_net: str | None = None,
+) -> PairRule:
+    """Resolve per-layer ``PairRule`` respecting stackup impedance (microstrip/stripline) and ``net_layer_rules``."""
+    from ..intent import model as intent_model
+
     nc = board.netclass_of(net) or next(c for c in board.netclasses if c.name == "Default")
     width = nc.diff_pair_width
     gap = nc.diff_pair_gap
-    if (width is None or gap is None) and target_zdiff is not None and board.stackup.source == "file":
-        from ..impedance import pair_rule_from_stackup
+    skew_max = 0.15
 
-        min_w = float(board.rules.get("min_track_width") or 0.10)
-        solved = pair_rule_from_stackup(board, "F.Cu", target_zdiff=target_zdiff, min_width_mm=min_w, gap_mm=gap)
-        if solved is not None:
-            width = width or solved[0]
-            gap = gap or solved[1]
-    return PairRule(width=width or nc.track_width, gap=gap or nc.clearance,
-                    clearance=nc.clearance, via_d=nc.via_diameter, via_drill=nc.via_drill)
+    # 1. Resolve target_zdiff and skew_max from explicit arg, pair_claim, or intent['diff_pairs']
+    if pair_claim is None and intent:
+        for claim in intent.get("diff_pairs") or ():
+            val = (claim.get("value") or {}) if isinstance(claim, dict) else {}
+            if val.get("positive") == net or val.get("negative") == net:
+                pair_claim = claim
+                if neg_net is None:
+                    neg_net = val.get("negative") if val.get("positive") == net else val.get("positive")
+                break
+    explicit_zdiff = target_zdiff
+    if pair_claim and isinstance(pair_claim, dict):
+        pv = pair_claim.get("value") or {}
+        if explicit_zdiff is None and pv.get("target_zdiff_ohm") is not None:
+            explicit_zdiff = float(pv["target_zdiff_ohm"])
+        if pv.get("max_skew_mm") is not None:
+            skew_max = float(pv["max_skew_mm"])
+        if explicit_zdiff is None and (width is None or gap is None) and pv.get("kind") in _DEFAULT_ZDIFF_BY_KIND:
+            explicit_zdiff = _DEFAULT_ZDIFF_BY_KIND[pv["kind"]]
+
+    # 2. Extract hard intent['net_layer_rules'] for this pair (PR #82 parity)
+    by_canon = {cl.name: cl.canonical for cl in board.copper_layers}
+    by_canon.update({cl.canonical: cl.canonical for cl in board.copper_layers})
+    allowed_sets: list[set[str]] = []
+    min_w_rule = float(board.rules.get("min_track_width") or 0.10)
+    pair_nets = {n for n in (net, neg_net) if n}
+    for nlr in (intent or {}).get("net_layer_rules") or ():
+        if not intent_model.is_hard(nlr):
+            continue
+        nv = nlr.get("value") or {}
+        if nv.get("net") not in pair_nets:
+            continue
+        al = [by_canon.get(lyr, lyr) for lyr in (nv.get("allowed_layers") or ())]
+        if al:
+            allowed_sets.append(set(al))
+        if nv.get("min_width_mm") is not None:
+            min_w_rule = max(min_w_rule, float(nv["min_width_mm"]))
+    allowed_layers: tuple[str, ...] | None = None
+    if allowed_sets:
+        inter = set.intersection(*allowed_sets)
+        ordered = [cl.canonical for cl in sorted(board.copper_layers, key=lambda c: c.index) if cl.canonical in inter]
+        allowed_layers = tuple(ordered)
+
+    # 3. Solve per-layer microstrip / stripline geometry from stackup when target_zdiff is active
+    layer_rules: dict[str, tuple[float, float]] = {}
+    if explicit_zdiff is not None and board.stackup.source == "file":
+        from ..impedance import pair_layer_rules_from_stackup
+
+        candidate_layers = _pair_routing_layers(board)
+        if allowed_layers:
+            allowed_set = set(allowed_layers)
+            candidate_layers = [lay for lay in candidate_layers if lay in allowed_set] or list(allowed_layers)
+        solved_map = pair_layer_rules_from_stackup(
+            board,
+            candidate_layers,
+            target_zdiff=explicit_zdiff,
+            min_width_mm=min_w_rule,
+            gap_mm=gap,
+            min_gap_mm=nc.clearance,
+        )
+        for lay, (w_s, g_s) in solved_map.items():
+            layer_rules[lay] = (max(w_s, min_w_rule), max(g_s, nc.clearance))
+        if layer_rules:
+            ref_lay = (allowed_layers[0] if allowed_layers and allowed_layers[0] in layer_rules
+                       else ("F.Cu" if "F.Cu" in layer_rules else next(iter(layer_rules))))
+            if width is None or target_zdiff is not None or (pair_claim and (pair_claim.get("value") or {}).get("target_zdiff_ohm") is not None):
+                width = layer_rules[ref_lay][0]
+            if gap is None:
+                gap = layer_rules[ref_lay][1]
+
+    base_w = max(float(width or nc.track_width), min_w_rule)
+    base_g = max(float(gap or nc.clearance), nc.clearance)
+    if layer_rules:
+        layer_rules = {lay: (max(w_l, min_w_rule), max(g_l, nc.clearance)) for lay, (w_l, g_l) in layer_rules.items()}
+    return PairRule(
+        width=base_w,
+        gap=base_g,
+        clearance=nc.clearance,
+        via_d=nc.via_diameter,
+        via_drill=nc.via_drill,
+        skew_max=skew_max,
+        layer_rules=layer_rules,
+        allowed_layers=allowed_layers,
+        target_zdiff_ohm=explicit_zdiff,
+    )
 
 
 trace_path = _breakout  # public name: one single-width trace between two cells (A*)

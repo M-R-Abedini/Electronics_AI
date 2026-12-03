@@ -33,7 +33,7 @@ from shapely.prepared import prep
 
 from ..intent import model
 from ..ir import ROLE_MIN_NET_FRACTION, Board, Footprint, is_ground_net, is_power_net
-from . import emc_safety, legality
+from . import emc_safety, legality, rf_and_escape
 
 # Declared physical thresholds (architecture 8.3)
 RETURN_VIA_MAX_MM = 1.5
@@ -1172,6 +1172,19 @@ def audit(board: Board, intent: dict | None = None) -> dict[str, Any]:
         intent=intent,
     )
 
+    # ------------------------------------------------------------------
+    # Rules 21-22: RF inline-vs-stub topology & ground_ties (Phase 1B)
+    # ------------------------------------------------------------------
+    rf_gnd_checks = rf_and_escape.run_rf_and_ground_tie_lint(
+        board,
+        intent,
+        has_copper=has_copper,
+        tracks=tracks,
+        vias=vias,
+        ref_planes=ref_planes,
+        add_finding=add_finding,
+    )
+
     # Deterministic finding order
     sev_order = {"critical": 0, "warning": 1, "info": 2}
     findings.sort(key=lambda f: (sev_order.get(f["severity"], 9), f["rule"], f["net"] or "", tuple(f["refs"])))
@@ -1279,6 +1292,8 @@ def audit(board: Board, intent: dict | None = None) -> dict[str, Any]:
             "esd_to_connector": esd_distances,
             "two_layer_gnd_continuity": two_layer_gnd,
             "emc_safety": emc_checks,
+            "rf_inline_vs_stub": rf_gnd_checks["rf_inline_vs_stub"],
+            "ground_ties": rf_gnd_checks["ground_ties"],
         },
         "findings": active_findings,
     }

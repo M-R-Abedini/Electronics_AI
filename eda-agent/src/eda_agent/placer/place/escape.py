@@ -82,7 +82,7 @@ def reserved_box(bounds: Box, exits: list[Escape]) -> Box:
 
 
 def select_reservations(exits: dict[str, list[Escape]]) -> dict[str, list[Escape]]:
-    """Reserve the most crowded bank of each footprint, where adjacent exits compete for space."""
+    """Reserve crowded exit banks of each footprint, covering all fine-pitch perimeter banks."""
     selected = {}
     for ref, rows in exits.items():
         banks: dict[Point, list[Escape]] = {}
@@ -91,14 +91,24 @@ def select_reservations(exits: dict[str, list[Escape]]) -> dict[str, list[Escape
             direction = (float(dx > 0) - float(dx < 0), float(dy > 0) - float(dy < 0))
             banks.setdefault(direction, []).append(row)
         crowded = []
+        fine_banks: list[list[Escape]] = []
         for (dx, _), bank in banks.items():
             axis = 1 if dx else 0
             ordered = sorted(bank, key=lambda row: row.start[axis])
+            bank_fine = False
             for a, b in pairwise(ordered):
                 pitch = b.start[axis] - a.start[axis]
-                if pitch < (a.via_space + b.via_space) / 2:
-                    crowded.append((pitch / ((a.via_space + b.via_space) / 2), a, b, bank))
-        if crowded:
+                avg_via = (a.via_space + b.via_space) / 2
+                if pitch < avg_via:
+                    ratio = pitch / avg_via
+                    crowded.append((ratio, a, b, bank))
+                    if pitch <= 0.55 and ratio < 0.65:
+                        bank_fine = True
+            if bank_fine:
+                fine_banks.append(bank)
+        if fine_banks:
+            selected[ref] = [row for bank in fine_banks for row in bank]
+        elif crowded:
             _, _, _, bank = min(crowded, key=lambda row: (row[0], -len(row[3]), row[1].pin, row[2].pin))
             selected[ref] = bank
     return selected

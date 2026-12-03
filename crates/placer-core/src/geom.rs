@@ -91,6 +91,63 @@ pub fn point_in_ring(px: f64, py: f64, ring: &[(f64, f64)]) -> bool {
     inside
 }
 
+/// Squared Euclidean distance from point `(px, py)` to line segment `(a, b)`.
+#[inline]
+pub fn point_to_segment_dist_sq(px: f64, py: f64, a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 1e-18 {
+        (((px - a.0) * dx + (py - a.1) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = a.0 + t * dx;
+    let cy = a.1 + t * dy;
+    (px - cx) * (px - cx) + (py - cy) * (py - cy)
+}
+
+/// Euclidean distance from `(px, py)` to the polygon boundary (`0.0` if inside).
+pub fn dist_outside_ring(px: f64, py: f64, ring: &[(f64, f64)]) -> f64 {
+    let n = ring.len();
+    if n < 3 {
+        return 0.0;
+    }
+    if point_in_ring(px, py, ring) {
+        return 0.0;
+    }
+    let mut best_sq = f64::INFINITY;
+    for i in 0..n {
+        let d2 = point_to_segment_dist_sq(px, py, ring[i], ring[(i + 1) % n]);
+        if d2 < best_sq {
+            best_sq = d2;
+        }
+    }
+    if best_sq.is_finite() {
+        best_sq.sqrt()
+    } else {
+        0.0
+    }
+}
+
+/// Minimum Euclidean distance outside the union of `rings` (`0.0` if inside any ring).
+pub fn dist_outside_rings(px: f64, py: f64, rings: &[Vec<(f64, f64)>]) -> f64 {
+    if rings.is_empty() {
+        return 0.0;
+    }
+    let mut best = f64::INFINITY;
+    for ring in rings {
+        let d = dist_outside_ring(px, py, ring);
+        if d <= 0.0 {
+            return 0.0;
+        }
+        if d < best {
+            best = d;
+        }
+    }
+    if best.is_finite() { best } else { 0.0 }
+}
+
 #[inline]
 fn orient(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
     (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)

@@ -92,6 +92,7 @@ _SET_ASIDE = {
     "lib_extract_intlib": "runs an external extractor",
     "part_search": "reaches distributor networks",
     "part_fetch": "reaches distributor networks",
+    "part_hub_refresh_iran_index": "fetches live Iranian sitemap XMLs and writes SQLite cache",
 }
 _NAMES = sorted(n for n in _TOOLS if n not in _SET_ASIDE)
 

@@ -231,6 +231,8 @@ INTERACTION_OVERRIDES = {
     # lib_extract_cse_zip, proj_export_pdf, pcb_render_svg) is SILENT,
     # so match them. part_search never writes and stays readonly.
     "part_fetch": SILENT,
+    # Rebuilds the local Tier-1 Lion + Javan FTS5 SQLite index on disk.
+    "part_hub_refresh_iran_index": SILENT,
 }
 
 # --- explicit maturity overrides -------------------------------------------

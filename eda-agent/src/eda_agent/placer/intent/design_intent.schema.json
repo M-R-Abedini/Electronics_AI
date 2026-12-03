@@ -23,7 +23,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "side_policy": {"$ref": "#/$defs/claim", "properties": {"value": {"enum": ["expert", "top_only", "level2_passives_back", "level3_two_sided"]}}},
+        "side_policy": {"$ref": "#/$defs/claim", "properties": {"value": {"enum": ["expert", "top_only", "level2_passives_back", "level3_two_sided", "auto_bga_backside"]}}},
         "stackup": {"$ref": "#/$defs/claim", "properties": {"value": {"enum": ["locked", "propose", "needs_decision"]}}},
         "outline_policy": {"$ref": "#/$defs/claim", "properties": {"value": {"enum": ["locked", "auto_compact"]}}}
       }
@@ -89,6 +89,26 @@
       "description": "Structured geometric row/column/grid groupings (e.g. LED indicator banks, resistor arrays, test-point strips).",
       "type": "array",
       "items": {"$ref": "#/$defs/array_claim"}
+    },
+    "chains": {
+      "description": "Ordered monotonic signal/power/RF component sequences (e.g. [J1, D_ESD, L_CMC, U1] or [VIN, C_in, U_buck, L_sw, C_out]).",
+      "type": "array",
+      "items": {"$ref": "#/$defs/chain_claim"}
+    },
+    "matched_pairs": {
+      "description": "Symmetric matched passive pairs (e.g. diff-pair AC coupling caps, crystal load caps, P/N terminations).",
+      "type": "array",
+      "items": {"$ref": "#/$defs/matched_pair_claim"}
+    },
+    "height_zones": {
+      "description": "Optional 3D enclosure clearance ceiling zones restricting parts taller than max_height_mm.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/height_zone_claim"}
+    },
+    "bus_groups": {
+      "description": "Inter-net / inter-pair length-matching bus groups (DDR, RGMII, SPI, LVDS) with skew tolerances.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/bus_group_claim"}
     },
     "questions": {
       "description": "Open questions the draft could not settle. Informational; not part of the canonical hash.",
@@ -171,7 +191,8 @@
       "additionalProperties": false,
       "properties": {
         "role": {"allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {"$ref": "#/$defs/role"}}}]},
-        "target": {"allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {"$ref": "#/$defs/target"}}}]}
+        "target": {"allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {"$ref": "#/$defs/target"}}}]},
+        "height_mm": {"allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {"type": "number", "minimum": 0}}}]}
       }
     },
     "net": {
@@ -180,7 +201,8 @@
       "properties": {
         "class": {"allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {"enum": [
           "POWER_HIGH_CURRENT", "SW_NODE", "DIFF_PAIR", "HIGH_SPEED", "RF", "CLOCK", "SENSITIVE_ANALOG", "GENERAL"]}}}]},
-        "rail": {"allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {"enum": ["power", "ground", "signal"]}}}]}
+        "rail": {"allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {"enum": ["power", "ground", "signal"]}}}]},
+        "target_z0_ohm": {"allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {"type": "number", "minimum": 20, "maximum": 150}}}]}
       }
     },
     "pair_claim": {
@@ -188,7 +210,10 @@
         "type": "object", "required": ["positive", "negative"], "additionalProperties": false,
         "properties": {"positive": {"type": "string"}, "negative": {"type": "string"},
                        "kind": {"enum": ["usb", "lvds", "ethernet", "mipi", "pcie", "sata", "hdmi", "can", "rf", "analog_audio", "other"]},
-                       "routing_eligible": {"type": "boolean"}}}}}]
+                       "routing_eligible": {"type": "boolean"},
+                       "target_zdiff_ohm": {"type": "number", "minimum": 30, "maximum": 200},
+                       "max_skew_mm": {"type": "number", "minimum": 0.02, "maximum": 5.0},
+                       "bus_group": {"type": "string", "minLength": 1}}}}}]
     },
     "block_claim": {
       "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
@@ -263,6 +288,49 @@
           "pitch_mm": {"type": "number", "minimum": 0.5, "maximum": 25.0},
           "pair_pitch_mm": {"type": "number", "minimum": 0.5, "maximum": 25.0},
           "orientation_deg": {"enum": [0, 90, 180, 270]}
+        }}}}]
+    },
+    "chain_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["name", "refs"], "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "refs": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 3, "uniqueItems": true},
+          "kind": {"enum": ["signal_flow", "power_flow", "rf_inline", "esd_entry", "other"]},
+          "weight": {"type": "number", "minimum": 0.2, "maximum": 30.0}
+        }}}}]
+    },
+    "matched_pair_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["name", "ref_a", "ref_b"], "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "ref_a": {"type": "string", "minLength": 1},
+          "ref_b": {"type": "string", "minLength": 1},
+          "anchor": {"type": ["string", "null"]},
+          "max_sep_mm": {"type": "number", "minimum": 0.5, "maximum": 30.0},
+          "weight": {"type": "number", "minimum": 0.2, "maximum": 30.0}
+        }}}}]
+    },
+    "height_zone_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["name", "side", "max_height_mm", "polygon"], "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "side": {"enum": ["F", "B", "both"]},
+          "max_height_mm": {"type": "number", "minimum": 0.0, "maximum": 200.0},
+          "polygon": {"type": "array", "minItems": 3, "items": {"$ref": "#/$defs/mating_point"}}
+        }}}}]
+    },
+    "bus_group_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["name", "nets"], "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "nets": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 2, "uniqueItems": true},
+          "kind": {"enum": ["ddr", "rgmii", "spi", "lvds", "other"]},
+          "max_skew_mm": {"type": "number", "minimum": 0.05, "maximum": 10.0},
+          "target_z0_ohm": {"type": "number", "minimum": 20, "maximum": 150}
         }}}}]
     }
   }

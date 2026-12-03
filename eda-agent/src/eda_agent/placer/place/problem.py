@@ -15,6 +15,7 @@ reaching the board through a plane or pour 0.2 without crossings; ground nets 0.
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass, field, replace
 
@@ -146,9 +147,24 @@ def fixed_parts(board: Board, intent: dict | None = None) -> dict[str, str]:
         if fp.prefix == "FID" or "fiducial" in fp.lib_id.lower():
             out[fp.ref] = "mechanical (fiducial)"
             continue
-        if (
-            fp.prefix in ("H", "MH", "HOLE") or "mountinghole" in fp.lib_id.lower()
-        ) and all((not _is_real_net(p.net)) or is_ground_net(p.net) for p in fp.pads):
+        desc_mh = f"{fp.lib_id} {fp.value}".lower()
+        max_drill_mm = max(
+            (
+                float(max(p.drill)) if isinstance(p.drill, (tuple, list)) else float(p.drill)
+                for p in fp.pads
+                if p.drill
+            ),
+            default=0.0,
+        )
+        is_mounting_hole = (
+            fp.prefix in ("H", "MH", "HOLE", "MTG")
+            or any(
+                tok in desc_mh
+                for tok in ("mountinghole", "mounting_hole", "mounting-hole", "mount_hole", "standoff", "mp_pad")
+            )
+            or (len(fp.pads) <= 2 and max_drill_mm >= 2.0)
+        )
+        if is_mounting_hole and all((not _is_real_net(p.net)) or is_ground_net(p.net) for p in fp.pads):
             out[fp.ref] = "mechanical (grounded mounting hole)"
             continue
         if fp.ref in interfaces:
@@ -215,7 +231,72 @@ def assign_sides(board: Board, policy: str, fixed: dict[str, str], intent: dict 
                     sides[fp.ref] = "F"
                     top_used += fp.courtyard_area
         return sides
+    if policy == "auto_bga_backside":
+        from ..route.bga_escape import detect_bga
+
+        parts_meta = (intent or {}).get("parts", {})
+        bga_sides: dict[str, str] = {}
+        for fp in board.footprints:
+            if detect_bga(fp) is not None:
+                bga_sides[fp.ref] = fp.side
+        sides = {fp.ref: fp.side for fp in board.footprints}
+        if not bga_sides:
+            return sides
+        for fp in board.footprints:
+            if fp.ref in fixed or fp.is_through_hole or not is_shield_cavity_eligible(fp):
+                continue
+            meta = parts_meta.get(fp.ref) or {}
+            role = ((meta.get("role") or {}).get("value")) or ""
+            if role != "decap":
+                continue
+            tc = meta.get("target")
+            tref = ((tc.get("value") or {}).get("ref")) if tc and not model.is_uncertain(tc) else None
+            if tref in bga_sides:
+                sides[fp.ref] = "B" if bga_sides[tref] == "F" else "F"
+        return sides
     raise ValueError(f"unknown side policy {policy!r}")
+
+
+def _bga_backside_via_obstacles(
+    board: Board,
+    sides: dict[str, str],
+) -> list[tuple[float, float, float, float, int]]:
+    """Reserve BGA dogbone fanout via sites as opposite-side ``side_obstacles`` for ``auto_bga_backside``.
+
+    Ensures backside BGA decoupling capacitors land strictly inside open via alleys rather than
+    blocking BGA fanout dogbone vias.
+    """
+    from ..geometry import transform
+    from ..route.bga_escape import _quadrant_offsets, detect_bga
+
+    default_nc = next((c for c in board.netclasses if c.name == "Default"), board.netclasses[0] if board.netclasses else None)
+    via_d = max(float(getattr(default_nc, "via_diameter", 0.45) or 0.45), float(board.rules.get("min_via_diameter") or 0.35), 0.30)
+    clr = max(float(getattr(default_nc, "clearance", 0.125) or 0.125), float(board.rules.get("min_clearance") or 0.10), 0.10)
+    via_r = 0.5 * via_d + 0.5 * clr + 0.05
+
+    out: list[tuple[float, float, float, float, int]] = []
+    for fp in board.footprints:
+        bga = detect_bga(fp)
+        if bga is None:
+            continue
+        opp_side = "B" if fp.side == "F" else "F"
+        if not any(sides.get(other.ref) == opp_side and other.ref != fp.ref for other in board.footprints):
+            continue
+        side_code = 0 if opp_side == "F" else 1
+        cx, cy, px, py = bga["cx"], bga["cy"], bga["pitch_x"], bga["pitch_y"]
+        seen: set[tuple[int, int]] = set()
+        for (_ci, _ri), pad in sorted(bga["grid"].items()):
+            if not pad.net or pad.net.startswith("unconnected-("):
+                continue
+            ox, oy = _quadrant_offsets(pad.local[0], pad.local[1], cx, cy, px, py)[0]
+            lx, ly = pad.local[0] + ox, pad.local[1] + oy
+            wx, wy = transform((lx, ly), (fp.x, fp.y), fp.rotation)
+            key = (round(wx * 20), round(wy * 20))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((wx - via_r, wy - via_r, wx + via_r, wy + via_r, side_code))
+    return out
 
 
 @dataclass
@@ -243,7 +324,17 @@ class PlaceProblem:
     clusters: list[list[int]] = field(default_factory=list)
     repulsions: list[tuple[int, int, float, float]] = field(default_factory=list)
     reg_groups: list[int] = field(default_factory=list)
+    reg_axis_exempt: list[bool] = field(default_factory=list)
     w_reg: float = 0.0
+    polarity_terms: list[tuple[int, int, int, list[tuple[int, float, float]], float]] = field(default_factory=list)
+    chain_terms: list[tuple[list[int], list[tuple[int, int]], float, bool]] = field(default_factory=list)
+    matched_pairs: list[tuple[int, int, int | None, float, float]] = field(default_factory=list)
+    front_zones: list[tuple[int, float, float, float, float, list[int], float]] = field(default_factory=list)
+    front_blockers: list[bool] = field(default_factory=list)
+    via_gap_terms: list[tuple[int, int, int, float, float, float]] = field(default_factory=list)
+    part_heights: list[float] = field(default_factory=list)
+    height_zones: list[tuple[float, float, float, float, int, float]] = field(default_factory=list)
+    domain_terms: list[tuple[int, list[list[tuple[float, float]]], list[int], bool, float]] = field(default_factory=list)
     local_block_links: int = 0
     sheet_cohesion_links: int = 0
 
@@ -365,6 +456,37 @@ def side_obstacle_rects(board: Board, fixed: set[str]) -> list[tuple[float, floa
                 ry = pad.size[1] / 2.0 + 1.10
                 out.append((wx - rx, wy - ry, wx + rx, wy + ry, side_idx))
     board_area = float(board.board_area_mm2 or 0.0)
+    # Protect stationary locked/netless board-level copper graphics (e.g. locked RF CPWG artwork)
+    # so movable parts never land on top of preserved custom copper shapes.
+    cu_clr = max(float(board.rules.get("min_clearance") or 0.15), 0.15)
+    for cg in board.copper_graphics:
+        if not (cg.get("locked") or not cg.get("net")):
+            continue
+        side_cg = cg.get("side")
+        if side_cg not in ("F", "B"):
+            continue
+        area_cg = float(cg.get("area_mm2") or 0.0)
+        if board_area > 0.0 and area_cg >= 0.35 * board_area:
+            continue
+        bx0, by0, bx1, by1 = cg["bounds_mm"]
+        if bx1 > bx0 and by1 > by0:
+            out.append((bx0 - cu_clr, by0 - cu_clr, bx1 + cu_clr, by1 + cu_clr, 2 if side_cg == "F" else 3))
+    # Precompute input-board movable footprint bounding boxes per side so decorative board-level
+    # silkscreen lines/annotations that already cross footprints (e.g. antmicro_usbc_pd's 81 silk lines)
+    # are not turned into hard impassable placement walls.
+    movable_fp_boxes: dict[str, list[tuple[float, float, float, float]]] = {"F": [], "B": []}
+    for fp in board.footprints:
+        if fp.ref in fixed or fp.locked:
+            continue
+        side_k = fp.side if fp.side in movable_fp_boxes else "F"
+        movable_fp_boxes[side_k].append(fp.box())
+
+    def _overlaps_input_movable(side_k: str, x0: float, y0: float, x1: float, y1: float) -> bool:
+        for fx0, fy0, fx1, fy1 in movable_fp_boxes.get(side_k, ()):
+            if x0 < fx1 - 1e-4 and x1 > fx0 + 1e-4 and y0 < fy1 - 1e-4 and y1 > fy0 + 1e-4:
+                return True
+        return False
+
     text_area_by_side = {"F": 0.0, "B": 0.0}
     for row in board.artwork:
         kind = row.get("kind") or ("text" if row.get("label") else "graphic")
@@ -382,20 +504,532 @@ def side_obstacle_rects(board: Board, fixed: set[str]) -> list[tuple[float, floa
             # KiCad 10 enforces a 1.0 mm visual separation clearance around PCB_BARCODE items.
             m = 1.05
             out.append((bx0 - m, by0 - m, bx1 + m, by1 + m, side_idx + 2))
-        elif kind in ("artwork_footprint", "graphic"):
+        elif kind == "artwork_footprint":
             m = 0.05
             out.append((bx0 - m, by0 - m, bx1 + m, by1 + m, side_idx))
+        elif kind == "graphic":
+            if not _overlaps_input_movable(row["side"], bx0, by0, bx1, by1):
+                m = 0.05
+                out.append((bx0 - m, by0 - m, bx1 + m, by1 + m, side_idx))
         else:
-            if board_area <= 0.0 or text_area_by_side.get(row["side"], 0.0) <= 0.30 * board_area:
+            if (
+                (board_area <= 0.0 or text_area_by_side.get(row["side"], 0.0) <= 0.30 * board_area)
+                and not _overlaps_input_movable(row["side"], bx0, by0, bx1, by1)
+            ):
                 m = 0.05
                 out.append((bx0 - m, by0 - m, bx1 + m, by1 + m, side_idx))
     return out
 
 
+def _normalize_value_key(value: str | None) -> str:
+    """Normalize passive values so '100nF', '100n', '0.1uF' match as identical decaps."""
+    import re
+
+    raw = (value or "").strip().lower().replace(" ", "")
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*(p|n|u|µ|m)?f?$", raw)
+    if not m:
+        return raw
+    num = float(m.group(1))
+    unit = m.group(2) or ""
+    scale = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "": 1.0}[unit]
+    return f"{num * scale:.6g}F"
+
+
+def assign_identical_decaps(board: Board, intent: dict | None) -> dict[str, str]:
+    """Dynamic 1-to-1 Hungarian assignment for identical decaps targeting a multi-pin IC rail.
+
+    When >=2 decaps with identical ``(target_ref, net, lib_id, value)`` target an IC with
+    >=2 supply pins on that rail (and no explicit per-decap ``pins`` pin-lock in intent),
+    spread them 1-to-1 across the IC's distinct supply pins using deterministic Hungarian
+    matching (schematic position if available, else pin-spread order). Never alters netlist.
+    """
+    if not intent:
+        return {}
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
+
+    parts = intent.get("parts") or {}
+    by_ref = {fp.ref: fp for fp in board.footprints}
+    groups: dict[tuple[str, str, str, str], list[str]] = {}
+    for ref, meta in sorted(parts.items()):
+        role = meta.get("role")
+        claim = meta.get("target")
+        if model.is_uncertain(role) or role.get("value") != "decap" or not claim or model.is_uncertain(claim):
+            continue
+        tv = claim.get("value") or {}
+        tref, net = tv.get("ref"), tv.get("net")
+        if not tref or not net or is_ground_net(net) or tv.get("pins"):
+            continue
+        if ref not in by_ref or tref not in by_ref:
+            continue
+        fp = by_ref[ref]
+        if fp.locked or len(fp.pads) != 2:
+            continue
+        key = (tref, net, fp.lib_id, _normalize_value_key(fp.value))
+        groups.setdefault(key, []).append(ref)
+
+    assigned: dict[str, str] = {}
+    for (tref, net, _lib, _val), decap_refs in sorted(groups.items()):
+        if len(decap_refs) < 2:
+            continue
+        ic = by_ref[tref]
+        ic_pads = [p for p in ic.pads if p.net == net]
+        if len(ic_pads) < 2:
+            continue
+        # Deterministic angular order of IC supply pins around IC pad centroid
+        wpts = [ic.pad_world(p) for p in ic_pads]
+        cx = sum(pt[0] for pt in wpts) / len(wpts)
+        cy = sum(pt[1] for pt in wpts) / len(wpts)
+        ic_pads_sorted = sorted(
+            zip(ic_pads, wpts, strict=True),
+            key=lambda item: (math.atan2(item[1][1] - cy, item[1][0] - cx), str(item[0].number)),
+        )
+        decap_sorted = sorted(decap_refs, key=model.natural_key)
+        n_dec = len(decap_sorted)
+        n_pin = len(ic_pads_sorted)
+        # If more decaps than pins, tile pins cyclically so every decap gets a pin.
+        cols = [ic_pads_sorted[k % n_pin] for k in range(max(n_dec, n_pin))]
+        cost = np.zeros((n_dec, len(cols)), dtype=float)
+        use_sch = all(by_ref[r].schematic_position is not None for r in decap_sorted) and ic.schematic_position is not None
+        for r_i, dref in enumerate(decap_sorted):
+            dfp = by_ref[dref]
+            for c_i, (pad, pxy) in enumerate(cols):
+                if use_sch:
+                    # Schematic proximity tie-broken by natural pin order
+                    sx, sy = dfp.schematic_position
+                    ix, iy = ic.schematic_position
+                    ang_d = math.atan2(sy - iy, sx - ix)
+                    ang_p = math.atan2(pxy[1] - cy, pxy[0] - cx)
+                    da = abs(math.atan2(math.sin(ang_d - ang_p), math.cos(ang_d - ang_p)))
+                    cost[r_i, c_i] = da + 1e-4 * c_i
+                else:
+                    cost[r_i, c_i] = math.hypot(dfp.x - pxy[0], dfp.y - pxy[1]) + 1e-4 * c_i
+        row_ind, col_ind = linear_sum_assignment(cost)
+        for r_i, c_i in zip(row_ind, col_ind, strict=True):
+            assigned[decap_sorted[r_i]] = str(cols[c_i][0].number)
+    return assigned
+
+
+def _inject_power_w_repulsions(
+    board: Board,
+    pb: PlaceProblem,
+    intent: dict | None,
+    ref_to_idx: dict[str, int],
+) -> None:
+    """Wire datasheet/user ``intent['power_w']`` dissipation into thermal repulsions (Phase 1A)."""
+    power_map = (intent or {}).get("power_w") or {}
+    if not power_map:
+        return
+    hot_parts: list[tuple[str, int, float]] = []
+    for ref, claim in sorted(power_map.items()):
+        if model.is_uncertain(claim) or ref not in ref_to_idx:
+            continue
+        watts = float(claim.get("value") or 0.0)
+        if watts >= 0.5:
+            hot_parts.append((ref, ref_to_idx[ref], watts))
+    if not hot_parts:
+        return
+
+    parts_meta = (intent or {}).get("parts") or {}
+    sensitive_roles = frozenset({"crystal", "oscillator", "crystal_load_cap"})
+    sensitive_kw = ("vref", "lm4040", "ref30", "adr45", "ads12", "adc", "dac", "ina", "opamp", "sensor", "ntc", "therm", "electrolytic", "cp_radial")
+    sensitive_idxs: set[int] = set()
+    hot_idx_set = {idx for _, idx, _ in hot_parts}
+    for idx, fp in enumerate(board.footprints):
+        if idx in hot_idx_set:
+            continue
+        role = ((parts_meta.get(fp.ref, {}).get("role") or {}).get("value")) or ""
+        desc = f"{fp.value} {fp.lib_id} {fp.description}".lower()
+        if role in sensitive_roles or any(kw in desc for kw in sensitive_kw):
+            sensitive_idxs.add(idx)
+
+    existing_max: dict[tuple[int, int], float] = {}
+    for a, b, d_mm, _w in pb.repulsions:
+        pk = (min(a, b), max(a, b))
+        existing_max[pk] = max(existing_max.get(pk, 0.0), float(d_mm))
+
+    # Hot-to-hot thermal spreading
+    for i_h in range(len(hot_parts)):
+        _, ia, wa = hot_parts[i_h]
+        for j_h in range(i_h + 1, len(hot_parts)):
+            _, ib, wb = hot_parts[j_h]
+            if pb.parts[ia][5] and pb.parts[ib][5]:
+                continue
+            min_mm = min(15.0, max(5.0, 4.0 + 2.0 * min(wa, wb)))
+            pk = (min(ia, ib), max(ia, ib))
+            if existing_max.get(pk, 0.0) < min_mm:
+                pb.repulsions.append((ia, ib, round(min_mm, 2), 4.0))
+                existing_max[pk] = min_mm
+
+    # Hot-to-sensitive thermal protection (crystals, electrolytics, VREF/ADC/sensors)
+    for _ref, ih, watts in hot_parts:
+        min_mm = min(18.0, max(8.0, 6.0 + 2.0 * watts))
+        for isens in sorted(sensitive_idxs):
+            if pb.parts[ih][5] and pb.parts[isens][5]:
+                continue
+            pk = (min(ih, isens), max(ih, isens))
+            if existing_max.get(pk, 0.0) < min_mm:
+                pb.repulsions.append((ih, isens, round(min_mm, 2), 5.0))
+                existing_max[pk] = min_mm
+
+
+def _populate_precision_terms(
+    board: Board,
+    pb: PlaceProblem,
+    intent: dict | None,
+    part_pins: dict[tuple[str, str], list[tuple[str, int]]],
+    ref_to_idx: dict[str, int],
+    pin_of: dict[str, list[int]],
+    parts_meta: dict[str, dict],
+    *,
+    include_auto: bool,
+) -> None:
+    """Populate Phase 1A Rust O(1) precision terms (polarity, chains, matched_pairs, fronts, via_gap)."""
+    n_parts = len(board.footprints)
+    pb.reg_axis_exempt = [False] * n_parts
+    pb.front_blockers = [False] * n_parts
+
+    # Map pin index -> local (lx, ly) and part index
+    part_pin_indices: list[list[int]] = [[] for _ in range(n_parts)]
+    for pidx, (p_i, _lx, _ly) in enumerate(pb.pins):
+        part_pin_indices[p_i].append(pidx)
+
+    # Precompute IC outward cardinal normal per IC pin in IC-local coordinates
+    ic_pin_normals: dict[int, tuple[float, float]] = {}
+    ic_indices: list[int] = []
+    for idx, fp in enumerate(board.footprints):
+        is_small = 2 <= len(fp.pads) <= 4 and fp.prefix in ("C", "R", "L", "FB", "D")
+        pb.front_blockers[idx] = is_small
+        if len(fp.pads) >= 8 and fp.prefix not in ("J", "P", "H", "MH", "TP", "CN", "CON"):
+            ic_indices.append(idx)
+            pidxs = part_pin_indices[idx]
+            if not pidxs:
+                continue
+            lcx = sum(pb.pins[k][1] for k in pidxs) / len(pidxs)
+            lcy = sum(pb.pins[k][2] for k in pidxs) / len(pidxs)
+            for k in pidxs:
+                dx = pb.pins[k][1] - lcx
+                dy = pb.pins[k][2] - lcy
+                if math.hypot(dx, dy) < 0.5:
+                    continue
+                if abs(dx) >= abs(dy):
+                    ic_pin_normals[k] = (1.0 if dx > 0 else -1.0, 0.0)
+                else:
+                    ic_pin_normals[k] = (0.0, 1.0 if dy > 0 else -1.0)
+
+    # 1. Explicit intent chains & matched_pairs (always honored when present in intent)
+    seen_chains: set[tuple[int, ...]] = set()
+
+    def _add_chain(refs: list[str], weight: float, rf_inline: bool) -> None:
+        idxs = [ref_to_idx[r] for r in refs if r in ref_to_idx]
+        if len(idxs) < 3 or len(set(idxs)) != len(idxs):
+            return
+        key = tuple(idxs)
+        if key in seen_chains:
+            return
+        seen_chains.add(key)
+        # Resolve per-hop pin pairs when consecutive parts share a unique signal net
+        hop_pins: list[tuple[int, int]] = []
+        valid_hops = True
+        for a_i, b_i in itertools.pairwise(idxs):
+            shared = sorted(
+                n for n in (board.footprints[a_i].nets & board.footprints[b_i].nets)
+                if n and not is_ground_net(n)
+            )
+            if len(shared) == 1:
+                pa = part_pins.get((pb.refs[a_i], shared[0]), [])
+                pb_p = part_pins.get((pb.refs[b_i], shared[0]), [])
+                if len(pa) == 1 and len(pb_p) == 1:
+                    hop_pins.append((pa[0][1], pb_p[0][1]))
+                    continue
+            valid_hops = False
+            break
+        pb.chain_terms.append((idxs, hop_pins if valid_hops else [], weight, rf_inline))
+        for mid in idxs[1:-1]:
+            pb.reg_axis_exempt[mid] = True
+
+    for c_claim in (intent or {}).get("chains", []):
+        if model.is_uncertain(c_claim):
+            continue
+        cv = c_claim.get("value") or {}
+        w = float(cv.get("weight", 2.5))
+        if not model.is_hard(c_claim):
+            w *= 0.6
+        _add_chain(list(cv.get("refs") or ()), w, cv.get("kind") == "rf_inline")
+
+    seen_pairs: set[tuple[int, int]] = set()
+
+    def _add_matched_pair(ref_a: str, ref_b: str, anchor: str | None, weight: float, max_sep: float) -> None:
+        ia, ib = ref_to_idx.get(ref_a), ref_to_idx.get(ref_b)
+        if ia is None or ib is None or ia == ib:
+            return
+        pk = (min(ia, ib), max(ia, ib))
+        if pk in seen_pairs:
+            return
+        seen_pairs.add(pk)
+        anc_i = ref_to_idx.get(anchor) if anchor else None
+        pb.matched_pairs.append((pk[0], pk[1], anc_i, weight, max_sep))
+        pb.reg_axis_exempt[pk[0]] = True
+        pb.reg_axis_exempt[pk[1]] = True
+
+    for mp_claim in (intent or {}).get("matched_pairs", []):
+        if model.is_uncertain(mp_claim):
+            continue
+        mv = mp_claim.get("value") or {}
+        w = float(mv.get("weight", 3.0))
+        if not model.is_hard(mp_claim):
+            w *= 0.6
+        _add_matched_pair(mv["ref_a"], mv["ref_b"], mv.get("anchor"), w, float(mv.get("max_sep_mm", 4.5)))
+
+    if not include_auto:
+        return
+
+    # 2. Auto-derived PolarityTerm & ViaGapTerm for 2-pin decaps / ESD / IC-local shunts
+    default_nc = next((c for c in board.netclasses if c.name == "Default"), board.netclasses[0] if board.netclasses else None)
+    via_d = max(float(getattr(default_nc, "via_diameter", 0.5) or 0.5), float(board.rules.get("min_via_diameter") or 0.4))
+    clr = max(float(getattr(default_nc, "clearance", 0.15) or 0.15), float(board.rules.get("min_clearance") or 0.125))
+    track_w = max(float(getattr(default_nc, "track_width", 0.15) or 0.15), float(board.rules.get("min_track_width") or 0.125))
+
+    # Pre-index IC pins by non-GND net for fallback target resolution
+    ic_pins_by_net: dict[str, list[tuple[int, float, float]]] = {}
+    for ic_i in ic_indices:
+        ic_fp = board.footprints[ic_i]
+        for net_n in sorted(ic_fp.nets):
+            if not net_n or is_ground_net(net_n):
+                continue
+            for _pnum, pidx in part_pins.get((ic_fp.ref, net_n), []):
+                nx, ny = ic_pin_normals.get(pidx, (0.0, 0.0))
+                ic_pins_by_net.setdefault(net_n, []).append((pidx, nx, ny))
+
+    for idx, fp in enumerate(board.footprints):
+        role = ((parts_meta.get(fp.ref, {}).get("role") or {}).get("value")) or ""
+        if role in ("decap", "esd", "crystal_load_cap", "regulator_input_cap", "regulator_output_cap"):
+            pb.reg_axis_exempt[idx] = True
+        if pb.parts[idx][5] or len(fp.pads) != 2 or not pb.front_blockers[idx]:
+            continue
+        gnd_pads = [p for p in fp.pads if p.net and is_ground_net(p.net)]
+        sig_pads = [p for p in fp.pads if p.net and not is_ground_net(p.net)]
+        if len(gnd_pads) != 1 or len(sig_pads) != 1:
+            continue
+        g_list = part_pins.get((fp.ref, gnd_pads[0].net), [])
+        s_list = part_pins.get((fp.ref, sig_pads[0].net), [])
+        if len(g_list) != 1 or len(s_list) != 1:
+            continue
+        g_pidx, s_pidx = g_list[0][1], s_list[0][1]
+        snet = sig_pads[0].net
+
+        # Resolve target pins (prefer explicit intent target ref/pins; else IC pins on snet)
+        t_claim = (parts_meta.get(fp.ref) or {}).get("target")
+        targets: list[tuple[int, float, float]] = []
+        if t_claim and not model.is_uncertain(t_claim):
+            tv = t_claim.get("value") or {}
+            tref = tv.get("ref")
+            tnums = set(tv.get("pins") or ())
+            if tref and tref in ref_to_idx and tref != fp.ref:
+                for pnum, pidx in part_pins.get((tref, snet), []):
+                    if not tnums or pnum in tnums:
+                        nx, ny = ic_pin_normals.get(pidx, (0.0, 0.0))
+                        targets.append((pidx, nx, ny))
+        if not targets:
+            targets = ic_pins_by_net.get(snet, [])[:16]
+        if targets:
+            pol_w = 6.0 if role == "esd" else 4.5
+            pb.polarity_terms.append((idx, s_pidx, g_pidx, targets, pol_w))
+            pb.reg_axis_exempt[idx] = True
+            # Add fast GND via-gap landing probe outward from GND pad (courtyards already carry clearance)
+            pad_span = max(float(gnd_pads[0].size[0]), float(gnd_pads[0].size[1]))
+            via_r_probe = via_d / 2.0 + 0.5 * clr
+            probe_off = max(pad_span * 0.5 + via_r_probe + 0.04, 0.58)
+            pb.via_gap_terms.append((idx, g_pidx, s_pidx, via_r_probe, probe_off, 2.0))
+
+    # 3. Auto-derived matched pairs: crystal load caps + diff-pair symmetric 2-pin passives
+    xtal_caps: dict[str, list[str]] = {}
+    for ref, meta in sorted(parts_meta.items()):
+        if ((meta.get("role") or {}).get("value")) == "crystal_load_cap":
+            tref = ((meta.get("target") or {}).get("value") or {}).get("ref")
+            if tref:
+                xtal_caps.setdefault(tref, []).append(ref)
+    for xtal_ref, caps in sorted(xtal_caps.items()):
+        if len(caps) == 2:
+            _add_matched_pair(caps[0], caps[1], xtal_ref, 3.5, 4.0)
+
+    for dp_claim in (intent or {}).get("diff_pairs", []):
+        if model.is_uncertain(dp_claim):
+            continue
+        dv = dp_claim.get("value") or {}
+        pnet, nnet = dv.get("positive"), dv.get("negative")
+        if not pnet or not nnet:
+            continue
+        p_parts = {pb.refs[pb.pins[k][0]] for k in pin_of.get(pnet, [])}
+        n_parts = {pb.refs[pb.pins[k][0]] for k in pin_of.get(nnet, [])}
+        # Find pairs of identical 2-pin passives (one on P, one on N, same lib_id & prefix)
+        p_pass = [r for r in sorted(p_parts - n_parts) if len(board.fp(r).pads) == 2 and board.fp(r).prefix in ("C", "R", "L")]
+        n_pass = [r for r in sorted(n_parts - p_parts) if len(board.fp(r).pads) == 2 and board.fp(r).prefix in ("C", "R", "L")]
+        shared_ics = [r for r in sorted(p_parts & n_parts) if len(board.fp(r).pads) >= 4]
+        anchor = shared_ics[0] if shared_ics else None
+        for rp in p_pass:
+            fp_p = board.fp(rp)
+            for rn in n_pass:
+                fp_n = board.fp(rn)
+                if fp_p.lib_id == fp_n.lib_id and fp_p.prefix == fp_n.prefix:
+                    _add_matched_pair(rp, rn, anchor, 3.0, 4.5)
+                    break
+
+    # 4. Auto-derived RF inline chains from intent blocks(kind="rf_chain") & converter power chains
+    for bclaim in (intent or {}).get("blocks", []):
+        if model.is_uncertain(bclaim):
+            continue
+        bv = bclaim.get("value") or {}
+        if bv.get("kind") == "rf_chain":
+            members = list(bv.get("members") or ())
+            if len(members) >= 3:
+                _add_chain(members, 3.5, True)
+
+    # 4b. Auto-derived switching gate-drive chains (driver IC -> gate resistor -> power MOSFET),
+    #     surge/clamp TVS proximity to power switches, and precision analog Kelvin/AFE chains & matched pairs.
+    from ..eval.emc_safety import (
+        _POWER_SEMI_PKG_RE,
+        _SURGE_TVS_RE,
+        classify_instrumentation_thermal_parts,
+    )
+    from ..intent.infer import _parse_ohms
+
+    analog_refs_auto, hot_power_auto = classify_instrumentation_thermal_parts(board, intent)
+    # Build non-GND/non-power net -> refs lookup
+    sig_net_refs: dict[str, list[str]] = {}
+    for fp in board.footprints:
+        for net_n in sorted(fp.nets):
+            if net_n and not net_n.startswith("unconnected-(") and not is_ground_net(net_n):
+                sig_net_refs.setdefault(net_n, []).append(fp.ref)
+
+    power_switches = [
+        fp for fp in board.footprints
+        if fp.prefix == "Q"
+        and len(fp.pads) >= 3
+        and (
+            fp.ref in hot_power_auto
+            or bool(_POWER_SEMI_PKG_RE.search(f"{fp.value} {fp.lib_id}"))
+            or (fp.courtyard_area or 0.0) >= 15.0
+        )
+    ]
+    for qfp in power_switches:
+        q_idx = ref_to_idx.get(qfp.ref)
+        if q_idx is None:
+            continue
+        # Gate-drive chain: IC -> 2-pin gate resistor (1..220 Ohm) -> Q*
+        for qnet in sorted(qfp.nets):
+            if not qnet or is_ground_net(qnet) or is_power_net(qnet):
+                continue
+            for r_ref in sig_net_refs.get(qnet, ()):
+                if r_ref == qfp.ref:
+                    continue
+                rfp = board.fp(r_ref)
+                if rfp.prefix != "R" or len(rfp.pads) != 2:
+                    continue
+                ohms = _parse_ohms(rfp.value or "")
+                if ohms is not None and not (0.5 <= ohms <= 250.0):
+                    continue
+                other_nets = [n for n in sorted(rfp.nets) if n and n != qnet and not is_ground_net(n)]
+                for drv_net in other_nets:
+                    for d_ref in sig_net_refs.get(drv_net, ()):
+                        if d_ref in (qfp.ref, r_ref):
+                            continue
+                        dfp = board.fp(d_ref)
+                        if dfp.prefix in ("U", "IC") and len(dfp.pads) >= 4:
+                            _add_chain([d_ref, r_ref, qfp.ref], 3.5, False)
+                            break
+        # Surge/clamp TVS diode sharing a protected high-power/switching net with Q*
+        for qnet in sorted(qfp.nets):
+            if not qnet or is_ground_net(qnet):
+                continue
+            for d_ref in sig_net_refs.get(qnet, ()):
+                if d_ref == qfp.ref:
+                    continue
+                dfp = board.fp(d_ref)
+                if dfp.prefix != "D" or len(dfp.pads) != 2:
+                    continue
+                if not _SURGE_TVS_RE.search(f"{dfp.value} {dfp.lib_id}"):
+                    continue
+                d_idx = ref_to_idx.get(d_ref)
+                if d_idx is None or pb.parts[d_idx][5]:
+                    continue
+                # Pull surge TVS directly to the clamped power switch pad(s) + high affinity
+                d_sig = part_pins.get((d_ref, qnet), [])
+                q_sig = part_pins.get((qfp.ref, qnet), [])
+                if d_sig and q_sig:
+                    pb.affinities.append(([d_sig[0][1], q_sig[0][1]], 12.0))
+                    pb.reg_axis_exempt[d_idx] = True
+
+    # Precision analog AFE: matched symmetric passive pairs (Kelvin sense / bridge) & multi-stage AFE chains
+    for aref in sorted(analog_refs_auto):
+        afp = board.fp(aref)
+        anets = [
+            n for n in sorted(afp.nets)
+            if n and not n.startswith("unconnected-(") and not is_ground_net(n) and not is_power_net(n)
+        ]
+        # Group identical 2-pin passives attached to distinct signal pins of this precision analog IC
+        by_sig_sig: dict[tuple[str, str, str], list[str]] = {}
+        for anet in anets:
+            for pref in sig_net_refs.get(anet, ()):
+                if pref == aref:
+                    continue
+                pfp = board.fp(pref)
+                if pfp.prefix in ("R", "C") and len(pfp.pads) == 2:
+                    key = (pfp.prefix, (pfp.value or "").strip().lower(), pfp.lib_id)
+                    if pref not in by_sig_sig.setdefault(key, []):
+                        by_sig_sig[key].append(pref)
+        for _key, prefs in sorted(by_sig_sig.items()):
+            if len(prefs) == 2:
+                _add_matched_pair(prefs[0], prefs[1], aref, 3.0, 5.0)
+        # Multi-stage analog AFE chain: analog IC A -> 2-pin series passive -> analog IC B
+        for anet in anets:
+            for pref in sig_net_refs.get(anet, ()):
+                if pref == aref:
+                    continue
+                pfp = board.fp(pref)
+                if pfp.prefix != "R" or len(pfp.pads) != 2:
+                    continue
+                for n2 in sorted(pfp.nets):
+                    if not n2 or n2 == anet or is_ground_net(n2) or is_power_net(n2):
+                        continue
+                    for bref in sig_net_refs.get(n2, ()):
+                        if bref in (aref, pref) or bref not in analog_refs_auto or bref <= aref:
+                            continue
+                        _add_chain([aref, pref, bref], 2.5, False)
+
+    # 5. Soft IC Fanout Corridor FrontZones (1.65 mm outward per perimeter non-GND IC signal pin)
+    half_w = max(0.16, (track_w + clr) * 0.5)
+    front_len = 1.65
+    front_w = 9.0
+    for ic_i in ic_indices:
+        ic_fp = board.footprints[ic_i]
+        # Map each pin index of ic_i back to its net
+        for net_n in sorted(ic_fp.nets):
+            if not net_n or is_ground_net(net_n):
+                continue
+            exempt = sorted({pb.pins[k][0] for k in pin_of.get(net_n, []) if pb.pins[k][0] != ic_i})
+            for _pnum, pidx in part_pins.get((ic_fp.ref, net_n), []):
+                norm = ic_pin_normals.get(pidx)
+                if norm is None:
+                    continue
+                _, lx, ly = pb.pins[pidx]
+                nx, ny = norm
+                if nx > 0.5:
+                    rect = (lx + 0.15, ly - half_w, lx + front_len, ly + half_w)
+                elif nx < -0.5:
+                    rect = (lx - front_len, ly - half_w, lx - 0.15, ly + half_w)
+                elif ny > 0.5:
+                    rect = (lx - half_w, ly + 0.15, lx + half_w, ly + front_len)
+                else:
+                    rect = (lx - half_w, ly - front_len, lx + half_w, ly - 0.15)
+                pb.front_zones.append((ic_i, rect[0], rect[1], rect[2], rect[3], exempt, front_w))
+
+
 def build(board: Board, *, side_policy: str = "expert", intent: dict | None = None,
           floorplan: bool = False, reserve: bool | None = None,
           inflations: dict[str, float] | None = None,
-          fixed_override: dict[str, str] | None = None) -> PlaceProblem:
+          fixed_override: dict[str, str] | None = None,
+          precision_terms: bool | None = None) -> PlaceProblem:
     from .mechanical import access_geometry
 
     fixed = dict(fixed_override) if fixed_override is not None else fixed_parts(board, intent)
@@ -413,15 +1047,24 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
     dru_path = Path(src_path).with_suffix(".kicad_dru") if src_path else None
     nc_clearances = dru_mod.extract_netclass_clearances(dru_path, board)
     net_to_nc = {n.name: n.netclass for n in board.nets}
+    nc_by_name = {nc.name: float(nc.clearance or 0.0) for nc in board.netclasses}
+    default_nc_clr = max(nc_by_name.get("Default", 0.0), float(board.rules.get("min_clearance") or 0.0), 0.15)
     hv_inflations: dict[str, float] = {}
-    if nc_clearances:
-        for fp in board.footprints:
-            if fp.ref in fixed:
-                continue
-            fp_ncs = {net_to_nc[p.net] for p in fp.pads if p.net and p.net in net_to_nc}
-            hv_clr = max((nc_clearances.get((nc, nc), 0.0) for nc in fp_ncs), default=0.0)
-            if hv_clr >= 1.2:
-                hv_inflations[fp.ref] = min(1.15, max(0.5 * hv_clr, hv_clr - 0.45))
+    for fp in board.footprints:
+        if fp.ref in fixed:
+            continue
+        fp_ncs = {net_to_nc[p.net] for p in fp.pads if p.net and p.net in net_to_nc}
+        if not fp_ncs:
+            continue
+        dru_clr = max((nc_clearances.get((nc, nc), 0.0) for nc in fp_ncs), default=0.0) if nc_clearances else 0.0
+        nc_clr = max((nc_by_name.get(nc, 0.0) for nc in fp_ncs), default=0.0)
+        eff_clr = max(dru_clr, nc_clr)
+        if eff_clr >= 1.2:
+            hv_inflations[fp.ref] = min(1.15, max(0.5 * eff_clr, eff_clr - 0.45))
+        elif eff_clr > max(default_nc_clr + 0.05, 0.40):
+            # Mid-voltage netclasses (e.g. 48V=0.60mm, 100V=0.80mm): standard IPC courtyards
+            # provide ~0.25mm margin per side (~0.50mm pad-to-pad); add shortfall + safety margin.
+            hv_inflations[fp.ref] = min(0.85, max(0.0, eff_clr - 0.42))
     if hv_inflations:
         merged_inf = dict(inflations or {})
         for r, v in hv_inflations.items():
@@ -533,6 +1176,8 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
         pb.net_names.append(net)
     parts = (intent or {}).get("parts", {})
     ref_to_idx = {ref: idx for idx, ref in enumerate(pb.refs)}
+    use_precision = floorplan if precision_terms is None else bool(precision_terms)
+    decap_pin_assign = assign_identical_decaps(board, intent) if use_precision else {}
     for ref, part in sorted(parts.items()):
         role, claim = part.get("role"), part.get("target")
         if model.is_uncertain(role) or not claim:
@@ -558,6 +1203,8 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
         if model.is_uncertain(claim) or target_ref == ref or target_ref not in boxes:
             continue
         numbers = set(target.get("pins") or [])
+        if kind == "decap" and not numbers and ref in decap_pin_assign:
+            numbers = {decap_pin_assign[ref]}
         shared = {net} if net else board.fp(ref).nets & board.fp(target_ref).nets
         if kind == "decap" and not net:
             continue
@@ -861,11 +1508,64 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
     two_sided = "F" in sides.values() and "B" in sides.values()
     pb.holes.extend(placement_obstacle_holes(board, set(fixed), two_sided))
     pb.side_obstacles = side_obstacle_rects(board, set(fixed))
-    # Build passive regularity groups matching metrics.regularity (same lib_id & side, >= 2 members).
-    group_counts: dict[tuple[str, str], int] = {}
-    for fp in board.footprints:
+    if side_policy == "auto_bga_backside":
+        pb.side_obstacles.extend(_bga_backside_via_obstacles(board, sides))
+    # 3D enclosure height ceilings from optional intent['height_zones'] + parts.<ref>.height_mm
+    parts_meta_h = (intent or {}).get("parts") or {}
+    pb.part_heights = [
+        float(hc.get("value") or 0.0)
+        if (hc := (parts_meta_h.get(fp.ref) or {}).get("height_mm")) and not model.is_uncertain(hc)
+        else 0.0
+        for fp in board.footprints
+    ]
+    for hz_claim in (intent or {}).get("height_zones") or ():
+        if model.is_uncertain(hz_claim):
+            continue
+        hzv = hz_claim.get("value") or {}
+        poly_pts = hzv.get("polygon") or ()
+        if len(poly_pts) < 3:
+            continue
+        xs_h = [float(pt[0]) for pt in poly_pts]
+        ys_h = [float(pt[1]) for pt in poly_pts]
+        side_str = hzv.get("side") or "F"
+        sc_h = 0 if side_str == "F" else (1 if side_str == "B" else 2)
+        pb.height_zones.append((min(xs_h), min(ys_h), max(xs_h), max(ys_h), sc_h, float(hzv.get("max_height_mm", 0.0))))
+    # Build unified physical package-size regularity groups (mixing R/C/L/FB and small signal D
+    # of matching body size on the same side, plus a dedicated indicator LED bar group).
+    def _reg_group_key(fp: Footprint, side_str: str) -> tuple[str, str] | None:
+        lib_val = f"{fp.lib_id} {fp.value}".lower()
+        if fp.prefix in ("D", "LED", "LD") and len(fp.pads) <= 4 and ("led" in lib_val or fp.prefix in ("LED", "LD")):
+            return ("led_bar", side_str)
+        has_th = any(p.kind == "thru_hole" for p in fp.pads)
+        lx0, ly0, lx1, ly1 = local_box(fp)
+        long_mm = max(lx1 - lx0, ly1 - ly0)
         if fp.prefix in PASSIVE_PREFIXES and len(fp.pads) <= 3:
-            key = (fp.lib_id, sides[fp.ref])
+            if has_th:
+                bucket = "tht_s" if long_mm <= 7.0 else ("tht_m" if long_mm <= 13.0 else "tht_l")
+            elif long_mm <= 1.85:
+                bucket = "smd_micro"
+            elif long_mm <= 3.15:
+                bucket = "smd_0603"
+            elif long_mm <= 4.30:
+                bucket = "smd_0805"
+            elif long_mm <= 6.20:
+                bucket = "smd_1206"
+            else:
+                bucket = "smd_large"
+            return (bucket, side_str)
+        if fp.prefix == "D" and len(fp.pads) <= 3:
+            if any(tok in lib_val for tok in ("tvs", "smb", "smc", "sma", "smf", "to-", "d2pak", "dpak", "bridge")):
+                return None
+            if has_th and long_mm <= 13.0:
+                return ("tht_s" if long_mm <= 7.0 else "tht_m", side_str)
+            if not has_th and long_mm <= 4.30:
+                return ("smd_0603" if long_mm <= 3.15 else "smd_0805", side_str)
+        return None
+
+    fp_reg_keys = [_reg_group_key(fp, sides[fp.ref]) for fp in board.footprints]
+    group_counts: dict[tuple[str, str], int] = {}
+    for key in fp_reg_keys:
+        if key is not None:
             group_counts[key] = group_counts.get(key, 0) + 1
     group_ids: dict[tuple[str, str], int] = {}
     next_gid = 1
@@ -873,14 +1573,127 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
         if cnt >= 2:
             group_ids[key] = next_gid
             next_gid += 1
-    pb.reg_groups = [
-        group_ids.get((fp.lib_id, sides[fp.ref]), 0)
-        if (fp.prefix in PASSIVE_PREFIXES and len(fp.pads) <= 3)
-        else 0
-        for fp in board.footprints
-    ]
-    pb.w_reg = 2.2 if any(pb.reg_groups) else 0.0
+    pb.reg_groups = [group_ids.get(key, 0) if key is not None else 0 for key in fp_reg_keys]
+    pb.w_reg = 3.0 if any(pb.reg_groups) else 0.0
+    # High-current power backbone affinities: pull movable power switches, shunts, and fuses
+    # tightly toward their heavy power terminals so high-current outer copper trunks stay short.
+    from ..route.hv_mains import infer_high_current_nets
+
+    hc_nets = infer_high_current_nets(board, intent)
+    for nname, hc_info in sorted(hc_nets.items()):
+        heavy_refs = [fp.ref for fp, _pad, _pt in hc_info["heavy_pads"] if fp.ref in ref_to_idx]
+        if len(heavy_refs) < 2:
+            continue
+        amps = float(hc_info.get("current_a") or 6.0)
+        hc_w = min(14.0, max(6.0, 0.85 * amps))
+        for ra, rb in itertools.combinations(heavy_refs, 2):
+            ia, ib = ref_to_idx[ra], ref_to_idx[rb]
+            if pb.parts[ia][5] and pb.parts[ib][5]:
+                continue
+            pa_list = part_pins.get((ra, nname), [])
+            pb_list = part_pins.get((rb, nname), [])
+            if pa_list and pb_list:
+                pb.affinities.append(([pa_list[0][1], pb_list[0][1]], hc_w))
+
+    _inject_power_w_repulsions(board, pb, intent, ref_to_idx)
+    _populate_split_plane_domains(board, pb, part_pins, ref_to_idx)
+    _populate_precision_terms(
+        board, pb, intent, part_pins, ref_to_idx, pin_of, parts, include_auto=use_precision
+    )
     return pb
+
+
+def _populate_split_plane_domains(
+    board: Board,
+    pb: PlaceProblem,
+    part_pins: dict[tuple[str, str], list[tuple[int, int]]],
+    ref_to_idx: dict[str, int],
+) -> None:
+    """Compile disjoint split ground-plane and partial power-plane zones into Rust ``domain_terms``."""
+    from . import domains
+
+    all_pins_by_part: dict[int, list[int]] = {}
+    for pin_idx, (part_idx, _lx, _ly) in enumerate(pb.pins):
+        all_pins_by_part.setdefault(part_idx, []).append(pin_idx)
+
+    gnd_direct: dict[str, str] = {}
+    gnd_inferred: dict[str, str] = {}
+    gnd_zones_by_net = domains.split_ground_plane_zones(board)
+    if len(gnd_zones_by_net) >= 2:
+        gnd_direct, gnd_inferred, bridges = domains.classify_split_ground_parts(board, gnd_zones_by_net)
+        rings_by_net: dict[str, list[list[tuple[float, float]]]] = {}
+        for net, polys in gnd_zones_by_net.items():
+            rings: list[list[tuple[float, float]]] = []
+            for poly in polys:
+                coords = [(round(float(x), 4), round(float(y), 4)) for x, y in list(poly.exterior.coords)[:-1]]
+                if len(coords) >= 3:
+                    rings.append(coords)
+            if rings:
+                rings_by_net[net] = rings
+        if len(rings_by_net) >= 2:
+            for fp in board.footprints:
+                idx = ref_to_idx.get(fp.ref)
+                if idx is None or pb.parts[idx][5]:
+                    continue
+                if fp.ref in gnd_direct:
+                    gnet = gnd_direct[fp.ref]
+                    rings = rings_by_net.get(gnet)
+                    if not rings:
+                        continue
+                    gnd_pins = [pidx for _pad_i, pidx in part_pins.get((fp.ref, gnet), ())]
+                    t_pins = all_pins_by_part.get(idx, []) if len(fp.pads) <= 4 else gnd_pins
+                    pb.domain_terms.append((idx, rings, t_pins, True, 24.0))
+                elif fp.ref in gnd_inferred:
+                    gnet = gnd_inferred[fp.ref]
+                    rings = rings_by_net.get(gnet)
+                    if not rings:
+                        continue
+                    t_pins = all_pins_by_part.get(idx, []) if len(fp.pads) <= 4 else []
+                    pb.domain_terms.append((idx, rings, t_pins, True, 14.0))
+                elif fp.ref in bridges:
+                    for gnet in sorted(bridges[fp.ref]):
+                        rings = rings_by_net.get(gnet)
+                        gnd_pins = [pidx for _pad_i, pidx in part_pins.get((fp.ref, gnet), ())]
+                        if rings and gnd_pins:
+                            pb.domain_terms.append((idx, rings, gnd_pins, False, 20.0))
+
+    # Partial / split power-plane zones (e.g. In2.Cu 12V vs PSU+5V): tuned lower weight than split GND
+    # so Rick Hartley ground return-path continuity always wins ties while eliminating wandering power stubs.
+    pwr_zones_by_net = domains.split_power_plane_zones(board)
+    if len(pwr_zones_by_net) >= 2:
+        from shapely.ops import unary_union
+
+        pwr_direct = domains.classify_split_power_parts(board, pwr_zones_by_net)
+        pwr_rings: dict[str, list[list[tuple[float, float]]]] = {}
+        pwr_unions = {net: unary_union(polys) for net, polys in pwr_zones_by_net.items()}
+        gnd_unions = {net: unary_union(polys) for net, polys in gnd_zones_by_net.items()}
+        for net, polys in pwr_zones_by_net.items():
+            rings = []
+            for poly in polys:
+                coords = [(round(float(x), 4), round(float(y), 4)) for x, y in list(poly.exterior.coords)[:-1]]
+                if len(coords) >= 3:
+                    rings.append(coords)
+            if rings:
+                pwr_rings[net] = rings
+        if len(pwr_rings) >= 2:
+            for fp in board.footprints:
+                idx = ref_to_idx.get(fp.ref)
+                if idx is None or pb.parts[idx][5] or fp.ref not in pwr_direct:
+                    continue
+                pnet = pwr_direct[fp.ref]
+                rings = pwr_rings.get(pnet)
+                if not rings:
+                    continue
+                # Guard: if the part also has a split-GND assignment whose polygon is disjoint from this
+                # power pour, skip the power pull so we never fight the primary GND domain constraint.
+                assigned_gnd = gnd_direct.get(fp.ref) or gnd_inferred.get(fp.ref)
+                if assigned_gnd and assigned_gnd in gnd_unions and pwr_unions[pnet].intersection(gnd_unions[assigned_gnd]).area < 1.0:
+                    continue
+                p_pins = [pidx for _pad_i, pidx in part_pins.get((fp.ref, pnet), ())]
+                if not p_pins:
+                    continue
+                t_pins = all_pins_by_part.get(idx, []) if len(fp.pads) <= 4 else p_pins
+                pb.domain_terms.append((idx, rings, t_pins, len(fp.pads) <= 4, 11.0))
 
 
 def rust_problem(pb: PlaceProblem, *, w_hpwl: float = 1.0, w_cross: float = 2.0, gap: float = GAP_MM,
@@ -930,6 +1743,24 @@ def rust_problem(pb: PlaceProblem, *, w_hpwl: float = 1.0, w_cross: float = 2.0,
     if eff_w_reg > 0.0 and any(pb.reg_groups):
         kwargs["reg_groups"] = pb.reg_groups
         kwargs["w_reg"] = eff_w_reg
+    if any(pb.reg_axis_exempt):
+        kwargs["reg_axis_exempt"] = pb.reg_axis_exempt
+    if pb.polarity_terms:
+        kwargs["polarity_terms"] = pb.polarity_terms
+    if pb.chain_terms:
+        kwargs["chain_terms"] = pb.chain_terms
+    if pb.matched_pairs:
+        kwargs["matched_pairs"] = pb.matched_pairs
+    if pb.front_zones:
+        kwargs["front_zones"] = pb.front_zones
+        kwargs["front_blockers"] = pb.front_blockers
+    if pb.via_gap_terms:
+        kwargs["via_gap_terms"] = pb.via_gap_terms
+    if pb.height_zones and any(h > 0.0 for h in pb.part_heights):
+        kwargs["part_heights"] = pb.part_heights
+        kwargs["height_zones"] = pb.height_zones
+    if pb.domain_terms:
+        kwargs["domain_terms"] = pb.domain_terms
     return PlacementProblem(*args, **kwargs)
 
 

@@ -159,7 +159,7 @@ NON_TOOL_NAMES = {
     "sch_lib_found", "pcb_lib_found", "sch_lib_path", "pcb_lib_path",
     "pcb_only", "sch_only",
     # Parameter names.
-    "lib_path", "lib_ref",
+    "lib_path", "lib_ref", "sch_path",
 }
 
 #: Prefixes this server uses for tool names. A backticked identifier

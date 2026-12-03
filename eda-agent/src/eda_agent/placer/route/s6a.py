@@ -20,6 +20,7 @@ coverages are compared: gate C3, coverage with S6a >= without.
 from __future__ import annotations
 
 import argparse
+import inspect
 import itertools
 import json
 import math
@@ -38,7 +39,8 @@ from ..macro import Instance, MTrack, MVia
 from ..macro_proof import apply_instance
 from ..toolchain import RUNTIME_DIR, sha256_file
 from . import drc, dru
-from .bga_escape import plan_bga_escapes
+from .bga_escape import plan_bga_escapes, plan_fine_pitch_perimeter_escapes
+from .bus_match import apply_bus_matching, plan_rf_controlled_traces
 from .check import route_check
 from .copper import pad_layers
 from .fanout import (
@@ -52,7 +54,7 @@ from .fanout import (
     traps_pads,
 )
 from .freerouting import RouterConfig
-from .hv_mains import plan_mains_highways
+from .hv_mains import plan_high_current_trunks, plan_mains_highways
 from .pairs import route_pair, rule_for
 
 LINK_MAX_MM = 5.0  # declared: straight-line decap-to-pin eligibility; farther is a placement problem
@@ -93,8 +95,7 @@ def _orthogonalize_square_pth_exits(board: Board, tracks: list[dict]) -> list[di
             if pnet == net:
                 continue
             d2 = (mx - fx) ** 2 + (my - fy) ** 2
-            if d2 < best:
-                best = d2
+            best = min(best, d2)
         return best
 
     out: list[dict] = []
@@ -192,7 +193,9 @@ def _pair_pad_xy(board: Board, pos: str, neg: str) -> list[tuple[float, float]]:
 
 
 def _route_pairs(board: Board, pairs: list[tuple[str, str]], *, fixed: list[dict],
-                 reservations: list[dict] | None = None, retry_coarse: bool = False) -> dict:
+                 reservations: list[dict] | None = None, retry_coarse: bool = False,
+                 intent: dict | None = None,
+                 pair_claims: dict[tuple[str, str], dict] | None = None) -> dict:
     """Route the pairs one after another; a pair that fails goes to the front of the next round.
 
     Measured on StickHub: 6 of 8 pairs route alone but only 4 in netlist order, because an earlier pair
@@ -200,6 +203,7 @@ def _route_pairs(board: Board, pairs: list[tuple[str, str]], *, fixed: list[dict
     already tried, or after ``PAIR_ROUNDS``.  The best round wins (most pairs, then least copper).
     """
     reservations = list(reservations or [])
+    pair_claims = pair_claims or {}
     order, seen, best, rounds = list(pairs), set(), None, []
     for _ in range(PAIR_ROUNDS):
         if tuple(order) in seen:
@@ -207,7 +211,9 @@ def _route_pairs(board: Board, pairs: list[tuple[str, str]], *, fixed: list[dict
         seen.add(tuple(order))
         copper, rows, failed, ok = [], {}, [], []
         for pos, neg in order:
-            rule = rule_for(board, pos)
+            rule = rule_for(
+                board, pos, intent=intent, pair_claim=pair_claims.get((pos, neg)), neg_net=neg,
+            )
             relaxed = None
             res = route_pair(board, pos, neg, rule, fixed=fixed + copper + reservations, retry_coarse=retry_coarse)
             if res.failed is not None and reservations:
@@ -306,11 +312,21 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
          escapes: bool = True, escape_signals: bool = False, microvia: str = "auto",
          power_first: bool = False, retry_coarse: bool = False,
          mains_highways: bool = True,
+         rf_traces: bool = True,
+         bus_match: bool = True,
          dru_eff: dict[str, float] | None = None) -> dict:
     locked_pre = _existing_locked_copper(board)
     fixed: list[dict] = list(locked_pre)
     n_pre = len(locked_pre)
-    report: dict = {"pairs": [], "links": [], "taps": [], "escapes": [], "mains_highways": []}
+    report: dict = {
+        "pairs": [],
+        "links": [],
+        "taps": [],
+        "escapes": [],
+        "mains_highways": [],
+        "rf_traces": [],
+        "bus_matching": [],
+    }
     layers = [cl.canonical for cl in board.copper_layers]
     board_refs = {fp.ref for fp in board.footprints}
     # A tap is locked copper with a through via. It is made only for a net that owns an inner plane,
@@ -327,6 +343,10 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
         if mh["copper"]:
             fixed.extend(mh["copper"])
         report["mains_highways"] = mh["rows"]
+        hc = plan_high_current_trunks(board, intent, fixed=fixed)
+        if hc["copper"]:
+            fixed.extend(hc["copper"])
+        report["high_current_trunks"] = hc["rows"]
 
     reservations: list[dict] = []
     if pairs and not power_first:
@@ -340,6 +360,7 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
 
     def route_confirmed_pairs() -> None:
         confirmed = []
+        claims_by_pair: dict[tuple[str, str], dict] = {}
         for claim in intent.get("diff_pairs", []):
             pos, neg = claim["value"]["positive"], claim["value"]["negative"]
             if claim["value"].get("routing_eligible") is False and not claim.get("confirmed_by_user"):
@@ -349,16 +370,33 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
                 report["pairs"].append({"pair": [pos, neg], "routed": False, "failed": "pair not confirmed by the intent"})
             else:
                 confirmed.append((pos, neg))
+                claims_by_pair[(pos, neg)] = claim
+        rp_params = inspect.signature(_route_pairs).parameters
+        extra_rp: dict = {}
+        if "intent" in rp_params:
+            extra_rp["intent"] = intent
+        if "pair_claims" in rp_params:
+            extra_rp["pair_claims"] = claims_by_pair
         if not power_first and reservations:
-            best = _route_pairs(board, confirmed, fixed=fixed, reservations=reservations, retry_coarse=retry_coarse)
+            best = _route_pairs(
+                board, confirmed, fixed=fixed, reservations=reservations,
+                retry_coarse=retry_coarse, **extra_rp,
+            )
         else:
-            best = _route_pairs(board, confirmed, fixed=fixed, retry_coarse=retry_coarse)
+            best = _route_pairs(
+                board, confirmed, fixed=fixed, retry_coarse=retry_coarse, **extra_rp,
+            )
         report["pairs"].extend(best["rows"])
         report["pair_rounds"] = best["rounds"]
         fixed.extend(best["copper"])
 
     if pairs and not power_first:
         route_confirmed_pairs()
+    if rf_traces and not power_first:
+        rf_res = plan_rf_controlled_traces(board, intent, fixed=fixed)
+        if rf_res["copper"]:
+            fixed.extend(rf_res["copper"])
+        report["rf_traces"] = rf_res["rows"]
     plane_links: list[tuple[dict, tuple[str, str], tuple[str, str]]] = []  # row, cap pad, IC pin: both tap the pour
     linked: set[tuple[str, str]] = set()  # (cap, net) joined to its pin by surface copper
     linked_target: dict[tuple[str, str], tuple[str, str]] = {}  # (cap, net) -> (target_ic_ref, pin_num)
@@ -420,6 +458,7 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
                     else f"no via site joins the two sides within {LINK_MAX_MM} mm"
                 )
     escaped_pads: set[tuple[str, str]] = set()
+    fp_esc: dict = {}
     if escapes:
         routed_pair_nets = {
             n for r in report["pairs"] if r.get("routed") for n in (r.get("pair") or ())
@@ -433,11 +472,26 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
         esc = plan_bga_escapes(board, intent, fixed=fixed, already_handled=already_handled,
                                include_signals=escape_signals, microvia=microvia, dru_eff=dru_eff)
         fixed.extend(esc["copper"])
-        report["escapes"] = esc["rows"]
+        report["escapes"] = list(esc["rows"])
         if esc["packages"]:
             report["bga_packages"] = esc["packages"]
         escaped_pads = {(r["ref"], r["pad"]) for r in esc["rows"] if r.get("routed")}
+        fp_esc = plan_fine_pitch_perimeter_escapes(
+            board, intent, fixed=fixed, already_handled=already_handled | escaped_pads, dru_eff=dru_eff,
+        )
+        if fp_esc["copper"]:
+            fixed.extend(fp_esc["copper"])
+        if fp_esc["rows"]:
+            report["escapes"].extend(fp_esc["rows"])
+        if fp_esc["packages"]:
+            report["fine_pitch_packages"] = fp_esc["packages"]
+        # Mark signal stubs and tapped plane stubs as handled so later power taps do not duplicate them.
+        for r in fp_esc["rows"]:
+            if r.get("routed") and (r.get("kind") == "qfn_perimeter_plane_tap" or r.get("net") not in pours):
+                escaped_pads.add((r["ref"], r["pad"]))
     tap_items: list[tuple[dict, dict, dict]] = []
+    if escapes and fp_esc.get("taps"):
+        tap_items.extend(fp_esc["taps"])
     if taps:
         by_canon = {cl.name: cl.canonical for cl in board.copper_layers}
         users: dict[int, int] = {}  # id(via) -> pads on it
@@ -566,7 +620,23 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
     settle_plane_links(report, plane_links)
     if pairs and power_first:
         route_confirmed_pairs()
-    return {"copper": fixed[n_pre:], "report": report, "taps": tap_items, "plane_links": plane_links}
+    if rf_traces and power_first:
+        rf_res = plan_rf_controlled_traces(board, intent, fixed=fixed)
+        if rf_res["copper"]:
+            fixed.extend(rf_res["copper"])
+        report["rf_traces"] = rf_res["rows"]
+    planned_copper = fixed[n_pre:]
+    if bus_match:
+        bm = apply_bus_matching(
+            board,
+            intent,
+            planned_copper,
+            fixed=fixed[:n_pre],
+            inner_stripline_only=True,
+        )
+        planned_copper = bm["copper"]
+        report["bus_matching"] = bm["groups"]
+    return {"copper": planned_copper, "report": report, "taps": tap_items, "plane_links": plane_links}
 
 
 def settle_plane_links(report: dict, plane_links: list) -> None:

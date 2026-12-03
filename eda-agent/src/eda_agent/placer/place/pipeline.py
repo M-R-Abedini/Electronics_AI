@@ -43,9 +43,9 @@ from . import (
     rigid,
 )
 
-SA_MOVES_PER_PART = 4000  # declared: annealing budget scales with movable parts ...
+SA_MOVES_PER_PART = 2500  # declared: adaptive annealing budget scales cleanly across small and >=300-part boards
 SA_MIN_MOVES = 200_000
-SA_MAX_MOVES = 300_000  # ... within a fixed cap (deterministic, keeps S0-S5 under 5 minutes on video)
+SA_MAX_MOVES = 1_200_000  # raised from 300k in Phase 1A to prevent SA starvation on >=175-part boards
 MODES = ("analytical", "sa_only")
 W_CROSS = 2.0  # declared: cost of one pin-pair crossing in mm of wirelength
 LEGALIZE_STEP_MM = 0.2
@@ -132,11 +132,15 @@ def normalize_strategy(strategy: dict | None) -> dict:
 def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | None = None,
                floorplan: bool = False, reserve: bool = False, rigid_blocks: bool = False,
                budget_divisor: int = 1, w_reg: float | None = None, w_cross_override: float | None = None,
-               soft_overlap_phase: bool = True, _allow_domain_split: bool = True) -> tuple:
+               soft_overlap_phase: bool = True, precision_terms: bool = True,
+               _allow_domain_split: bool = True) -> tuple:
     """S1 to S5 on the IR with one global stage; returns (placed board, stage report)."""
     t0 = time.monotonic()
     timings: dict[str, float] = {}
-    pb = problem.build(board, side_policy=side_policy, intent=intent, floorplan=floorplan, reserve=reserve)
+    pb = problem.build(
+        board, side_policy=side_policy, intent=intent, floorplan=floorplan,
+        reserve=reserve, precision_terms=precision_terms,
+    )
     if _allow_domain_split:
         doms = domains.decompose_isolated_domains(board, set(pb.fixed))
         if doms:
@@ -154,6 +158,7 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
                     intent=sub_intent, floorplan=floorplan, reserve=reserve,
                     rigid_blocks=rigid_blocks, budget_divisor=max(1, budget_divisor),
                     w_reg=w_reg, w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase,
+                    precision_terms=precision_terms,
                     _allow_domain_split=False,
                 )
                 for ref in dom_movable:
@@ -241,7 +246,22 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
     large = movable >= LARGE_LEGALIZE_MOVABLE
     legalize_step = max(LEGALIZE_STEP_MM, diag / LARGE_LEGALIZE_RINGS) if large else LEGALIZE_STEP_MM
     retry_step = max(LEGALIZE_STEP_MM, legalize_step * 0.75) if large else LEGALIZE_STEP_MM / 2
-    failed = core.legalize(legalize_step, diag, priority)
+    # Place large ICs/packages (>= 12 mm^2) ahead of small block passives so tiny decaps cannot crowd out ICs.
+    def _large_ic_first(prio_list: list[int]) -> list[int]:
+        big_ics = [
+            idx for idx, p in enumerate(solver_pb.parts)
+            if not p[5] and (p[2] - p[0]) * (p[3] - p[1]) >= 12.0
+        ]
+        seen_p: set[int] = set()
+        merged_p: list[int] = []
+        for idx in big_ics + list(prio_list):
+            if idx not in seen_p:
+                seen_p.add(idx)
+                merged_p.append(idx)
+        return merged_p
+
+    eff_priority = _large_ic_first(priority)
+    failed = core.legalize(legalize_step, diag, eff_priority)
     retries = 0
     while failed and retries < LEGALIZE_RETRIES:  # deterministic retry: the parts left over go first
         retries += 1
@@ -257,7 +277,7 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
         tunnel_poses = core.positions()
         tunnel_failed = list(failed)
         core.set_positions(pre_tunnel_poses)
-        fb_failed = core.legalize(legalize_step, diag, priority)
+        fb_failed = core.legalize(legalize_step, diag, eff_priority)
         if fb_failed:
             core.set_positions(pre_tunnel_poses)
             fb_failed = core.legalize(retry_step, diag, sorted(set(fb_failed)))
@@ -267,6 +287,28 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
         else:
             core.set_positions(tunnel_poses)
             failed = tunnel_failed
+    if failed and any(obs[4] in (0, 1) for obs in solver_pb.side_obstacles):
+        # Phase 1A S4 Rescue 1: cosmetic board-level silkscreen text/graphics (side codes 0/1) must
+        # never prevent a real IC/component from legalizing (hard obstacles use side codes 2/3).
+        hard_only_pb = copy.copy(solver_pb)
+        hard_only_pb.side_obstacles = [obs for obs in solver_pb.side_obstacles if obs[4] not in (0, 1)]
+        rescue_core = problem.rust_problem(hard_only_pb, w_cross=w_cross, w_reg=w_reg)
+        rescue_core.set_positions(start_poses)
+        rescue_failed = rescue_core.legalize(retry_step, max(diag, 100.0), sorted(set(failed)))
+        if len(rescue_failed) < len(failed):
+            core = rescue_core
+            solver_pb = hard_only_pb
+            failed = rescue_failed
+    if failed and hasattr(core, "anneal_soft_tunnel"):
+        # Phase 1A S4 Rescue 2: short overlap-resolving soft_tunnel + fine re-legalization (failed parts first)
+        # so a 1-2 part S4 collision does not force S5 SA to skip completely.
+        rescue_poses = core.positions()
+        core.anneal_soft_tunnel(min(25_000, max(8_000, 300 * movable)), seed ^ 0x54_52_45, max(diag * 0.2, 2.0), 0.25)
+        rf2 = core.legalize(0.10, max(diag, 100.0), sorted(set(failed)))
+        if len(rf2) < len(failed):
+            failed = rf2
+        else:
+            core.set_positions(rescue_poses)
     after_legalize = core.cost()
     timings["s4"] = round(time.monotonic() - t, 2)
     t = time.monotonic()
@@ -641,7 +683,7 @@ def _resolve_silk_graphic_overlaps(placed, pb, solver_pb, core, retained, macros
 def _solve(board, *, side_policy: str, mode: str, seed: int, intent: dict | None, floorplan: bool,
            reserve: bool = False, rigid_blocks: bool = False, budget_divisor: int = 1,
            w_reg: float | None = None, w_cross_override: float | None = None,
-           soft_overlap_phase: bool = True) -> tuple:
+           soft_overlap_phase: bool = True, precision_terms: bool = True) -> tuple:
     """S1 to S5.  ``best`` (default) runs both global stages and keeps the legal result of lower cost.
 
     DG-F1 evidence: the analytical start won on ecc83 and pic_programmer, the
@@ -652,12 +694,14 @@ def _solve(board, *, side_policy: str, mode: str, seed: int, intent: dict | None
         return _solve_one(board, side_policy=side_policy, mode=mode, seed=seed, intent=intent,
                           floorplan=floorplan, reserve=reserve, rigid_blocks=rigid_blocks,
                           budget_divisor=budget_divisor, w_reg=w_reg,
-                          w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase)
+                          w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase,
+                          precision_terms=precision_terms)
     t0 = time.monotonic()
     results = [(m, *_solve_one(board, side_policy=side_policy, mode=m, seed=seed, intent=intent,
                                floorplan=floorplan, reserve=reserve, rigid_blocks=rigid_blocks,
                                budget_divisor=budget_divisor, w_reg=w_reg,
-                               w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase))
+                               w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase,
+                               precision_terms=precision_terms))
                for m in MODES]
 
     def rank(item):
@@ -700,7 +744,8 @@ _ORIGINAL_SOLVE = _solve
 def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int = 0,
           intent: dict | None = None, floorplan: bool = False, parallel: bool = True,
           restarts: int | None = None, w_reg: float | None = None,
-          w_cross_override: float | None = None, soft_overlap_phase: bool = True) -> tuple:
+          w_cross_override: float | None = None, soft_overlap_phase: bool = True,
+          precision_terms: bool = True) -> tuple:
     """Place the board, comparing independent floorplan candidates when requested."""
     t0 = time.monotonic()
     original = board
@@ -723,13 +768,12 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
             modes.extend([("reserve", False, True), ("combined", True, True)])
     fixed_guess = problem.fixed_parts(board, intent)
     movable_est = sum(1 for fp in board.footprints if fp.ref not in fixed_guess and not fp.locked)
-    # Full 100% S3/S5 iteration budget for normal/medium boards (< 175 movable parts).
-    # For large (>= 175 movable) boards, drop redundant variants (keep baseline + blocks + combined/rigid)
-    # and run at divisor=2 (2x deeper SA than legacy divisor=4) while staying within the 300s S0-S5 budget.
+    # Phase 1A: Never starve SA on large (>= 175 movable) boards by dividing SA budget by 4;
+    # instead drop redundant variants and keep full/high SA depth.
     if len(modes) >= 3 and movable_est >= 175:
         keep_names = {"blocks", "combined"} if selected else {"blocks", "rigid"}
         modes = [m for m in modes if m[0] in keep_names]
-        divisor = 4 if movable_est >= 300 else 2
+        divisor = 2 if movable_est >= 400 else 1
     else:
         divisor = 1
     budget = {"budget_divisor": divisor}
@@ -739,6 +783,8 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
         budget["w_cross_override"] = w_cross_override
     if not soft_overlap_phase:
         budget["soft_overlap_phase"] = False
+    if not precision_terms:
+        budget["precision_terms"] = False
 
     def blocked_exits(escape_audit):
         return {(r["ref"], r["pin"], r["net"]) for r in escape_audit.get("blocked", [])}
@@ -848,6 +894,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
     reservations_used = variant in ("reserve", "combined", "combined_s2")
     congestion_refinement = None
     passive_alignment = None
+    orderliness_polish = None
     rigid_macros = info.get("rigid_macros") or {}
     if use_floorplan and not rigid_macros.get("corridors", {}).get("total") and not any(_legality_key(info)):
         placed, audit, congestion_refinement = _refine_congestion(
@@ -920,16 +967,26 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
                     }
             info.setdefault("cost_final_stage", "before_passive_alignment")
             passive_alignment["output_metrics"] = _floorplan_metrics(placed, intent)
+        blocked = blocked_exits(audit)
+        placed, orderliness_polish = decap.polish_orderliness(
+            placed, intent, refine_fixed, preserve_escapes=preserve_align,
+        )
+        if orderliness_polish["moved"]:
+            audit = measure(placed)
+            info.setdefault("cost_final_stage", "before_orderliness_polish")
+            orderliness_polish["output_metrics"] = _floorplan_metrics(placed, intent)
     info["pathfinder"] = congestion.summary(placed)
     info["congestion_refinement"] = congestion_refinement
     info["passive_alignment"] = passive_alignment
+    info["orderliness_polish"] = orderliness_polish
     info["floorplan"] = {"requested": use_floorplan, "reservations_used": reservations_used,
                          "reserved_pad_count": sum(map(len, selected.values())) if reservations_used else 0,
                          "selected_variant": variant, "quality_guard": comparisons.get(variant),
                          "comparisons": comparisons, "escape": audit, "iteration_budget_divisor": divisor,
                          "parallel_workers": workers,
                          "decap_refinement": tail_refinement, "congestion_refinement": congestion_refinement,
-                         "passive_alignment": passive_alignment}
+                         "passive_alignment": passive_alignment,
+                         "orderliness_polish": orderliness_polish}
     for row in anchors:
         ref = row["ref"]
         placed.fp(ref).locked = original.fp(ref).locked
@@ -1149,6 +1206,10 @@ def _floorplan_metrics(board, intent: dict) -> dict:
     ]
     w_sum = sum(w for v, w in weighted_terms if v is not None)
     pro_est = round(sum(v * w for v, w in weighted_terms if v is not None) / w_sum, 2) if w_sum > 0 else 0.0
+    from ..eval.senior_scorecard import audit_blocked_ic_fronts, audit_pad_polarity
+
+    pol = audit_pad_polarity(board, intent)
+    fr = audit_blocked_ic_fronts(board)
     return {
         "crossings": xings["count"],
         "decap_p90_mm": distance.get("p90_mm"),
@@ -1158,6 +1219,8 @@ def _floorplan_metrics(board, intent: dict) -> dict:
         "regularity_score": round(reg_score, 2) if reg_score is not None else None,
         "placement_pro_score": pro_est,
         "esd_max_mm": _esd_max_connector_mm(board, intent),
+        "pad_polarity_backwards": pol["backwards_count"],
+        "ic_fronts_blocked": fr["blocked_count"],
     }
 
 
@@ -1167,12 +1230,16 @@ def _floorplan_rank(info: dict, metrics: dict, audit: dict) -> tuple:
     decap_bucket = round(max(0.0, (med or 0.0) - 3.5), 1)
     esd_pen = 1 if (metrics.get("esd_max_mm") or 0.0) > 10.0 else 0
     pro = float(metrics.get("placement_pro_score") or 0.0)
-    # Primary ranker: legality -> ESD safety -> decap median gate -> unified Pro Score v1 -> escape clarity -> crossings.
+    # Mild precision tie-adjustment so clear IC fronts & zero backwards polarity win near-tied Pro scores.
+    pol_b = int(metrics.get("pad_polarity_backwards") or 0)
+    fr_b = int(metrics.get("ic_fronts_blocked") or 0)
+    adj_pro = pro - min(4.0, 0.35 * pol_b) - min(6.0, 0.20 * fr_b)
+    # Primary ranker: legality -> ESD safety -> decap median gate -> precision-adjusted Pro Score -> escape clarity -> crossings.
     return (
         *_legality_key(info),
         esd_pen,
         decap_bucket,
-        -round(pro, 2),
+        -round(adj_pro, 2),
         -audit["clear"],
         metrics["crossings"],
         tail if tail is not None else math.inf,

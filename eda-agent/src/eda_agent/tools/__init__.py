@@ -41,6 +41,7 @@ from .eda import register_eda_tools
 from .calc import register_calc_tools
 from .plan import register_plan_tools
 from .parts import register_parts_tools
+from .parts_hub import register_parts_hub_tools
 
 # Recognised backends. "altium" is the default and stays the full historical
 # suite; "kicad" exposes only the KiCad-native tools; "easyeda" drives
@@ -296,6 +297,7 @@ def _register_full(mcp, backend: str = DEFAULT_BACKEND) -> str:
     # Part sourcing is EDA-agnostic: the providers answer about parts, not
     # about Altium or KiCad, so both backends get them.
     register_parts_tools(mcp)
+    register_parts_hub_tools(mcp)
     return backend
 
 
@@ -320,6 +322,7 @@ __all__ = [
     "register_uiauto_tools",
     "register_meta_tools",
     "register_parts_tools",
+    "register_parts_hub_tools",
     "register_project_tools",
     "register_library_tools",
     "register_generic_tools",

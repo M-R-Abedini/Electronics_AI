@@ -9,6 +9,7 @@ copies inside one run directory, and the result is one ``run_report.json``
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import time
@@ -27,7 +28,7 @@ from ..io.kicad import KiCadAdapterError, read_board, run_helper
 from ..ir import Board, is_ground_net, plane_zone_layers, power_layers
 from ..place.mechanical import same_pose
 from ..toolchain import RUNTIME_DIR, sha256_file
-from . import drc, dru, dsn
+from . import closer, drc, dru, dsn
 from .freerouting import RouterConfig, route
 from .freerouting import settled as freerouting_settled
 
@@ -418,6 +419,40 @@ def net_layer_rule_violations(board, intent: dict | None) -> list[dict]:
     return out
 
 
+_HELPER_TIMING_KEYS = (
+    "prepare",
+    "import_refill",
+    "sanitize_drc",
+    "thermal_heal",
+    "mask_bridge_heal",
+    "dangling_prune",
+    "return_vias",
+    "verify_final_saved_board",
+)
+_DRC_TIMING_KEYS = ("drc_input", "drc_routed")
+_REROUTE_TIMING_KEYS = ("sanitize_reroute", "closed_loop_repair")
+
+
+def summarize_timings(timings: dict[str, float], total_s: float) -> dict[str, float | bool]:
+    """Roll up granular route_check timings to measure pcbnew helper overhead vs Freerouting."""
+    helper_s = round(sum(float(timings.get(k, 0.0) or 0.0) for k in _HELPER_TIMING_KEYS), 2)
+    freerouting_s = round(float(timings.get("freerouting", 0.0) or 0.0), 2)
+    reroute_s = round(sum(float(timings.get(k, 0.0) or 0.0) for k in _REROUTE_TIMING_KEYS), 2)
+    drc_s = round(sum(float(timings.get(k, 0.0) or 0.0) for k in _DRC_TIMING_KEYS), 2)
+    other_s = round(max(0.0, float(total_s) - (helper_s + freerouting_s + reroute_s + drc_s)), 2)
+    helper_share_pct = round(100.0 * helper_s / total_s, 1) if total_s > 0 else 0.0
+    return {
+        "helper_overhead_s": helper_s,
+        "freerouting_s": freerouting_s,
+        "reroute_passes_s": reroute_s,
+        "drc_s": drc_s,
+        "other_s": other_s,
+        "total_s": round(float(total_s), 2),
+        "helper_share_pct": helper_share_pct,
+        "worker_warranted": helper_share_pct >= 15.0,
+    }
+
+
 def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 config: RouterConfig | None = None, neck_width_um: float | None = None,
                 obstacle_keepouts: bool = True, reference_board: str | Path | None = None,
@@ -539,7 +574,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     text = dsn.add_wire_keepouts(text, macro_zone_keepouts + intent_kps)
     text = dsn.restore_wiring_precision(text, ir)
     text, stacked_vias_merged = dsn.merge_stacked_fixed_vias(text, ordered_layer_names)
-    text, vippo_attached = dsn.enable_vippo_attach(text, layer_count=len(ir.copper_layers))
+    text, vippo_attached = dsn.enable_vippo_attach(text, layer_count=len(ir.copper_layers), board=ir)
     text, fast_layer_nets = dsn.restrict_fast_net_layers(text, ir, intent, mode=fast_net_layer_lock)
     power_outer_nets: list[str] = []
     mains_width_nets: list[str] = []
@@ -682,7 +717,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 )
                 rr_text = dsn.restore_wiring_precision(rr_text, locked_ir)
                 rr_text, _ = dsn.merge_stacked_fixed_vias(rr_text, ordered_layer_names)
-                rr_text, _ = dsn.enable_vippo_attach(rr_text, layer_count=len(ir.copper_layers))
+                rr_text, _ = dsn.enable_vippo_attach(rr_text, layer_count=len(ir.copper_layers), board=ir)
                 rr_text, _ = dsn.restrict_fast_net_layers(rr_text, locked_ir, intent, mode=fast_net_layer_lock)
                 if restrict_hv_power_outer:
                     rr_text, _ = dsn.restrict_power_hv_outer_layers(rr_text, locked_ir, intent)
@@ -945,10 +980,19 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 cls_v = str(((net_classes_intent.get(fn) or {}).get("class") or {}).get("value") or "").upper()
                 if cls_v not in ("SENSITIVE_ANALOG", "CLOCK"):
                     congested_fast.add(fn)
-        if congested_fast:
+        # Trigger B: bounded final-mile straggler closure when 1..4 nets remain unrouted
+        # with zero router DRC errors (re-tries with pin fanout + extended passes enabled
+        # while preserving all HV, layer-rule, clearance, min-width, and strict-DRC constraints).
+        cur_unrouted_count = int(finished.get("unrouted_final") or 0)
+        straggler_closure = (not congested_fast) and (1 <= cur_unrouted_count <= 4) and bool(cur_unrouted_nets)
+        if congested_fast or straggler_closure:
             closed_loop_info["attempted"] = True
-            closed_loop_info["trigger"] = "fast_net_congestion_fallback"
-            closed_loop_info["relaxed_nets"] = sorted(congested_fast)
+            if congested_fast:
+                closed_loop_info["trigger"] = "fast_net_congestion_fallback"
+                closed_loop_info["relaxed_nets"] = sorted(congested_fast)
+            else:
+                closed_loop_info["trigger"] = "straggler_closure"
+                closed_loop_info["straggler_nets"] = sorted(cur_unrouted_nets)
             cl_dir = work / "closed_loop_repair"
             cl_dir.mkdir(parents=True, exist_ok=True)
             cl_text = (work / "board.dsn").read_text(encoding="utf-8")
@@ -969,7 +1013,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
             cl_text = dsn.add_wire_keepouts(cl_text, macro_zone_keepouts + intent_kps)
             cl_text = dsn.restore_wiring_precision(cl_text, ir)
             cl_text, _ = dsn.merge_stacked_fixed_vias(cl_text, ordered_layer_names)
-            cl_text, _ = dsn.enable_vippo_attach(cl_text, layer_count=len(ir.copper_layers))
+            cl_text, _ = dsn.enable_vippo_attach(cl_text, layer_count=len(ir.copper_layers), board=ir)
             cl_text, _ = dsn.restrict_fast_net_layers(
                 cl_text, ir, intent, mode=fast_net_layer_lock, exclude_nets=congested_fast,
             )
@@ -985,7 +1029,18 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
             cl_timeout = min(60, max(20, cfg.timeout_s // 3))
             reroute_budget_s += cl_timeout + 30
             cl_ses = cl_dir / "route.ses"
-            cl_routed = route(cl_dsn, cl_ses, cl_dir / "freerouting", replace(cfg, timeout_s=cl_timeout))
+            cl_cfg = (
+                replace(
+                    cfg,
+                    timeout_s=cl_timeout,
+                    automatic_neckdown=False,
+                    fanout=True,
+                    max_passes=max(cfg.max_passes, 150),
+                )
+                if straggler_closure
+                else replace(cfg, timeout_s=cl_timeout)
+            )
+            cl_routed = route(cl_dsn, cl_ses, cl_dir / "freerouting", cl_cfg)
             if cl_routed.session is not None:
                 cl_board = cl_dir / out_board.name
                 # Same base as pass 1: ``prepared.kicad_pcb`` has its pours removed and plane layers
@@ -998,14 +1053,46 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                         shutil.copyfile(side, cl_board.with_suffix(suffix))
                 cl_drc = drc.run(cl_board, cl_dir / "drc.json")
                 cl_attr = drc.attribute(cl_drc, reference, exclusions=ref_exclusions)
-                # Hold pass 2 to the saved-board gates before it may replace pass 1.
-                cl_saved = read_board(cl_board)
-                cl_zone_issues = quality.zone_changes(ir, cl_saved)
-                cl_layer_violations = net_layer_rule_violations(cl_saved, intent)
                 cur_dangling = sum(
                     1 for v in result.get("violations", [])
                     if v.get("type") in ("track_dangling", "via_dangling")
                 )
+                cl_dangling_viols = [
+                    v for v in cl_drc.get("violations", [])
+                    if v.get("type") in ("track_dangling", "via_dangling")
+                ]
+                if (prune_dangling
+                        and cl_attr.counts()["router_caused"] == 0
+                        and len(cl_dangling_viols) > cur_dangling):
+                    cl_d_uuids: list[str] = []
+                    cl_d_pts: list[dict] = []
+                    for v in cl_dangling_viols:
+                        kind = "via" if v.get("type") == "via_dangling" else "track"
+                        for item in v.get("items", ()):
+                            if item.get("uuid"):
+                                cl_d_uuids.append(str(item["uuid"]))
+                            pos = item.get("pos") or {}
+                            if "x" in pos and "y" in pos:
+                                cl_d_pts.append({"x": float(pos["x"]), "y": float(pos["y"]), "kind": kind})
+                    if cl_d_uuids or cl_d_pts:
+                        cl_dp_spec = cl_dir / "dangling_prune_spec.json"
+                        cl_dp_out = cl_dir / "dangling_prune_out.json"
+                        cl_dp_spec.write_text(
+                            json.dumps({"uuids": sorted(set(cl_d_uuids)), "points": cl_d_pts}),
+                            encoding="utf-8",
+                        )
+                        run_helper("prune_dangling_by_drc", cl_board, cl_dp_spec, cl_board, cl_dp_out)
+                        cl_dp_res = _load(cl_dp_out)
+                        if int(cl_dp_res.get("pruned_tracks", 0)) + int(cl_dp_res.get("pruned_vias", 0)) > 0:
+                            cl_drc = drc.run(cl_board, cl_dir / "drc_pruned.json")
+                            cl_attr = drc.attribute(cl_drc, reference, exclusions=ref_exclusions)
+                            for k in ("unrouted_tracks_only", "unrouted_final", "routing", "pads"):
+                                if k in cl_dp_res:
+                                    cl_fin[k] = cl_dp_res[k]
+                # Hold pass 2 to the saved-board gates before it may replace pass 1.
+                cl_saved = read_board(cl_board)
+                cl_zone_issues = quality.zone_changes(ir, cl_saved)
+                cl_layer_violations = net_layer_rule_violations(cl_saved, intent)
                 cl_dangling = sum(
                     1 for v in cl_drc.get("violations", [])
                     if v.get("type") in ("track_dangling", "via_dangling")
@@ -1040,6 +1127,50 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                     final_router, final_router_run, final_dsn = cl_routed, "closed_loop_repair", cl_dsn
             t = tick("closed_loop_repair", t)
 
+    # Wave 4b: DRC-gated Rust TiledGridRouter final-mile straggler closer (1..32 remaining ratlines).
+    rust_closer_info: dict = {"attempted": False, "accepted": False}
+    if (closed_loop_repair == "auto"
+            and attribution.counts()["router_caused"] == 0
+            and 1 <= int(finished.get("unrouted_final") or 0) <= 32):
+        rc_res = closer.close_stragglers(
+            out_board,
+            source_ir=ir,
+            cur_drc=result,
+            cur_attr=attribution,
+            reference_drc=reference,
+            ref_exclusions=ref_exclusions,
+            work_dir=work,
+            intent=intent,
+            dru_eff=dru_eff,
+            restrict_hv_power_outer=restrict_hv_power_outer,
+            max_unrouted=32,
+            allowed_new_rule_areas=[row["uuid"] for row in mask_heal_info.get("added", [])],
+        )
+        rust_closer_info = {
+            k: v for k, v in rc_res.items() if k not in ("board_path", "drc", "attribution")
+        }
+        if rc_res.get("accepted") and rc_res.get("board_path") is not None:
+            shutil.copyfile(rc_res["board_path"], out_board)
+            result = rc_res["drc"]
+            attribution = rc_res["attribution"]
+            rc_saved = read_board(out_board, include_fill=True)
+            new_unr = int(rc_saved.source["native_unconnected"])
+            delta_closed = max(0, int(finished["unrouted_final"]) - new_unr)
+            finished["unrouted_final"] = new_unr
+            finished["unrouted_tracks_only"] = max(new_unr, int(finished["unrouted_tracks_only"]) - delta_closed)
+            if isinstance(finished.get("routing"), dict):
+                finished["routing"]["vias"] = len(rc_saved.routing.get("vias", ()))
+                finished["routing"]["length_mm"] = round(
+                    sum(
+                        math.hypot(tr["points"][-1][0] - tr["points"][0][0], tr["points"][-1][1] - tr["points"][0][1])
+                        for tr in rc_saved.routing.get("tracks", ())
+                        if len(tr.get("points", ())) >= 2
+                    ),
+                    3,
+                )
+            rust_closer_info["unrouted_after"] = new_unr
+        t = tick("rust_closer", t)
+
     if postprocess is not None:
         postprocess(out_board)
     final_drc_path = work / "drc_final_saved.json"
@@ -1065,6 +1196,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     unrouted = final_board.source["native_unconnected"]
     via_zone = finished["unrouted_tracks_only"] - unrouted
     total_s = round(time.monotonic() - started, 2)
+    timing_summary = summarize_timings(timings, total_s)
     budget_s = max(TIME_BUDGET_S, cfg.timeout_s + TIME_BUDGET_OVERHEAD_S + reroute_budget_s)
     expected_listed = min(unrouted, KICAD_DRC_UNCONNECTED_CAP)
     final_viols = result.get("violations", [])
@@ -1099,6 +1231,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
         "drc_text_mirror_warnings": drc_text_mirror_warnings,
         "drc_absolute_errors": sum(v.get("severity") == "error" for v in final_viols),
         "seconds_total": total_s,
+        "timing_summary": timing_summary,
     }
     gates = [
         run_report.gate("session_imported", finished["imported"], True),
@@ -1141,6 +1274,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
             "freerouting": routed.summary(),
             "freerouting_final": {"run": final_router_run, **final_router.summary()},
             "closed_loop_repair": closed_loop_info,
+            "rust_closer": rust_closer_info,
             "finish": {k: v for k, v in finished.items() if k != "pads"},
             "sanitize": sanitize_info,
             "thermal_heal": thermal_heal_info,

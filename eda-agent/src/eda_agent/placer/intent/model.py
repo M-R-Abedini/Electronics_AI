@@ -209,6 +209,33 @@ def canonical(intent: dict) -> dict:
             doc["arrays"],
             key=lambda c: natural_key(c["value"]["name"]),
         )
+    if "chains" in doc:
+        doc["chains"] = sorted(
+            doc["chains"],
+            key=lambda c: natural_key(c["value"]["name"]),
+        )
+    if "matched_pairs" in doc:
+        for item in doc["matched_pairs"]:
+            v = item["value"]
+            a, b = v["ref_a"], v["ref_b"]
+            if natural_key(b) < natural_key(a):
+                v["ref_a"], v["ref_b"] = b, a
+        doc["matched_pairs"] = sorted(
+            doc["matched_pairs"],
+            key=lambda c: (natural_key(c["value"]["name"]), natural_key(c["value"]["ref_a"]), natural_key(c["value"]["ref_b"])),
+        )
+    if "height_zones" in doc:
+        doc["height_zones"] = sorted(
+            doc["height_zones"],
+            key=lambda c: (c["value"]["side"], natural_key(c["value"]["name"])),
+        )
+    if "bus_groups" in doc:
+        for item in doc["bus_groups"]:
+            item["value"]["nets"] = _sorted_unique(item["value"]["nets"])
+        doc["bus_groups"] = sorted(
+            doc["bus_groups"],
+            key=lambda c: natural_key(c["value"]["name"]),
+        )
     return doc
 
 

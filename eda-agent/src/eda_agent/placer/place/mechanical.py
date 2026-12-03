@@ -23,11 +23,12 @@ _PROFILES = (
     ("card", "edge", 5, r"\b(?:micro ?sd|sd ?card|tf ?(?:card|smd|socket|110)|sim ?card|sim ?socket)\b"),
     ("ethernet", "edge", 6, r"\brj ?45\b|\bmagjack\b|\bhr ?91\d+[a-z]*\b|\bethernet (?:jack|connector)\b"),
     ("external_jack", "edge", 5, r"\b(?:bnc|hdmi|displayport|sma|rp sma|db ?9|dsub|barrel jack|audio jack|power jack|pwrj)\b"),
-    ("terminal", "service", 8, r"\b(?:terminal ?block|screw terminal|phoenix contact|xt30|xt60|tb\d+|tb ?[25]mm)\b"),
+    ("terminal", "service", 8, r"\b(?:terminal ?block|screw terminal|phoenix contact|xt30|xt60|tb\d+|tb ?[25]mm|solder ?wire|wire ?pad|fuse ?holder|blade ?fuse|faston|spade|ring ?terminal)\b"),
     ("actuator", "normal", 5, r"\b(?:tact(?:ile)?|push ?button|slide switch|toggle switch|switch|ts ?1088)\b"),
     ("flex", "internal", 3, r"\b(?:fpc|ffc|zif)\b"),
     ("mezzanine", "internal", 0, r"\b(?:board to board|mezzanine|sodimm|sodimm socket|pmod)\b"),
-    ("header", "internal", 2, r"\b(?:pin ?header|pin ?socket|box ?header|swd|jtag|tag ?connect|hn[12]x\d+)\b"),
+    ("idc_header", "internal", 4, r"\b(?:idc ?header|idc ?connector|box ?header)\b"),
+    ("header", "internal", 2, r"\b(?:pin ?header|pin ?socket|swd|jtag|tag ?connect|hn[12]x\d+)\b"),
     ("wire", "internal", 2, r"\b(?:jst|molex|jst ph|jst sh|wire to board)\b"),
 )
 _CLASSIFIERS = tuple((kind, mode, margin, re.compile(pattern)) for kind, mode, margin, pattern in _PROFILES)

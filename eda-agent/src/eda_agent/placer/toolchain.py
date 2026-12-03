@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from pathlib import Path
 FREEROUTING_VERSION = "2.5.0"
 FREEROUTING_SHA256 = "f6f51bb02245e8e717f9359bd260cc9c5c0b1bc0acc8b7cb2cd5b8ffeb5de3c7"
 KICAD_VERSION = "10.0.8"
+KICAD_VERIFIED_VERSIONS = frozenset({"10.0.8"})
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 RUNTIME_DIR = REPO_ROOT / ".runtime"
@@ -28,6 +30,22 @@ RUNTIME_DIR = REPO_ROOT / ".runtime"
 
 class ToolchainError(RuntimeError):
     """A required external tool is missing or is not the pinned build."""
+
+
+def parse_semver(raw: str) -> tuple[int, int, int] | None:
+    """Parse leading ``major.minor.patch`` from a KiCad version string."""
+    m = re.match(r"^\s*(\d+)\.(\d+)\.(\d+)", str(raw or ""))
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def is_kicad11_ipc_series(version: str) -> bool:
+    """True for upstream KiCad 10.99.x (KiCad 11 dev) and KiCad 11+."""
+    ver = parse_semver(version)
+    if ver is None:
+        return False
+    return ver[0] >= 11 or (ver[0] == 10 and ver[1] >= 99)
 
 
 def sha256_file(path: str | Path) -> str:
@@ -44,6 +62,9 @@ class KiCad:
     python: Path
     cli: Path
     version: str
+    verified_patch: bool = True
+    major: int = 10
+    ipc_api_server_capable: bool = False
 
 
 @dataclass(frozen=True)
@@ -76,7 +97,7 @@ def _kicad_root() -> Path:
 
 
 @cache
-def kicad() -> KiCad:
+def kicad(*, allow_11_ipc: bool = False) -> KiCad:
     root = _kicad_root()
     cli = root / "bin" / ("kicad-cli.exe" if os.name == "nt" else "kicad-cli")
     if not cli.is_file():
@@ -84,14 +105,63 @@ def kicad() -> KiCad:
     python = root / "bin" / ("python.exe" if os.name == "nt" else "python3")
     if not python.is_file():
         python = root / "bin" / "python.exe"
-    if not python.is_file():
-        raise ToolchainError(f"KiCad bundled Python missing: {python}")
     out = subprocess.run([str(cli), "version"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                          timeout=60, check=False)
     version = out.stdout.strip()
-    if version != KICAD_VERSION:
-        raise ToolchainError(f"KiCad {KICAD_VERSION} required, found {version or 'unknown'}")
-    return KiCad(root=root, python=python, cli=cli, version=version)
+    ver = parse_semver(version)
+    if ver is None:
+        raise ToolchainError(f"KiCad 10.x required, found unparseable version {version or 'unknown'}")
+    is_11 = is_kicad11_ipc_series(version)
+    if is_11:
+        if not allow_11_ipc:
+            raise ToolchainError(
+                f"KiCad {version} detected (KiCad 11 / 10.99 series removed SWIG pcbnew); "
+                "use KiCad 10.x for the SWIG backend or opt into Kicad11IpcBackend via "
+                "ELECTRONICS_AI_KICAD_BACKEND=kicad11_ipc"
+            )
+        return KiCad(
+            root=root,
+            python=python if python.is_file() else cli,
+            cli=cli,
+            version=version,
+            verified_patch=False,
+            major=ver[0],
+            ipc_api_server_capable=True,
+        )
+    if ver[0] != 10:
+        raise ToolchainError(f"KiCad 10.x required (verified: {KICAD_VERSION}), found {version}")
+    if not python.is_file():
+        raise ToolchainError(f"KiCad bundled Python missing: {python}")
+    return KiCad(
+        root=root,
+        python=python,
+        cli=cli,
+        version=version,
+        verified_patch=(version in KICAD_VERIFIED_VERSIONS),
+        major=ver[0],
+        ipc_api_server_capable=False,
+    )
+
+
+def ngspice_runtime() -> dict[str, object]:
+    """Discover KiCad's bundled ngspice shared library (Windows DLL / POSIX SO) or CLI."""
+    cli = _safe_which("ngspice")
+    dll_path: Path | None = None
+    try:
+        root = _kicad_root()
+        for rel in ("bin/ngspice.dll", "lib/libngspice.so", "lib/libngspice.dylib"):
+            cand = root / rel
+            if cand.is_file():
+                dll_path = cand
+                break
+    except ToolchainError:
+        pass
+    return {
+        "ok": bool(dll_path or cli),
+        "dll": str(dll_path) if dll_path else None,
+        "cli": cli,
+        "mode": "kicad_dll_subprocess" if dll_path else ("cli" if cli else "missing"),
+    }
 
 
 def _java_candidates() -> list[Path]:
@@ -203,13 +273,24 @@ def readiness_report(*, probe: bool = True) -> dict[str, object]:
     try:
         if probe:
             kc = kicad()
-            checks["kicad"] = {"ok": True, "version": kc.version, "root": str(kc.root)}
+            checks["kicad"] = {
+                "ok": True,
+                "version": kc.version,
+                "verified_patch": kc.verified_patch,
+                "ipc_api_server_capable": kc.ipc_api_server_capable,
+                "root": str(kc.root),
+            }
+            if not kc.verified_patch:
+                remediation.append(
+                    f"KiCad patch {kc.version} is outside verified set {sorted(KICAD_VERIFIED_VERSIONS)}; "
+                    "run a one-board DRC + SES smoke check before trusting production results."
+                )
         else:
             root = _kicad_root()
             checks["kicad"] = {"ok": True, "version": "unprobed", "root": str(root)}
     except ToolchainError as exc:
         checks["kicad"] = {"ok": False, "error": str(exc)}
-        remediation.append("Install KiCad 10.0.8 or set ELECTRONICS_AI_KICAD to its install root.")
+        remediation.append("Install KiCad 10.x (verified 10.0.8) or set ELECTRONICS_AI_KICAD to its install root.")
 
     try:
         if probe:
@@ -254,10 +335,12 @@ def readiness_report(*, probe: bool = True) -> dict[str, object]:
     checks["kicad_ipc_client"] = {
         "ok": has_kicad_ipc,
         "optional": True,
-        "note": "Only needed for live editing in an open KiCad window; file-based placer__* works without it.",
+        "note": "Only needed for live editing or KiCad 11 IPC api-server; file-based placer__* works without it.",
     }
     if not has_kicad_ipc:
         remediation.append("Optional live KiCad IPC: pip install kicad-python and enable Preferences -> Plugins -> Enable KiCad API.")
+
+    checks["ngspice"] = {**ngspice_runtime(), "optional": True}
 
     overall = bool(checks["kicad"]["ok"] and checks["freerouting"]["ok"])
     return {

@@ -88,13 +88,11 @@ def _seg_intersects_bbox(
             if p < 0:
                 if r > t1:
                     return False
-                if r > t0:
-                    t0 = r
+                t0 = max(t0, r)
             else:
                 if r < t0:
                     return False
-                if r < t1:
-                    t1 = r
+                t1 = min(t1, r)
     return t0 < t1
 
 
@@ -892,7 +890,7 @@ def repair_hierarchical_sheet_instances(root_sch_path: Path | str, *, project_na
             m_path = re.search(r'\(path\s+"([^"]*)"', blk)
             if m_p and m_p.group(1).strip() and m_path and m_path.group(1) == f"/{root_uuid}":
                 continue
-            new_blk = re.sub(r"\t\t\(instances\b.*?\n\t\t\)\n", inst_block, blk, flags=re.S)
+            new_blk = re.sub(r"\t\t\(instances\b.*?\n\t\t\)\n", inst_block, blk, flags=re.DOTALL)
         else:
             # Insert right before the closing `\t)` of the sheet block
             close_pos = blk.rfind("\n\t)")
@@ -916,3 +914,461 @@ def repair_hierarchical_sheet_instances(root_sch_path: Path | str, *, project_na
     parts.append(text[cur:])
     root_path.write_text("".join(parts), encoding="utf-8")
     return True
+
+
+# ---------------------------------------------------------------------------
+# Phase 4.3: 12 Electrical/BOM/Datasheet schlint rules + Delta ERC
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SchematicLintFinding:
+    """One electrical, BOM, connectivity, or datasheet-referenced schlint finding."""
+
+    rule_id: str
+    severity: str  # "error" | "warning" | "info"
+    ref: str
+    net: str
+    detail: str
+    datasheet_page: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_id": self.rule_id,
+            "severity": self.severity,
+            "ref": self.ref,
+            "net": self.net,
+            "detail": self.detail,
+            "datasheet_page": self.datasheet_page,
+        }
+
+
+def _pt_key(x: float, y: float) -> tuple[int, int]:
+    return (round(x * 100), round(y * 100))
+
+
+def _extract_sch_connectivity(tree: list) -> dict[str, Any]:
+    """Build exact wire/junction/pin/label connectivity graph from a parsed ``.kicad_sch`` tree."""
+    import re as _re
+
+    # 1. Library symbol pin offsets (Y-up -> Y-down via _rot_sym_pt)
+    lib_pins: dict[str, list[tuple[str, str, float, float]]] = {}
+    lib_is_power: dict[str, bool] = {}
+    lib_section = find(tree, "lib_symbols")
+    if lib_section:
+        for lsym in find_all(lib_section, "symbol"):
+            lid = str(lsym[1]) if len(lsym) >= 2 else ""
+            is_pwr = any(isinstance(c, list) and c and c[0] == "power" for c in lsym)
+            lib_is_power[lid] = is_pwr
+            pins_acc: list[tuple[str, str, float, float]] = []
+            for unit in find_all(lsym, "symbol"):
+                for item in unit[2:]:
+                    if isinstance(item, list) and item and item[0] == "pin":
+                        at = find(item, "at")
+                        nm = find(item, "name")
+                        num = find(item, "number")
+                        if at and len(at) >= 3:
+                            pname = str(nm[1]) if nm and len(nm) >= 2 else ""
+                            pnum = str(num[1]) if num and len(num) >= 2 else ""
+                            pins_acc.append((pnum, pname, float(at[1]), float(at[2])))
+            lib_pins[lid] = pins_acc
+
+    # 2. Union-find over wire endpoints (exact geometric net connectivity)
+    parent: dict[tuple[int, int], tuple[int, int]] = {}
+
+    def _find(pt: tuple[int, int]) -> tuple[int, int]:
+        parent.setdefault(pt, pt)
+        while parent[pt] != pt:
+            parent[pt] = parent[parent[pt]]
+            pt = parent[pt]
+        return pt
+
+    def _union(a: tuple[int, int], b: tuple[int, int]) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    wire_endpoints: set[tuple[int, int]] = set()
+    for w in find_all(tree, "wire"):
+        pts = find(w, "pts")
+        if not pts:
+            continue
+        xys = find_all(pts, "xy")
+        if len(xys) >= 2:
+            p0 = _pt_key(float(xys[0][1]), float(xys[0][2]))
+            p1 = _pt_key(float(xys[-1][1]), float(xys[-1][2]))
+            wire_endpoints.add(p0)
+            wire_endpoints.add(p1)
+            _union(p0, p1)
+
+    # 3. Collect labels (local, global, hierarchical) and connect identical labels
+    labels: list[dict[str, Any]] = []
+    label_roots_by_name: dict[str, list[tuple[int, int]]] = {}
+    for ltag in ("label", "global_label", "hierarchical_label"):
+        for lb in find_all(tree, ltag):
+            lname = str(lb[1]) if len(lb) >= 2 else ""
+            at = find(lb, "at")
+            if not at or len(at) < 3:
+                continue
+            pt = _pt_key(float(at[1]), float(at[2]))
+            labels.append({"kind": ltag, "name": lname, "pt": pt, "x": float(at[1]), "y": float(at[2])})
+            label_roots_by_name.setdefault(lname, []).append(pt)
+
+    for pts_list in label_roots_by_name.values():
+        for i in range(1, len(pts_list)):
+            _union(pts_list[0], pts_list[i])
+
+    # 4. Collect placed symbols & connect power symbols of identical value
+    symbols: list[dict[str, Any]] = []
+    power_roots_by_name: dict[str, list[tuple[int, int]]] = {}
+    pin_pts: set[tuple[int, int]] = set()
+
+    for sym in find_all(tree, "symbol"):
+        lib_id = value(sym, "lib_id")
+        if not lib_id:
+            continue
+        at = find(sym, "at")
+        sx = float(at[1]) if at and len(at) >= 3 else 0.0
+        sy = float(at[2]) if at and len(at) >= 3 else 0.0
+        ang = float(at[3]) if at and len(at) >= 4 else 0.0
+        unit_str = str(value(sym, "unit") or "1")
+        dnp_val = str(value(sym, "dnp") or "no").lower() == "yes"
+        props: dict[str, str] = {}
+        for prop in find_all(sym, "property"):
+            if len(prop) >= 3:
+                props[str(prop[1])] = str(prop[2])
+        ref = props.get("Reference", "")
+        val = props.get("Value", "")
+        is_power = lib_is_power.get(str(lib_id), False) or ref.startswith("#PWR") or str(lib_id).startswith("power:")
+        is_pwr_flag = val.upper() == "PWR_FLAG" or "PWR_FLAG" in str(lib_id).upper()
+
+        placed_pins: list[tuple[str, str, tuple[int, int]]] = []
+        for pnum, pname, lx, ly in lib_pins.get(str(lib_id), []):
+            rx, ry = _rot_sym_pt(lx, ly, ang)
+            pt = _pt_key(sx + rx, sy + ry)
+            placed_pins.append((pnum, pname, pt))
+            pin_pts.add(pt)
+            if is_power and val and not is_pwr_flag:
+                power_roots_by_name.setdefault(val, []).append(pt)
+        if is_power and val and not placed_pins:
+            pt = _pt_key(sx, sy)
+            placed_pins.append(("1", val, pt))
+            pin_pts.add(pt)
+            if not is_pwr_flag:
+                power_roots_by_name.setdefault(val, []).append(pt)
+
+        symbols.append({
+            "ref": ref,
+            "value": val,
+            "lib_id": str(lib_id),
+            "unit": unit_str,
+            "dnp": dnp_val,
+            "is_power": is_power,
+            "is_pwr_flag": is_pwr_flag,
+            "props": props,
+            "pins": placed_pins,
+            "prefix": _re.match(r"^([A-Za-z#]+)", ref).group(1).upper() if _re.match(r"^([A-Za-z#]+)", ref) else "",
+        })
+
+    for pts_list in power_roots_by_name.values():
+        for i in range(1, len(pts_list)):
+            _union(pts_list[0], pts_list[i])
+
+    # Map each connected component root -> attached net names, power rails, and symbols
+    root_labels: dict[tuple[int, int], set[str]] = {}
+    for lb in labels:
+        root_labels.setdefault(_find(lb["pt"]), set()).add(lb["name"])
+
+    root_powers: dict[tuple[int, int], set[str]] = {}
+    root_symbols: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    for sym in symbols:
+        sym_roots: set[tuple[int, int]] = set()
+        for _pnum, _pname, pt in sym["pins"]:
+            r = _find(pt)
+            sym_roots.add(r)
+            if sym["is_power"] and sym["value"] and not sym.get("is_pwr_flag"):
+                root_powers.setdefault(r, set()).add(sym["value"])
+        for r in sym_roots:
+            root_symbols.setdefault(r, []).append(sym)
+
+    return {
+        "symbols": symbols,
+        "labels": labels,
+        "wire_endpoints": wire_endpoints,
+        "pin_pts": pin_pts,
+        "find": _find,
+        "root_labels": root_labels,
+        "root_powers": root_powers,
+        "root_symbols": root_symbols,
+    }
+
+
+def audit_schematic_rules(
+    sch_path_or_text: Path | str,
+    *,
+    datasheet_checks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run 12 electrical, connectivity, BOM, and datasheet-referenced ``schlint`` checks.
+
+    Complementing the geometric overlap audit, these rules port the high-value electrical
+    and BOM hygiene checks (unannotated refs, duplicate refs, missing footprints/values/MPNs,
+    missing IC decoupling, I2C/reset pull-ups, LED series resistors, power rail shorts,
+    floating labels, and page-referenced datasheet verification checklists).
+    """
+    import re as _re
+
+    if isinstance(sch_path_or_text, Path):
+        text = sch_path_or_text.read_text(encoding="utf-8")
+    else:
+        raw_s = str(sch_path_or_text)
+        if "\n" not in raw_s and not raw_s.lstrip().startswith("("):
+            p = Path(raw_s)
+            text = p.read_text(encoding="utf-8") if p.is_file() else raw_s
+        else:
+            text = raw_s
+    tree = loads(text)
+    conn = _extract_sch_connectivity(tree)
+    symbols: list[dict[str, Any]] = conn["symbols"]
+    labels: list[dict[str, Any]] = conn["labels"]
+    wire_endpoints: set[tuple[int, int]] = conn["wire_endpoints"]
+    pin_pts: set[tuple[int, int]] = conn["pin_pts"]
+    find_root = conn["find"]
+    root_labels: dict[tuple[int, int], set[str]] = conn["root_labels"]
+    root_powers: dict[tuple[int, int], set[str]] = conn["root_powers"]
+    root_symbols: dict[tuple[int, int], list[dict[str, Any]]] = conn["root_symbols"]
+
+    findings: list[SchematicLintFinding] = []
+    seen_ref_unit: dict[tuple[str, str], int] = {}
+
+    non_power_syms = [s for s in symbols if not s["is_power"]]
+    has_any_cap = any(s["prefix"] in ("C", "CP") for s in non_power_syms)
+
+    for sym in non_power_syms:
+        ref = sym["ref"]
+        val = sym["value"].strip()
+        props = sym["props"]
+        fp = props.get("Footprint", "").strip()
+
+        # SCH01: Unannotated reference designator
+        if not ref or "?" in ref:
+            findings.append(SchematicLintFinding(
+                "SCH01_UNANNOTATED_REF", "error", ref or "<empty>", "",
+                f"Component {ref or '<empty>'} ({sym['lib_id']}) is unannotated.",
+            ))
+
+        # SCH02: Duplicate (ref, unit) on sheet
+        rk = (ref, sym["unit"])
+        if ref and "?" not in ref:
+            seen_ref_unit[rk] = seen_ref_unit.get(rk, 0) + 1
+            if seen_ref_unit[rk] == 2:
+                findings.append(SchematicLintFinding(
+                    "SCH02_DUPLICATE_REF", "error", ref, "",
+                    f"Duplicate reference {ref} (unit {sym['unit']}) on schematic sheet.",
+                ))
+
+        if sym["dnp"]:
+            continue
+
+        # SCH03: Missing footprint
+        if not fp:
+            findings.append(SchematicLintFinding(
+                "SCH03_MISSING_FOOTPRINT", "error", ref, "",
+                f"Component {ref} ({val or sym['lib_id']}) has no assigned Footprint property.",
+            ))
+
+        # SCH04: Missing or placeholder value
+        if not val or val in ("~", "Value", "TBD", "??"):
+            findings.append(SchematicLintFinding(
+                "SCH04_MISSING_VALUE", "warning", ref, "",
+                f"Component {ref} has blank or placeholder Value ({val!r}).",
+            ))
+
+        # SCH05: Missing MPN / LCSC on active ICs & connectors
+        if sym["prefix"] in ("U", "IC", "J", "Q", "Y"):
+            has_mpn = any(
+                props.get(k, "").strip()
+                for k in ("MPN", "Manufacturer_Part_Number", "PartNumber", "LCSC", "LCSC_Part", "Mouser", "DigiKey")
+            )
+            if not has_mpn:
+                findings.append(SchematicLintFinding(
+                    "SCH05_MISSING_MPN_OR_LCSC", "warning", ref, "",
+                    f"Active/connector component {ref} ({val}) is missing MPN/LCSC procurement property.",
+                ))
+
+        # SCH06: IC missing decoupling capacitor on sheet/supply net
+        if sym["prefix"] in ("U", "IC"):
+            sym_roots = {find_root(pt) for _, _, pt in sym["pins"]}
+            linked_cap = False
+            for r in sym_roots:
+                if any(other["prefix"] in ("C", "CP") for other in root_symbols.get(r, [])):
+                    linked_cap = True
+                    break
+            if not linked_cap and not has_any_cap:
+                findings.append(SchematicLintFinding(
+                    "SCH06_IC_MISSING_DECOUPLING", "warning", ref, "",
+                    f"IC {ref} ({val}) has no decoupling capacitor connected or present on sheet.",
+                ))
+
+        # SCH08: LED missing current-limiting resistor
+        is_led = sym["prefix"] == "LED" or "LED" in sym["lib_id"].upper() or "LED" in val.upper()
+        if is_led and len(sym["pins"]) >= 2:
+            pin_roots = [find_root(pt) for _, _, pt in sym["pins"]]
+            touches_resistor = any(
+                other["prefix"] in ("R", "RN")
+                for r in pin_roots
+                for other in root_symbols.get(r, [])
+            )
+            touches_two_rails = sum(1 for r in pin_roots if root_powers.get(r)) >= 2
+            if touches_two_rails and not touches_resistor:
+                findings.append(SchematicLintFinding(
+                    "SCH08_LED_MISSING_CURRENT_LIMIT", "error", ref, "",
+                    f"LED {ref} connects directly across power rails without a series current-limiting resistor.",
+                ))
+
+    # SCH07 (I2C pull-ups), SCH09 (Reset pull-up), SCH10 (Power rail shorts)
+    checked_roots: set[tuple[int, int]] = set()
+    for root in set(root_labels) | set(root_powers):
+        if root in checked_roots:
+            continue
+        checked_roots.add(root)
+        pnames = sorted(root_powers.get(root, set()))
+        lnames = sorted(root_labels.get(root, set()))
+        syms_on_net = root_symbols.get(root, [])
+        has_resistor = any(s["prefix"] in ("R", "RN") for s in syms_on_net)
+
+        # SCH10: Power rail short (two distinct power symbols on the same wire component)
+        if len(pnames) >= 2:
+            findings.append(SchematicLintFinding(
+                "SCH10_POWER_RAIL_SHORT", "error", ",".join(pnames), "/".join(pnames),
+                f"Distinct power rails shorted together on one net: {', '.join(pnames)}.",
+            ))
+
+        # SCH07: I2C line missing pull-up resistor
+        for ln in lnames:
+            if _re.search(r"(?:^|_)(?:I2C\d*_)?(?:SDA|SCL)(?:$|_)", ln, _re.IGNORECASE) and not has_resistor:
+                findings.append(SchematicLintFinding(
+                    "SCH07_I2C_MISSING_PULLUP", "warning", "", ln,
+                    f"I2C net {ln!r} has no pull-up resistor attached on this sheet.",
+                ))
+            # SCH09: Active-low reset missing pull-up resistor
+            if _re.search(r"(?:^|_)(?:NRST|NRESET|RESET_N|~RST|~RESET)(?:$|_)", ln, _re.IGNORECASE) and not has_resistor:
+                findings.append(SchematicLintFinding(
+                    "SCH09_RESET_MISSING_PULLUP", "warning", "", ln,
+                    f"Active-low reset net {ln!r} has no pull-up resistor attached on this sheet.",
+                ))
+
+    # SCH11: Floating / single-occurrence unconnected net label
+    label_counts: dict[str, int] = {}
+    for lb in labels:
+        label_counts[lb["name"]] = label_counts.get(lb["name"], 0) + 1
+    for lb in labels:
+        if lb["pt"] not in wire_endpoints and lb["pt"] not in pin_pts:
+            findings.append(SchematicLintFinding(
+                "SCH11_FLOATING_LABEL", "error", "", lb["name"],
+                f"Net label {lb['name']!r} at ({lb['x']}, {lb['y']}) mm does not touch any wire or pin endpoint.",
+            ))
+
+    # SCH12: Datasheet page-referenced checklist verification
+    for chk in datasheet_checks or []:
+        if not isinstance(chk, dict):
+            continue
+        status = str(chk.get("status") or "unverified").lower()
+        if status not in ("pass", "verified", "ok"):
+            findings.append(SchematicLintFinding(
+                "SCH12_DATASHEET_PAGE_CHECK",
+                "error" if status == "fail" else "warning",
+                str(chk.get("ref") or ""),
+                str(chk.get("net") or ""),
+                str(chk.get("requirement") or "Unverified datasheet requirement"),
+                datasheet_page=str(chk.get("page") or "") or None,
+            ))
+
+    errors = sum(1 for f in findings if f.severity == "error")
+    warnings = sum(1 for f in findings if f.severity == "warning")
+    return {
+        "ok": errors == 0,
+        "error_count": errors,
+        "warning_count": warnings,
+        "finding_count": len(findings),
+        "findings": [f.to_dict() for f in findings],
+    }
+
+
+def _erc_violation_multiset(erc_data: dict[str, Any]) -> dict[tuple[str, str, str, str], int]:
+    counts: dict[tuple[str, str, str, str], int] = {}
+    for sheet in erc_data.get("sheets") or []:
+        if not isinstance(sheet, dict):
+            continue
+        sname = str(sheet.get("path") or sheet.get("uuid_path") or "/")
+        for v in sheet.get("violations") or []:
+            if not isinstance(v, dict):
+                continue
+            key = (
+                str(v.get("type") or ""),
+                str(v.get("severity") or "error"),
+                str(v.get("description") or ""),
+                sname,
+            )
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _load_erc_payload(src: Path | str | dict[str, Any], *, kicad_cli: str | None = None) -> dict[str, Any]:
+    import json as _json
+    import subprocess as _sub
+    import tempfile as _tmp
+
+    if isinstance(src, dict):
+        return src
+    p = Path(src)
+    if p.suffix.lower() == ".json":
+        return _json.loads(p.read_text(encoding="utf-8"))
+    from ..libgen.ipc7351 import find_kicad_cli
+
+    cli = kicad_cli or find_kicad_cli()
+    if not cli:
+        raise RuntimeError("kicad-cli not found; required for live ERC execution.")
+    with _tmp.TemporaryDirectory(prefix="eai_delta_erc_") as td:
+        out_json = Path(td) / "erc.json"
+        _sub.run(
+            [cli, "sch", "erc", "--format", "json", "--severity-all", "-o", str(out_json), str(p.resolve())],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if not out_json.is_file():
+            raise RuntimeError(f"kicad-cli sch erc did not produce report for {p}")
+        return _json.loads(out_json.read_text(encoding="utf-8"))
+
+
+def run_delta_erc(
+    before: Path | str | dict[str, Any],
+    after: Path | str | dict[str, Any],
+    *,
+    kicad_cli: str | None = None,
+) -> dict[str, Any]:
+    """Compare KiCad ERC reports before & after a schematic edit (Delta ERC regression gate)."""
+    b_data = _load_erc_payload(before, kicad_cli=kicad_cli)
+    a_data = _load_erc_payload(after, kicad_cli=kicad_cli)
+    b_ms = _erc_violation_multiset(b_data)
+    a_ms = _erc_violation_multiset(a_data)
+
+    new_items: list[dict[str, Any]] = []
+    resolved_items: list[dict[str, Any]] = []
+    for key in sorted(set(b_ms) | set(a_ms)):
+        diff = a_ms.get(key, 0) - b_ms.get(key, 0)
+        entry = {"type": key[0], "severity": key[1], "description": key[2], "sheet": key[3], "delta": abs(diff)}
+        if diff > 0:
+            new_items.append(entry)
+        elif diff < 0:
+            resolved_items.append(entry)
+
+    new_errors = sum(item["delta"] for item in new_items if item["severity"].lower() == "error")
+    return {
+        "passed": new_errors == 0 and len(new_items) == 0,
+        "baseline_count": sum(b_ms.values()),
+        "after_count": sum(a_ms.values()),
+        "new_error_count": new_errors,
+        "new_violations": new_items,
+        "resolved_violations": resolved_items,
+    }

@@ -1,0 +1,4311 @@
+{
+  "generated_utc": "2026-12-02T22:03:26+00:00",
+  "split": "blind_u1",
+  "results": [
+    {
+      "board_id": "glasgow_fpga",
+      "domain": "fpga_usb2_level_shifters",
+      "repo": "GlasgowEmbedded/glasgow",
+      "pcb_sha256": "aba172070a16cc50c68d09ba2c4e1316eb820cd199dc9494dca09ce36e1b657f",
+      "tracks": {
+        "A1_electronics_ai": {
+          "board": "glasgow.placed.routed",
+          "footprints": 118,
+          "copper_layers": 4,
+          "legal": true,
+          "hard_violations": 0,
+          "legality_by_kind": {},
+          "pro_score_v1": 48.74,
+          "hpwl_mm": 0.0,
+          "crossings": 184,
+          "crossings_per_edge": 1.1152,
+          "regularity_pct": 90.99,
+          "decap_n": 0,
+          "decap_p50_mm": null,
+          "decap_p90_mm": null,
+          "pad_polarity_checked": 39,
+          "pad_polarity_backwards": 17,
+          "via_gap_checked": 58,
+          "via_gap_failed": 4,
+          "via_gap_max_mm": 1.442,
+          "ic_fronts_checked": 165,
+          "ic_fronts_blocked": 28,
+          "lint_score": 66.96,
+          "lint_raw_score": 66.96,
+          "lint_critical_errors": 2,
+          "route_coverage": 0.3846,
+          "route_unrouted": 208,
+          "route_vias": 0,
+          "route_length_mm": 730.258,
+          "route_seconds": 148.12,
+          "timing_summary": {
+            "drc_s": 5.8,
+            "freerouting_s": 65.09,
+            "helper_overhead_s": 37.5,
+            "helper_share_pct": 25.3,
+            "other_s": 0.01,
+            "reroute_passes_s": 39.72,
+            "total_s": 148.12,
+            "worker_warranted": true
+          },
+          "drc_router_caused": 0,
+          "drc_new_non_routing": 0,
+          "wall_s": 1.33
+        },
+        "A1_details": {
+          "legality": {
+            "violations": 0,
+            "strict_violations": 0,
+            "by_kind": {},
+            "waived": 0,
+            "fixed_only": 0,
+            "findings": []
+          },
+          "pad_polarity": {
+            "checked": 39,
+            "backwards_count": 17,
+            "backwards_rate": 0.4359,
+            "backwards": [
+              {
+                "ref": "C15",
+                "target_ic": "U2",
+                "net": "+3V3",
+                "sig_dist_mm": 3.589,
+                "gnd_dist_mm": 1.816,
+                "penalty_mm": 1.773
+              },
+              {
+                "ref": "C35",
+                "target_ic": "U9",
+                "net": "+3V3",
+                "sig_dist_mm": 2.506,
+                "gnd_dist_mm": 0.773,
+                "penalty_mm": 1.733
+              },
+              {
+                "ref": "C17",
+                "target_ic": "U3",
+                "net": "+3V3",
+                "sig_dist_mm": 3.769,
+                "gnd_dist_mm": 2.149,
+                "penalty_mm": 1.62
+              },
+              {
+                "ref": "C19",
+                "target_ic": "U8",
+                "net": "+3V3",
+                "sig_dist_mm": 6.734,
+                "gnd_dist_mm": 5.224,
+                "penalty_mm": 1.51
+              },
+              {
+                "ref": "C16",
+                "target_ic": "U3",
+                "net": "+3V3",
+                "sig_dist_mm": 4.463,
+                "gnd_dist_mm": 3.215,
+                "penalty_mm": 1.248
+              },
+              {
+                "ref": "C14",
+                "target_ic": "U9",
+                "net": "+3V3",
+                "sig_dist_mm": 4.909,
+                "gnd_dist_mm": 3.744,
+                "penalty_mm": 1.165
+              },
+              {
+                "ref": "C25",
+                "target_ic": "U4",
+                "net": "+1V2",
+                "sig_dist_mm": 4.056,
+                "gnd_dist_mm": 2.95,
+                "penalty_mm": 1.106
+              },
+              {
+                "ref": "C29",
+                "target_ic": "U8",
+                "net": "+3V3",
+                "sig_dist_mm": 10.467,
+                "gnd_dist_mm": 9.562,
+                "penalty_mm": 0.905
+              },
+              {
+                "ref": "C2",
+                "target_ic": "U5",
+                "net": "+3V3",
+                "sig_dist_mm": 9.544,
+                "gnd_dist_mm": 8.654,
+                "penalty_mm": 0.89
+              },
+              {
+                "ref": "C31",
+                "target_ic": "U9",
+                "net": "+3V3",
+                "sig_dist_mm": 4.066,
+                "gnd_dist_mm": 3.28,
+                "penalty_mm": 0.787
+              },
+              {
+                "ref": "C20",
+                "target_ic": "U2",
+                "net": "+3V3",
+                "sig_dist_mm": 1.933,
+                "gnd_dist_mm": 1.177,
+                "penalty_mm": 0.756
+              },
+              {
+                "ref": "C21",
+                "target_ic": "U9",
+                "net": "+3V3",
+                "sig_dist_mm": 8.454,
+                "gnd_dist_mm": 7.734,
+                "penalty_mm": 0.72
+              },
+              {
+                "ref": "C42",
+                "target_ic": "U9",
+                "net": "+3V3",
+                "sig_dist_mm": 10.351,
+                "gnd_dist_mm": 9.772,
+                "penalty_mm": 0.579
+              },
+              {
+                "ref": "C1",
+                "target_ic": "U9",
+                "net": "+3V3",
+                "sig_dist_mm": 1.737,
+                "gnd_dist_mm": 1.401,
+                "penalty_mm": 0.336
+              },
+              {
+                "ref": "C41",
+                "target_ic": "U3",
+                "net": "+3V3",
+                "sig_dist_mm": 8.939,
+                "gnd_dist_mm": 8.71,
+                "penalty_mm": 0.23
+              },
+              {
+                "ref": "C24",
+                "target_ic": "U8",
+                "net": "+1V2",
+                "sig_dist_mm": 3.305,
+                "gnd_dist_mm": 3.177,
+                "penalty_mm": 0.128
+              },
+              {
+                "ref": "C5",
+                "target_ic": "U5",
+                "net": "+3V3",
+                "sig_dist_mm": 7.951,
+                "gnd_dist_mm": 7.848,
+                "penalty_mm": 0.103
+              }
+            ]
+          },
+          "via_gaps": {
+            "checked": 58,
+            "failed_count": 4,
+            "limit_mm": 1.2,
+            "max_gap_mm": 1.442,
+            "median_gap_mm": 0.737,
+            "failed": [
+              {
+                "ref": "C20",
+                "gnd_pad_xy": [
+                  67.026,
+                  113.75
+                ],
+                "via_gap_mm": 1.442
+              },
+              {
+                "ref": "D5",
+                "gnd_pad_xy": [
+                  106.671,
+                  89.908
+                ],
+                "via_gap_mm": 1.313
+              },
+              {
+                "ref": "C46",
+                "gnd_pad_xy": [
+                  62.407,
+                  105.859
+                ],
+                "via_gap_mm": 1.298
+              },
+              {
+                "ref": "C2",
+                "gnd_pad_xy": [
+                  102.478,
+                  77.186
+                ],
+                "via_gap_mm": 1.264
+              }
+            ]
+          },
+          "ic_fronts": {
+            "checked_pins": 165,
+            "blocked_count": 28,
+            "blocked_rate": 0.1697,
+            "blocked": [
+              {
+                "ic": "U1",
+                "pin": "13",
+                "net": "/CLKIF",
+                "blockers": [
+                  "C39"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "44",
+                "net": "+3V3",
+                "blockers": [
+                  "D3",
+                  "R14",
+                  "R9"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "45",
+                "net": "/ENVA",
+                "blockers": [
+                  "D3",
+                  "R14",
+                  "R9"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "47",
+                "net": "/LED_CY",
+                "blockers": [
+                  "D3",
+                  "D5",
+                  "R14",
+                  "R16",
+                  "R9"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "48",
+                "net": "/LED_FPGA",
+                "blockers": [
+                  "D3",
+                  "D5",
+                  "R16",
+                  "R9"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "49",
+                "net": "/LED_ACT",
+                "blockers": [
+                  "D3",
+                  "D5",
+                  "R13",
+                  "R14",
+                  "R16"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "50",
+                "net": "/LED_ERR",
+                "blockers": [
+                  "D3",
+                  "D5",
+                  "R13",
+                  "R14",
+                  "R16"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "51",
+                "net": "/ENVB",
+                "blockers": [
+                  "D5",
+                  "R13",
+                  "R14",
+                  "R16"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "52",
+                "net": "/~{OEQ}",
+                "blockers": [
+                  "D5",
+                  "R13",
+                  "R16"
+                ]
+              },
+              {
+                "ic": "U12",
+                "pin": "8",
+                "net": "/SDA",
+                "blockers": [
+                  "C45",
+                  "C46"
+                ]
+              },
+              {
+                "ic": "U2",
+                "pin": "7",
+                "net": "Net-(U2-Pad7)",
+                "blockers": [
+                  "C20"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "6",
+                "net": "/SCL",
+                "blockers": [
+                  "C4",
+                  "C6"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "7",
+                "net": "Net-(U3-Pad7)",
+                "blockers": [
+                  "C4",
+                  "C6"
+                ]
+              },
+              {
+                "ic": "U4",
+                "pin": "30",
+                "net": "+1V2",
+                "blockers": [
+                  "C18",
+                  "R30"
+                ]
+              },
+              {
+                "ic": "U4",
+                "pin": "31",
+                "net": "/QB1",
+                "blockers": [
+                  "C18",
+                  "C33",
+                  "R30"
+                ]
+              },
+              {
+                "ic": "U4",
+                "pin": "32",
+                "net": "/QB0",
+                "blockers": [
+                  "C18",
+                  "C33",
+                  "R30"
+                ]
+              },
+              {
+                "ic": "U4",
+                "pin": "33",
+                "net": "+3V3",
+                "blockers": [
+                  "C18",
+                  "C33",
+                  "R30"
+                ]
+              },
+              {
+                "ic": "U4",
+                "pin": "34",
+                "net": "/QA7",
+                "blockers": [
+                  "C18",
+                  "C33"
+                ]
+              },
+              {
+                "ic": "U4",
+                "pin": "35",
+                "net": "/QA6",
+                "blockers": [
+                  "C18",
+                  "C33",
+                  "R2"
+                ]
+              },
+              {
+                "ic": "U4",
+                "pin": "36",
+                "net": "/QA5",
+                "blockers": [
+                  "C18",
+                  "C33",
+                  "R2"
+                ]
+              },
+              {
+                "ic": "U4",
+                "pin": "41",
+                "net": "/~{SYNC}",
+                "blockers": [
+                  "R11"
+                ]
+              },
+              {
+                "ic": "U4",
+                "pin": "42",
+                "net": "/QA2",
+                "blockers": [
+                  "R11"
+                ]
+              },
+              {
+                "ic": "U4",
+                "pin": "43",
+                "net": "/QA1",
+                "blockers": [
+                  "R11"
+                ]
+              },
+              {
+                "ic": "U4",
+                "pin": "44",
+                "net": "/CLKREF",
+                "blockers": [
+                  "R11"
+                ]
+              },
+              {
+                "ic": "U5",
+                "pin": "12",
+                "net": "/IOBufferA/Y7",
+                "blockers": [
+                  "C32"
+                ]
+              },
+              {
+                "ic": "U5",
+                "pin": "18",
+                "net": "/IOBufferA/Y1",
+                "blockers": [
+                  "C39"
+                ]
+              },
+              {
+                "ic": "U5",
+                "pin": "19",
+                "net": "/IOBufferA/Y0",
+                "blockers": [
+                  "C39"
+                ]
+              },
+              {
+                "ic": "U9",
+                "pin": "8",
+                "net": "/SDA",
+                "blockers": [
+                  "C35"
+                ]
+              }
+            ]
+          },
+          "lint": {
+            "score": 66.96,
+            "raw_score": 66.96,
+            "critical_errors": 2,
+            "finding_count": 2
+          }
+        },
+        "A2_kistack_local_oracle": {
+          "board": "glasgow.placed.routed",
+          "footprints": 118,
+          "copper_layers": 4,
+          "legal": true,
+          "hard_violations": 0,
+          "legality_by_kind": {},
+          "pro_score_v1": 76.05,
+          "hpwl_mm": 0.0,
+          "crossings": 186,
+          "crossings_per_edge": 1.1273,
+          "regularity_pct": 89.26,
+          "decap_n": 0,
+          "decap_p50_mm": null,
+          "decap_p90_mm": null,
+          "pad_polarity_checked": 39,
+          "pad_polarity_backwards": 17,
+          "via_gap_checked": 58,
+          "via_gap_failed": 4,
+          "via_gap_max_mm": 1.442,
+          "ic_fronts_checked": 165,
+          "ic_fronts_blocked": 28,
+          "lint_score": 66.96,
+          "lint_raw_score": 66.96,
+          "lint_critical_errors": 2,
+          "target_ic": "U1",
+          "moves_applied": 3,
+          "wall_s": 23.56
+        },
+        "B2_eai_on_expert_placement": {
+          "board": "expert_stripped.routed",
+          "footprints": 118,
+          "copper_layers": 4,
+          "legal": true,
+          "hard_violations": 0,
+          "legality_by_kind": {},
+          "pro_score_v1": 52.89,
+          "hpwl_mm": 0.0,
+          "crossings": 263,
+          "crossings_per_edge": 1.5939,
+          "regularity_pct": 80.62,
+          "decap_n": 0,
+          "decap_p50_mm": null,
+          "decap_p90_mm": null,
+          "pad_polarity_checked": 46,
+          "pad_polarity_backwards": 22,
+          "via_gap_checked": 58,
+          "via_gap_failed": 0,
+          "via_gap_max_mm": 1.068,
+          "ic_fronts_checked": 165,
+          "ic_fronts_blocked": 38,
+          "lint_score": 66.96,
+          "lint_raw_score": 66.96,
+          "lint_critical_errors": 2,
+          "route_coverage": 0.5385,
+          "route_unrouted": 156,
+          "route_vias": 0,
+          "route_length_mm": 1099.933,
+          "route_seconds": 137.03,
+          "timing_summary": {
+            "helper_overhead_s": 26.29,
+            "freerouting_s": 64.53,
+            "reroute_passes_s": 40.72,
+            "drc_s": 5.48,
+            "other_s": 0.01,
+            "total_s": 137.03,
+            "helper_share_pct": 19.2,
+            "worker_warranted": true
+          },
+          "drc_router_caused": 0,
+          "drc_new_non_routing": 0,
+          "wall_s": 140.38
+        }
+      },
+      "reference_expert": {
+        "board": "glasgow",
+        "footprints": 118,
+        "copper_layers": 4,
+        "legal": true,
+        "hard_violations": 0,
+        "legality_by_kind": {},
+        "pro_score_v1": 73.25,
+        "hpwl_mm": 0.0,
+        "crossings": 263,
+        "crossings_per_edge": 1.5939,
+        "regularity_pct": 80.62,
+        "decap_n": 0,
+        "decap_p50_mm": null,
+        "decap_p90_mm": null,
+        "pad_polarity_checked": 46,
+        "pad_polarity_backwards": 22,
+        "via_gap_checked": 58,
+        "via_gap_failed": 0,
+        "via_gap_max_mm": 1.068,
+        "ic_fronts_checked": 165,
+        "ic_fronts_blocked": 36,
+        "lint_score": 59.18,
+        "lint_raw_score": 59.18,
+        "lint_critical_errors": 2,
+        "pre_existing_drc_errors": 5,
+        "pre_existing_unconnected": 0
+      },
+      "reference_details": {
+        "legality": {
+          "violations": 0,
+          "strict_violations": 0,
+          "by_kind": {},
+          "waived": 0,
+          "fixed_only": 0,
+          "findings": []
+        },
+        "pad_polarity": {
+          "checked": 46,
+          "backwards_count": 22,
+          "backwards_rate": 0.4783,
+          "backwards": [
+            {
+              "ref": "C10",
+              "target_ic": "U1",
+              "net": "+3V3",
+              "sig_dist_mm": 1.803,
+              "gnd_dist_mm": 0.028,
+              "penalty_mm": 1.775
+            },
+            {
+              "ref": "C2",
+              "target_ic": "U1",
+              "net": "+3V3",
+              "sig_dist_mm": 1.803,
+              "gnd_dist_mm": 0.028,
+              "penalty_mm": 1.775
+            },
+            {
+              "ref": "C22",
+              "target_ic": "U4",
+              "net": "+3V3",
+              "sig_dist_mm": 2.237,
+              "gnd_dist_mm": 0.462,
+              "penalty_mm": 1.775
+            },
+            {
+              "ref": "C25",
+              "target_ic": "U4",
+              "net": "+1V2",
+              "sig_dist_mm": 2.237,
+              "gnd_dist_mm": 0.462,
+              "penalty_mm": 1.775
+            },
+            {
+              "ref": "C3",
+              "target_ic": "U1",
+              "net": "+3V3",
+              "sig_dist_mm": 1.803,
+              "gnd_dist_mm": 0.028,
+              "penalty_mm": 1.775
+            },
+            {
+              "ref": "C4",
+              "target_ic": "U1",
+              "net": "+3V3",
+              "sig_dist_mm": 1.803,
+              "gnd_dist_mm": 0.028,
+              "penalty_mm": 1.775
+            },
+            {
+              "ref": "C5",
+              "target_ic": "U1",
+              "net": "+3V3",
+              "sig_dist_mm": 1.803,
+              "gnd_dist_mm": 0.028,
+              "penalty_mm": 1.775
+            },
+            {
+              "ref": "C6",
+              "target_ic": "U1",
+              "net": "+3V3",
+              "sig_dist_mm": 1.803,
+              "gnd_dist_mm": 0.028,
+              "penalty_mm": 1.775
+            },
+            {
+              "ref": "C7",
+              "target_ic": "U1",
+              "net": "+3V3",
+              "sig_dist_mm": 1.803,
+              "gnd_dist_mm": 0.028,
+              "penalty_mm": 1.775
+            },
+            {
+              "ref": "C9",
+              "target_ic": "U1",
+              "net": "+3V3",
+              "sig_dist_mm": 1.803,
+              "gnd_dist_mm": 0.028,
+              "penalty_mm": 1.775
+            },
+            {
+              "ref": "C15",
+              "target_ic": "U2",
+              "net": "+3V3",
+              "sig_dist_mm": 3.589,
+              "gnd_dist_mm": 1.816,
+              "penalty_mm": 1.773
+            },
+            {
+              "ref": "C20",
+              "target_ic": "U4",
+              "net": "+3V3",
+              "sig_dist_mm": 2.251,
+              "gnd_dist_mm": 0.526,
+              "penalty_mm": 1.726
+            },
+            {
+              "ref": "C21",
+              "target_ic": "U4",
+              "net": "+3V3",
+              "sig_dist_mm": 2.251,
+              "gnd_dist_mm": 0.526,
+              "penalty_mm": 1.726
+            },
+            {
+              "ref": "C36",
+              "target_ic": "U5",
+              "net": "+3V3",
+              "sig_dist_mm": 11.65,
+              "gnd_dist_mm": 9.958,
+              "penalty_mm": 1.692
+            },
+            {
+              "ref": "C17",
+              "target_ic": "U3",
+              "net": "+3V3",
+              "sig_dist_mm": 3.769,
+              "gnd_dist_mm": 2.149,
+              "penalty_mm": 1.62
+            },
+            {
+              "ref": "C18",
+              "target_ic": "U4",
+              "net": "/VCCPLL",
+              "sig_dist_mm": 2.293,
+              "gnd_dist_mm": 0.681,
+              "penalty_mm": 1.612
+            },
+            {
+              "ref": "C23",
+              "target_ic": "U4",
+              "net": "+3V3",
+              "sig_dist_mm": 2.293,
+              "gnd_dist_mm": 0.681,
+              "penalty_mm": 1.612
+            },
+            {
+              "ref": "C24",
+              "target_ic": "U4",
+              "net": "+1V2",
+              "sig_dist_mm": 2.293,
+              "gnd_dist_mm": 0.681,
+              "penalty_mm": 1.612
+            },
+            {
+              "ref": "C14",
+              "target_ic": "U2",
+              "net": "+3V3",
+              "sig_dist_mm": 3.846,
+              "gnd_dist_mm": 2.281,
+              "penalty_mm": 1.564
+            },
+            {
+              "ref": "C16",
+              "target_ic": "U3",
+              "net": "+3V3",
+              "sig_dist_mm": 4.463,
+              "gnd_dist_mm": 3.215,
+              "penalty_mm": 1.248
+            },
+            {
+              "ref": "C1",
+              "target_ic": "U1",
+              "net": "+3V3",
+              "sig_dist_mm": 3.082,
+              "gnd_dist_mm": 2.5,
+              "penalty_mm": 0.582
+            },
+            {
+              "ref": "C43",
+              "target_ic": "U4",
+              "net": "+3V3",
+              "sig_dist_mm": 9.896,
+              "gnd_dist_mm": 9.342,
+              "penalty_mm": 0.554
+            }
+          ]
+        },
+        "via_gaps": {
+          "checked": 58,
+          "failed_count": 0,
+          "limit_mm": 1.2,
+          "max_gap_mm": 1.068,
+          "median_gap_mm": 0.778,
+          "failed": []
+        },
+        "ic_fronts": {
+          "checked_pins": 165,
+          "blocked_count": 36,
+          "blocked_rate": 0.2182,
+          "blocked": [
+            {
+              "ic": "U1",
+              "pin": "55",
+              "net": "+3V3",
+              "blockers": [
+                "C9"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "54",
+              "net": "/CLKREF",
+              "blockers": [
+                "C9"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "44",
+              "net": "+3V3",
+              "blockers": [
+                "C7"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "43",
+              "net": "+3V3",
+              "blockers": [
+                "C7"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "33",
+              "net": "/~{ALERT}",
+              "blockers": [
+                "C6"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "32",
+              "net": "+3V3",
+              "blockers": [
+                "C6"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "31",
+              "net": "/FLAGC",
+              "blockers": [
+                "C6"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "27",
+              "net": "+3V3",
+              "blockers": [
+                "C10"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "18",
+              "net": "/D0",
+              "blockers": [
+                "C2"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "17",
+              "net": "+3V3",
+              "blockers": [
+                "C2"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "16",
+              "net": "/SDA",
+              "blockers": [
+                "C2"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "11",
+              "net": "+3V3",
+              "blockers": [
+                "C3"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "8",
+              "net": "/USB_P",
+              "blockers": [
+                "C3",
+                "C4"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "7",
+              "net": "+3V3",
+              "blockers": [
+                "C4"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "4",
+              "net": "/XTALOUT",
+              "blockers": [
+                "C4",
+                "C5"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "3",
+              "net": "+3V3",
+              "blockers": [
+                "C5"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "2",
+              "net": "/~{WR}",
+              "blockers": [
+                "C5"
+              ]
+            },
+            {
+              "ic": "U4",
+              "pin": "1",
+              "net": "+3V3",
+              "blockers": [
+                "C22"
+              ]
+            },
+            {
+              "ic": "U4",
+              "pin": "2",
+              "net": "/PKTEND",
+              "blockers": [
+                "C22",
+                "C25"
+              ]
+            },
+            {
+              "ic": "U4",
+              "pin": "4",
+              "net": "/A0",
+              "blockers": [
+                "C22",
+                "C25"
+              ]
+            },
+            {
+              "ic": "U4",
+              "pin": "5",
+              "net": "+1V2",
+              "blockers": [
+                "C25"
+              ]
+            },
+            {
+              "ic": "U4",
+              "pin": "6",
+              "net": "/OE",
+              "blockers": [
+                "C25"
+              ]
+            },
+            {
+              "ic": "U4",
+              "pin": "21",
+              "net": "/QB7",
+              "blockers": [
+                "C20",
+                "C21"
+              ]
+            },
+            {
+              "ic": "U4",
+              "pin": "22",
+              "net": "+3V3",
+              "blockers": [
+                "C20",
+                "C21"
+              ]
+            },
+            {
+              "ic": "U4",
+              "pin": "24",
+              "net": "+3V3",
+              "blockers": [
+                "C20",
+                "C21"
+              ]
+            },
+            {
+              "ic": "U4",
+              "pin": "25",
+              "net": "/QB5",
+              "blockers": [
+                "C18",
+                "C19",
+                "C33"
+              ]
+            },
+            {
+              "ic": "U4",
+              "pin": "27",
+              "net": "/QB3",
+              "blockers": [
+                "C18",
+                "C33"
+              ]
+            },
+            {
+              "ic": "U4",
+              "pin": "28",
+              "net": "/QB2",
+              "blockers": [
+                "C18",
+                "C24",
+                "C33"
+              ]
+            },
+            {
+              "ic": "U4",
+              "pin": "29",
+              "net": "/VCCPLL",
+              "blockers": [
+                "C18",
+                "C24"
+              ]
+            },
+            {
+              "ic": "U4",
+              "pin": "30",
+              "net": "+1V2",
+              "blockers": [
+                "C18",
+                "C24"
+              ]
+            }
+          ]
+        },
+        "lint": {
+          "score": 59.18,
+          "raw_score": 59.18,
+          "critical_errors": 2,
+          "finding_count": 4
+        }
+      }
+    },
+    {
+      "board_id": "ch32v305_uac2_dac",
+      "domain": "mixed_signal_audio_usb",
+      "repo": "a5632645/CH32V305-UAC2",
+      "pcb_sha256": "3ce49db9c2b785585abde785e1895f16be82f49b5751cbd85449632baf68efac",
+      "tracks": {
+        "A1_electronics_ai": {
+          "board": "HSDAC.placed.routed",
+          "footprints": 98,
+          "copper_layers": 2,
+          "legal": false,
+          "hard_violations": 3,
+          "legality_by_kind": {
+            "outside_outline": 3
+          },
+          "pro_score_v1": 71.17,
+          "hpwl_mm": 0.0,
+          "crossings": 41,
+          "crossings_per_edge": 0.268,
+          "regularity_pct": 83.66,
+          "decap_n": 13,
+          "decap_p50_mm": 1.969,
+          "decap_p90_mm": 3.453,
+          "pad_polarity_checked": 32,
+          "pad_polarity_backwards": 2,
+          "via_gap_checked": 43,
+          "via_gap_failed": 1,
+          "via_gap_max_mm": 1.339,
+          "ic_fronts_checked": 66,
+          "ic_fronts_blocked": 26,
+          "lint_score": 76.04,
+          "lint_raw_score": 76.04,
+          "lint_critical_errors": 1,
+          "route_coverage": 0.6111,
+          "route_unrouted": 84,
+          "route_vias": 28,
+          "route_length_mm": 580.095,
+          "route_seconds": 82.19,
+          "timing_summary": {
+            "drc_s": 4.64,
+            "freerouting_s": 66.52,
+            "helper_overhead_s": 11.02,
+            "helper_share_pct": 13.4,
+            "other_s": 0.01,
+            "reroute_passes_s": 0.0,
+            "total_s": 82.19,
+            "worker_warranted": false
+          },
+          "drc_router_caused": 0,
+          "drc_new_non_routing": 0,
+          "wall_s": 160.05
+        },
+        "A1_details": {
+          "legality": {
+            "violations": 3,
+            "strict_violations": 3,
+            "by_kind": {
+              "outside_outline": 3
+            },
+            "waived": 0,
+            "fixed_only": 0,
+            "findings": [
+              {
+                "kind": "outside_outline",
+                "refs": [
+                  "J3"
+                ],
+                "area_mm2": 0.4784,
+                "side": "F",
+                "detail": "0% of the courtyard",
+                "fixed": false,
+                "waived_by": null
+              },
+              {
+                "kind": "outside_outline",
+                "refs": [
+                  "PJ1"
+                ],
+                "area_mm2": 1.5495,
+                "side": "F",
+                "detail": "1% of the courtyard",
+                "fixed": false,
+                "waived_by": null
+              },
+              {
+                "kind": "outside_outline",
+                "refs": [
+                  "PJ2"
+                ],
+                "area_mm2": 1.5495,
+                "side": "F",
+                "detail": "1% of the courtyard",
+                "fixed": false,
+                "waived_by": null
+              }
+            ]
+          },
+          "pad_polarity": {
+            "checked": 32,
+            "backwards_count": 2,
+            "backwards_rate": 0.0625,
+            "backwards": [
+              {
+                "ref": "C11",
+                "target_ic": "IC1",
+                "net": "Net-(IC1-DVCC)",
+                "sig_dist_mm": 6.619,
+                "gnd_dist_mm": 4.905,
+                "penalty_mm": 1.714
+              },
+              {
+                "ref": "C41",
+                "target_ic": "U4",
+                "net": "/Vref",
+                "sig_dist_mm": 2.46,
+                "gnd_dist_mm": 1.374,
+                "penalty_mm": 1.086
+              }
+            ]
+          },
+          "via_gaps": {
+            "checked": 43,
+            "failed_count": 1,
+            "limit_mm": 1.2,
+            "max_gap_mm": 1.339,
+            "median_gap_mm": 0.715,
+            "failed": [
+              {
+                "ref": "C30",
+                "gnd_pad_xy": [
+                  65.365,
+                  89.721
+                ],
+                "via_gap_mm": 1.339
+              }
+            ]
+          },
+          "ic_fronts": {
+            "checked_pins": 66,
+            "blocked_count": 26,
+            "blocked_rate": 0.3939,
+            "blocked": [
+              {
+                "ic": "IC1",
+                "pin": "2",
+                "net": "unconnected-(IC1-N.C._1-Pad2)",
+                "blockers": [
+                  "C9",
+                  "FB2",
+                  "R26"
+                ]
+              },
+              {
+                "ic": "IC1",
+                "pin": "3",
+                "net": "Net-(IC1-SCL)",
+                "blockers": [
+                  "C9",
+                  "FB2",
+                  "R26"
+                ]
+              },
+              {
+                "ic": "IC1",
+                "pin": "4",
+                "net": "/SDA",
+                "blockers": [
+                  "C9",
+                  "FB2",
+                  "R26"
+                ]
+              },
+              {
+                "ic": "IC1",
+                "pin": "5",
+                "net": "Net-(IC1-ADDR)",
+                "blockers": [
+                  "C9",
+                  "FB2"
+                ]
+              },
+              {
+                "ic": "IC1",
+                "pin": "6",
+                "net": "unconnected-(IC1-XO-Pad6)",
+                "blockers": [
+                  "C9",
+                  "FB2",
+                  "R26"
+                ]
+              },
+              {
+                "ic": "IC1",
+                "pin": "7",
+                "net": "Net-(IC1-XI(MCLK))",
+                "blockers": [
+                  "C9",
+                  "FB2",
+                  "R26"
+                ]
+              },
+              {
+                "ic": "IC1",
+                "pin": "15",
+                "net": "Net-(IC1-AVCC_L)",
+                "blockers": [
+                  "C10"
+                ]
+              },
+              {
+                "ic": "IC1",
+                "pin": "16",
+                "net": "Net-(IC1-AVCC_L)",
+                "blockers": [
+                  "C10"
+                ]
+              },
+              {
+                "ic": "IC1",
+                "pin": "23",
+                "net": "unconnected-(IC1-GPIO2-Pad23)",
+                "blockers": [
+                  "R34",
+                  "R5"
+                ]
+              },
+              {
+                "ic": "IC1",
+                "pin": "24",
+                "net": "unconnected-(IC1-GPIO1-Pad24)",
+                "blockers": [
+                  "R34",
+                  "R5"
+                ]
+              },
+              {
+                "ic": "IC1",
+                "pin": "25",
+                "net": "Net-(IC1-DATA2)",
+                "blockers": [
+                  "R34",
+                  "R5"
+                ]
+              },
+              {
+                "ic": "IC1",
+                "pin": "27",
+                "net": "Net-(IC1-DATA_CLK)",
+                "blockers": [
+                  "R34",
+                  "R5"
+                ]
+              },
+              {
+                "ic": "IC1",
+                "pin": "28",
+                "net": "/RESETB",
+                "blockers": [
+                  "R34",
+                  "R5"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "2",
+                "net": "/RESETB",
+                "blockers": [
+                  "R27",
+                  "R34"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "4",
+                "net": "/SDA",
+                "blockers": [
+                  "R27",
+                  "R5"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "5",
+                "net": "/LRCK",
+                "blockers": [
+                  "R27",
+                  "R28",
+                  "R5"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "6",
+                "net": "/BCK",
+                "blockers": [
+                  "R28",
+                  "R5"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "7",
+                "net": "unconnected-(U1-PB14-Pad7)",
+                "blockers": [
+                  "R28",
+                  "R5",
+                  "R6"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "10",
+                "net": "unconnected-(U1-PC7-Pad10)",
+                "blockers": [
+                  "R4"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "11",
+                "net": "unconnected-(U1-PC8-Pad11)",
+                "blockers": [
+                  "C13"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "1",
+                "net": "Net-(C17-Pad2)",
+                "blockers": [
+                  "C43"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "2",
+                "net": "/DACLB",
+                "blockers": [
+                  "C43"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "5",
+                "net": "/Vref",
+                "blockers": [
+                  "C29"
+                ]
+              },
+              {
+                "ic": "U4",
+                "pin": "6",
+                "net": "/DACR",
+                "blockers": [
+                  "C30",
+                  "C34"
+                ]
+              },
+              {
+                "ic": "U4",
+                "pin": "7",
+                "net": "Net-(C20-Pad2)",
+                "blockers": [
+                  "C30",
+                  "C34",
+                  "C37"
+                ]
+              },
+              {
+                "ic": "U7",
+                "pin": "5",
+                "net": "Net-(U7B-+)",
+                "blockers": [
+                  "C25",
+                  "R15"
+                ]
+              }
+            ]
+          },
+          "lint": {
+            "score": 76.04,
+            "raw_score": 76.04,
+            "critical_errors": 1,
+            "finding_count": 2
+          }
+        },
+        "A2_kistack_local_oracle": {
+          "board": "HSDAC.placed.routed",
+          "footprints": 98,
+          "copper_layers": 2,
+          "legal": false,
+          "hard_violations": 3,
+          "legality_by_kind": {
+            "outside_outline": 3
+          },
+          "pro_score_v1": 84.48,
+          "hpwl_mm": 0.0,
+          "crossings": 41,
+          "crossings_per_edge": 0.268,
+          "regularity_pct": 81.59,
+          "decap_n": 13,
+          "decap_p50_mm": 1.969,
+          "decap_p90_mm": 3.453,
+          "pad_polarity_checked": 32,
+          "pad_polarity_backwards": 2,
+          "via_gap_checked": 43,
+          "via_gap_failed": 1,
+          "via_gap_max_mm": 1.339,
+          "ic_fronts_checked": 66,
+          "ic_fronts_blocked": 26,
+          "lint_score": 76.04,
+          "lint_raw_score": 76.04,
+          "lint_critical_errors": 1,
+          "target_ic": "IC1",
+          "moves_applied": 1,
+          "wall_s": 55.97
+        },
+        "B2_eai_on_expert_placement": {
+          "board": "expert_stripped.routed",
+          "footprints": 98,
+          "copper_layers": 2,
+          "legal": false,
+          "hard_violations": 3,
+          "legality_by_kind": {
+            "outside_outline": 3
+          },
+          "pro_score_v1": 65.85,
+          "hpwl_mm": 0.0,
+          "crossings": 48,
+          "crossings_per_edge": 0.3137,
+          "regularity_pct": 60.85,
+          "decap_n": 13,
+          "decap_p50_mm": 3.512,
+          "decap_p90_mm": 7.526,
+          "pad_polarity_checked": 32,
+          "pad_polarity_backwards": 6,
+          "via_gap_checked": 43,
+          "via_gap_failed": 1,
+          "via_gap_max_mm": 1.391,
+          "ic_fronts_checked": 66,
+          "ic_fronts_blocked": 4,
+          "lint_score": 100.0,
+          "lint_raw_score": 100.0,
+          "lint_critical_errors": 0,
+          "route_coverage": 0.75,
+          "route_unrouted": 54,
+          "route_vias": 31,
+          "route_length_mm": 628.498,
+          "route_seconds": 88.95,
+          "timing_summary": {
+            "helper_overhead_s": 11.98,
+            "freerouting_s": 70.83,
+            "reroute_passes_s": 0.0,
+            "drc_s": 6.14,
+            "other_s": 0.0,
+            "total_s": 88.95,
+            "helper_share_pct": 13.5,
+            "worker_warranted": false
+          },
+          "drc_router_caused": 0,
+          "drc_new_non_routing": 0,
+          "wall_s": 91.5
+        }
+      },
+      "reference_expert": {
+        "board": "HSDAC",
+        "footprints": 98,
+        "copper_layers": 2,
+        "legal": false,
+        "hard_violations": 3,
+        "legality_by_kind": {
+          "outside_outline": 3
+        },
+        "pro_score_v1": 73.52,
+        "hpwl_mm": 0.0,
+        "crossings": 48,
+        "crossings_per_edge": 0.3137,
+        "regularity_pct": 60.85,
+        "decap_n": 13,
+        "decap_p50_mm": 3.512,
+        "decap_p90_mm": 7.526,
+        "pad_polarity_checked": 32,
+        "pad_polarity_backwards": 6,
+        "via_gap_checked": 43,
+        "via_gap_failed": 1,
+        "via_gap_max_mm": 1.391,
+        "ic_fronts_checked": 66,
+        "ic_fronts_blocked": 4,
+        "lint_score": 89.13,
+        "lint_raw_score": 89.13,
+        "lint_critical_errors": 0,
+        "pre_existing_drc_errors": 10,
+        "pre_existing_unconnected": 3
+      },
+      "reference_details": {
+        "legality": {
+          "violations": 3,
+          "strict_violations": 3,
+          "by_kind": {
+            "outside_outline": 3
+          },
+          "waived": 0,
+          "fixed_only": 0,
+          "findings": [
+            {
+              "kind": "outside_outline",
+              "refs": [
+                "J3"
+              ],
+              "area_mm2": 0.4784,
+              "side": "F",
+              "detail": "0% of the courtyard",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "outside_outline",
+              "refs": [
+                "PJ1"
+              ],
+              "area_mm2": 1.5495,
+              "side": "F",
+              "detail": "1% of the courtyard",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "outside_outline",
+              "refs": [
+                "PJ2"
+              ],
+              "area_mm2": 1.5495,
+              "side": "F",
+              "detail": "1% of the courtyard",
+              "fixed": false,
+              "waived_by": null
+            }
+          ]
+        },
+        "pad_polarity": {
+          "checked": 32,
+          "backwards_count": 6,
+          "backwards_rate": 0.1875,
+          "backwards": [
+            {
+              "ref": "C38",
+              "target_ic": "U7",
+              "net": "+5VA",
+              "sig_dist_mm": 5.74,
+              "gnd_dist_mm": 4.156,
+              "penalty_mm": 1.584
+            },
+            {
+              "ref": "C37",
+              "target_ic": "U7",
+              "net": "+5VA",
+              "sig_dist_mm": 6.523,
+              "gnd_dist_mm": 5.157,
+              "penalty_mm": 1.366
+            },
+            {
+              "ref": "C8",
+              "target_ic": "IC1",
+              "net": "Net-(IC1-AVCC_L)",
+              "sig_dist_mm": 3.043,
+              "gnd_dist_mm": 2.732,
+              "penalty_mm": 0.311
+            },
+            {
+              "ref": "C1",
+              "target_ic": "X1",
+              "net": "/OSC_OUT",
+              "sig_dist_mm": 3.538,
+              "gnd_dist_mm": 3.326,
+              "penalty_mm": 0.212
+            },
+            {
+              "ref": "C7",
+              "target_ic": "IC1",
+              "net": "Net-(IC1-AVCC_L)",
+              "sig_dist_mm": 4.42,
+              "gnd_dist_mm": 4.249,
+              "penalty_mm": 0.171
+            },
+            {
+              "ref": "C13",
+              "target_ic": "U1",
+              "net": "+3.3V",
+              "sig_dist_mm": 3.512,
+              "gnd_dist_mm": 3.407,
+              "penalty_mm": 0.105
+            }
+          ]
+        },
+        "via_gaps": {
+          "checked": 43,
+          "failed_count": 1,
+          "limit_mm": 1.2,
+          "max_gap_mm": 1.391,
+          "median_gap_mm": 0.715,
+          "failed": [
+            {
+              "ref": "C41",
+              "gnd_pad_xy": [
+                59.978,
+                85.876
+              ],
+              "via_gap_mm": 1.391
+            }
+          ]
+        },
+        "ic_fronts": {
+          "checked_pins": 66,
+          "blocked_count": 4,
+          "blocked_rate": 0.0606,
+          "blocked": [
+            {
+              "ic": "U1",
+              "pin": "11",
+              "net": "unconnected-(U1-PC8-Pad11)",
+              "blockers": [
+                "C13"
+              ]
+            },
+            {
+              "ic": "U3",
+              "pin": "6",
+              "net": "/DACL",
+              "blockers": [
+                "C41"
+              ]
+            },
+            {
+              "ic": "U3",
+              "pin": "7",
+              "net": "Net-(C18-Pad2)",
+              "blockers": [
+                "C28",
+                "C41"
+              ]
+            },
+            {
+              "ic": "U7",
+              "pin": "7",
+              "net": "/AOUT.R",
+              "blockers": [
+                "C32"
+              ]
+            }
+          ]
+        },
+        "lint": {
+          "score": 89.13,
+          "raw_score": 89.13,
+          "critical_errors": 0,
+          "finding_count": 3
+        }
+      }
+    },
+    {
+      "board_id": "adum3165_usb_isolator",
+      "domain": "hv_isolation_hs_usb_dcdc",
+      "repo": "acha666/ADUMx165_USB_Isolator",
+      "pcb_sha256": "0e66d5470b27d442e5c09d8e07e62500ef4eacc5a9ebb61927cddd4cc50498f0",
+      "tracks": {
+        "A1_electronics_ai": {
+          "board": "ADUMx165_USB_Isolator.placed",
+          "footprints": 64,
+          "copper_layers": 4,
+          "legal": false,
+          "hard_violations": 6,
+          "legality_by_kind": {
+            "courtyard_overlap": 4,
+            "outside_outline": 2
+          },
+          "pro_score_v1": 83.21,
+          "hpwl_mm": 0.0,
+          "crossings": 121,
+          "crossings_per_edge": 0.6836,
+          "regularity_pct": 78.95,
+          "decap_n": 13,
+          "decap_p50_mm": 1.674,
+          "decap_p90_mm": 5.252,
+          "pad_polarity_checked": 0,
+          "pad_polarity_backwards": 0,
+          "via_gap_checked": 0,
+          "via_gap_failed": 0,
+          "via_gap_max_mm": null,
+          "ic_fronts_checked": 60,
+          "ic_fronts_blocked": 6,
+          "lint_score": null,
+          "lint_raw_score": null,
+          "lint_critical_errors": 0,
+          "wall_s": 29.41
+        },
+        "A1_details": {
+          "legality": {
+            "violations": 6,
+            "strict_violations": 6,
+            "by_kind": {
+              "courtyard_overlap": 4,
+              "outside_outline": 2
+            },
+            "waived": 0,
+            "fixed_only": 0,
+            "findings": [
+              {
+                "kind": "courtyard_overlap",
+                "refs": [
+                  "J3",
+                  "J4"
+                ],
+                "area_mm2": 4.0148,
+                "side": "B",
+                "detail": "thru_hole_pads:J3",
+                "fixed": false,
+                "waived_by": null
+              },
+              {
+                "kind": "courtyard_overlap",
+                "refs": [
+                  "J3",
+                  "J4"
+                ],
+                "area_mm2": 3.7162,
+                "side": "F",
+                "detail": "pad_overlap",
+                "fixed": false,
+                "waived_by": null
+              },
+              {
+                "kind": "courtyard_overlap",
+                "refs": [
+                  "J5",
+                  "J6"
+                ],
+                "area_mm2": 4.0148,
+                "side": "B",
+                "detail": "thru_hole_pads:J5",
+                "fixed": false,
+                "waived_by": null
+              },
+              {
+                "kind": "courtyard_overlap",
+                "refs": [
+                  "J5",
+                  "J6"
+                ],
+                "area_mm2": 3.7162,
+                "side": "F",
+                "detail": "pad_overlap",
+                "fixed": false,
+                "waived_by": null
+              },
+              {
+                "kind": "outside_outline",
+                "refs": [
+                  "J1"
+                ],
+                "area_mm2": 4.0497,
+                "side": "F",
+                "detail": "4% of the courtyard",
+                "fixed": false,
+                "waived_by": null
+              },
+              {
+                "kind": "outside_outline",
+                "refs": [
+                  "J2"
+                ],
+                "area_mm2": 4.1988,
+                "side": "F",
+                "detail": "5% of the courtyard",
+                "fixed": false,
+                "waived_by": null
+              }
+            ]
+          },
+          "pad_polarity": {
+            "checked": 0,
+            "backwards_count": 0,
+            "backwards_rate": 0.0,
+            "backwards": []
+          },
+          "via_gaps": {
+            "checked": 0,
+            "failed_count": 0,
+            "limit_mm": 1.2,
+            "max_gap_mm": null,
+            "median_gap_mm": null,
+            "failed": []
+          },
+          "ic_fronts": {
+            "checked_pins": 60,
+            "blocked_count": 6,
+            "blocked_rate": 0.1,
+            "blocked": [
+              {
+                "ic": "U5",
+                "pin": "4",
+                "net": "Net-(U5-PR1)",
+                "blockers": [
+                  "C12",
+                  "R5"
+                ]
+              },
+              {
+                "ic": "U6",
+                "pin": "1",
+                "net": "Net-(U6-XO)",
+                "blockers": [
+                  "C18"
+                ]
+              },
+              {
+                "ic": "U6",
+                "pin": "2",
+                "net": "Net-(U6-XI)",
+                "blockers": [
+                  "C18"
+                ]
+              },
+              {
+                "ic": "U6",
+                "pin": "13",
+                "net": "unconnected-(U6-~{RESET}{slash}CDP-Pad13)",
+                "blockers": [
+                  "C13",
+                  "C14",
+                  "C16"
+                ]
+              },
+              {
+                "ic": "U6",
+                "pin": "14",
+                "net": "unconnected-(U6-PGANG-Pad14)",
+                "blockers": [
+                  "C13",
+                  "C15",
+                  "C16"
+                ]
+              },
+              {
+                "ic": "U6",
+                "pin": "15",
+                "net": "VBUS2",
+                "blockers": [
+                  "C13",
+                  "C15",
+                  "C16"
+                ]
+              }
+            ]
+          },
+          "lint": {
+            "score": null,
+            "raw_score": null,
+            "critical_errors": 0,
+            "finding_count": 0
+          }
+        },
+        "A2_kistack_local_oracle": {
+          "board": "ADUMx165_USB_Isolator.placed",
+          "footprints": 64,
+          "copper_layers": 4,
+          "legal": false,
+          "hard_violations": 6,
+          "legality_by_kind": {
+            "courtyard_overlap": 4,
+            "outside_outline": 2
+          },
+          "pro_score_v1": 83.21,
+          "hpwl_mm": 0.0,
+          "crossings": 121,
+          "crossings_per_edge": 0.6836,
+          "regularity_pct": 78.95,
+          "decap_n": 13,
+          "decap_p50_mm": 1.674,
+          "decap_p90_mm": 5.252,
+          "pad_polarity_checked": 0,
+          "pad_polarity_backwards": 0,
+          "via_gap_checked": 0,
+          "via_gap_failed": 0,
+          "via_gap_max_mm": null,
+          "ic_fronts_checked": 60,
+          "ic_fronts_blocked": 6,
+          "lint_score": null,
+          "lint_raw_score": null,
+          "lint_critical_errors": 0,
+          "target_ic": "U6",
+          "moves_applied": 0,
+          "wall_s": 134.34
+        },
+        "B2_eai_on_expert_placement": {
+          "board": "expert_stripped.routed",
+          "footprints": 64,
+          "copper_layers": 4,
+          "legal": false,
+          "hard_violations": 6,
+          "legality_by_kind": {
+            "courtyard_overlap": 4,
+            "outside_outline": 2
+          },
+          "pro_score_v1": 78.27,
+          "hpwl_mm": 0.0,
+          "crossings": 57,
+          "crossings_per_edge": 0.4524,
+          "regularity_pct": 71.32,
+          "decap_n": 13,
+          "decap_p50_mm": 1.699,
+          "decap_p90_mm": 2.321,
+          "pad_polarity_checked": 0,
+          "pad_polarity_backwards": 0,
+          "via_gap_checked": 0,
+          "via_gap_failed": 0,
+          "via_gap_max_mm": null,
+          "ic_fronts_checked": 60,
+          "ic_fronts_blocked": 9,
+          "lint_score": 51.35,
+          "lint_raw_score": 51.35,
+          "lint_critical_errors": 1,
+          "route_coverage": 0.9486,
+          "route_unrouted": 9,
+          "route_vias": 62,
+          "route_length_mm": 680.853,
+          "route_seconds": 131.12,
+          "timing_summary": {
+            "helper_overhead_s": 46.99,
+            "freerouting_s": 68.36,
+            "reroute_passes_s": 0.0,
+            "drc_s": 15.78,
+            "other_s": 0.0,
+            "total_s": 131.12,
+            "helper_share_pct": 35.8,
+            "worker_warranted": true
+          },
+          "drc_router_caused": 0,
+          "drc_new_non_routing": 0,
+          "wall_s": 135.91
+        }
+      },
+      "reference_expert": {
+        "board": "ADUMx165_USB_Isolator",
+        "footprints": 64,
+        "copper_layers": 4,
+        "legal": false,
+        "hard_violations": 6,
+        "legality_by_kind": {
+          "courtyard_overlap": 4,
+          "outside_outline": 2
+        },
+        "pro_score_v1": 82.25,
+        "hpwl_mm": 0.0,
+        "crossings": 57,
+        "crossings_per_edge": 0.4524,
+        "regularity_pct": 71.32,
+        "decap_n": 13,
+        "decap_p50_mm": 1.699,
+        "decap_p90_mm": 2.321,
+        "pad_polarity_checked": 0,
+        "pad_polarity_backwards": 0,
+        "via_gap_checked": 0,
+        "via_gap_failed": 0,
+        "via_gap_max_mm": null,
+        "ic_fronts_checked": 60,
+        "ic_fronts_blocked": 9,
+        "lint_score": 73.16,
+        "lint_raw_score": 73.16,
+        "lint_critical_errors": 0,
+        "pre_existing_drc_errors": 5,
+        "pre_existing_unconnected": 0
+      },
+      "reference_details": {
+        "legality": {
+          "violations": 6,
+          "strict_violations": 6,
+          "by_kind": {
+            "courtyard_overlap": 4,
+            "outside_outline": 2
+          },
+          "waived": 0,
+          "fixed_only": 0,
+          "findings": [
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "J3",
+                "J4"
+              ],
+              "area_mm2": 4.0148,
+              "side": "B",
+              "detail": "thru_hole_pads:J3",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "J3",
+                "J4"
+              ],
+              "area_mm2": 3.7162,
+              "side": "F",
+              "detail": "pad_overlap",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "J5",
+                "J6"
+              ],
+              "area_mm2": 4.0148,
+              "side": "B",
+              "detail": "thru_hole_pads:J5",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "J5",
+                "J6"
+              ],
+              "area_mm2": 3.7162,
+              "side": "F",
+              "detail": "pad_overlap",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "outside_outline",
+              "refs": [
+                "J1"
+              ],
+              "area_mm2": 4.0497,
+              "side": "F",
+              "detail": "4% of the courtyard",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "outside_outline",
+              "refs": [
+                "J2"
+              ],
+              "area_mm2": 4.1988,
+              "side": "F",
+              "detail": "5% of the courtyard",
+              "fixed": false,
+              "waived_by": null
+            }
+          ]
+        },
+        "pad_polarity": {
+          "checked": 0,
+          "backwards_count": 0,
+          "backwards_rate": 0.0,
+          "backwards": []
+        },
+        "via_gaps": {
+          "checked": 0,
+          "failed_count": 0,
+          "limit_mm": 1.2,
+          "max_gap_mm": null,
+          "median_gap_mm": null,
+          "failed": []
+        },
+        "ic_fronts": {
+          "checked_pins": 60,
+          "blocked_count": 9,
+          "blocked_rate": 0.15,
+          "blocked": [
+            {
+              "ic": "U5",
+              "pin": "1",
+              "net": "GND2",
+              "blockers": [
+                "D3",
+                "R7"
+              ]
+            },
+            {
+              "ic": "U5",
+              "pin": "2",
+              "net": "VBUS2",
+              "blockers": [
+                "C12",
+                "D3",
+                "R5"
+              ]
+            },
+            {
+              "ic": "U5",
+              "pin": "4",
+              "net": "Net-(U5-PR1)",
+              "blockers": [
+                "R3",
+                "R4"
+              ]
+            },
+            {
+              "ic": "U5",
+              "pin": "5",
+              "net": "EXTVIN",
+              "blockers": [
+                "R3",
+                "R4",
+                "R8",
+                "R9"
+              ]
+            },
+            {
+              "ic": "U5",
+              "pin": "7",
+              "net": "VBUS2",
+              "blockers": [
+                "C14",
+                "R8"
+              ]
+            },
+            {
+              "ic": "U5",
+              "pin": "8",
+              "net": "Net-(D3-K)",
+              "blockers": [
+                "C14",
+                "D3",
+                "R7"
+              ]
+            },
+            {
+              "ic": "U6",
+              "pin": "13",
+              "net": "unconnected-(U6-~{RESET}{slash}CDP-Pad13)",
+              "blockers": [
+                "C13",
+                "C16"
+              ]
+            },
+            {
+              "ic": "U6",
+              "pin": "14",
+              "net": "unconnected-(U6-PGANG-Pad14)",
+              "blockers": [
+                "C13",
+                "C15",
+                "C16"
+              ]
+            },
+            {
+              "ic": "U6",
+              "pin": "15",
+              "net": "VBUS2",
+              "blockers": [
+                "C13",
+                "C15"
+              ]
+            }
+          ]
+        },
+        "lint": {
+          "score": 73.16,
+          "raw_score": 73.16,
+          "critical_errors": 0,
+          "finding_count": 15
+        }
+      }
+    },
+    {
+      "board_id": "antmicro_usbc_pd",
+      "domain": "power_smps_usbc_pd",
+      "repo": "antmicro/usb-c-power-adapter",
+      "pcb_sha256": "f2ca55189e62f4f2638b7bde1058085ea6ab8bce9f7d846ca6946c1174d9c0e3",
+      "tracks": {
+        "A1_electronics_ai": {
+          "board": "usb-c-power-adapter.placed",
+          "footprints": 124,
+          "copper_layers": 4,
+          "legal": false,
+          "hard_violations": 5,
+          "legality_by_kind": {
+            "courtyard_overlap": 3,
+            "outside_outline": 2
+          },
+          "pro_score_v1": 57.52,
+          "hpwl_mm": 0.0,
+          "crossings": 328,
+          "crossings_per_edge": 2.955,
+          "regularity_pct": 56.38,
+          "decap_n": 3,
+          "decap_p50_mm": 4.714,
+          "decap_p90_mm": 19.074,
+          "pad_polarity_checked": 9,
+          "pad_polarity_backwards": 2,
+          "via_gap_checked": 53,
+          "via_gap_failed": 6,
+          "via_gap_max_mm": 1.725,
+          "ic_fronts_checked": 52,
+          "ic_fronts_blocked": 12,
+          "lint_score": null,
+          "lint_raw_score": null,
+          "lint_critical_errors": 0,
+          "wall_s": 73.78
+        },
+        "A1_details": {
+          "legality": {
+            "violations": 5,
+            "strict_violations": 5,
+            "by_kind": {
+              "courtyard_overlap": 3,
+              "outside_outline": 2
+            },
+            "waived": 0,
+            "fixed_only": 1,
+            "findings": [
+              {
+                "kind": "courtyard_overlap",
+                "refs": [
+                  "C44",
+                  "U2"
+                ],
+                "area_mm2": 5.4357,
+                "side": "F",
+                "detail": "",
+                "fixed": false,
+                "waived_by": null
+              },
+              {
+                "kind": "courtyard_overlap",
+                "refs": [
+                  "MP1",
+                  "N1"
+                ],
+                "area_mm2": 0.0549,
+                "side": "B",
+                "detail": "thru_hole_pads:MP1",
+                "fixed": false,
+                "waived_by": null
+              },
+              {
+                "kind": "courtyard_overlap",
+                "refs": [
+                  "N1",
+                  "N2"
+                ],
+                "area_mm2": 1.9149,
+                "side": "B",
+                "detail": "",
+                "fixed": false,
+                "waived_by": null
+              },
+              {
+                "kind": "outside_outline",
+                "refs": [
+                  "J1"
+                ],
+                "area_mm2": 14.1681,
+                "side": "B",
+                "detail": "17% of the courtyard",
+                "fixed": true,
+                "waived_by": null
+              },
+              {
+                "kind": "outside_outline",
+                "refs": [
+                  "J4"
+                ],
+                "area_mm2": 20.5994,
+                "side": "F",
+                "detail": "23% of the courtyard",
+                "fixed": false,
+                "waived_by": null
+              },
+              {
+                "kind": "outside_outline",
+                "refs": [
+                  "N2"
+                ],
+                "area_mm2": 5.7979,
+                "side": "B",
+                "detail": "9% of the courtyard",
+                "fixed": false,
+                "waived_by": null
+              }
+            ]
+          },
+          "pad_polarity": {
+            "checked": 9,
+            "backwards_count": 2,
+            "backwards_rate": 0.2222,
+            "backwards": [
+              {
+                "ref": "C27",
+                "target_ic": "U1",
+                "net": "VBUS",
+                "sig_dist_mm": 4.714,
+                "gnd_dist_mm": 4.016,
+                "penalty_mm": 0.699
+              },
+              {
+                "ref": "C9",
+                "target_ic": "U1",
+                "net": "Net-(U1-VREG_1V2)",
+                "sig_dist_mm": 8.424,
+                "gnd_dist_mm": 8.194,
+                "penalty_mm": 0.23
+              }
+            ]
+          },
+          "via_gaps": {
+            "checked": 53,
+            "failed_count": 6,
+            "limit_mm": 1.2,
+            "max_gap_mm": 1.725,
+            "median_gap_mm": 0.668,
+            "failed": [
+              {
+                "ref": "C30",
+                "gnd_pad_xy": [
+                  90.899,
+                  97.098
+                ],
+                "via_gap_mm": 1.725
+              },
+              {
+                "ref": "C13",
+                "gnd_pad_xy": [
+                  101.428,
+                  98.687
+                ],
+                "via_gap_mm": 1.449
+              },
+              {
+                "ref": "C43",
+                "gnd_pad_xy": [
+                  101.426,
+                  94.236
+                ],
+                "via_gap_mm": 1.43
+              },
+              {
+                "ref": "C44",
+                "gnd_pad_xy": [
+                  99.582,
+                  84.579
+                ],
+                "via_gap_mm": 1.43
+              },
+              {
+                "ref": "C17",
+                "gnd_pad_xy": [
+                  94.91,
+                  93.888
+                ],
+                "via_gap_mm": 1.316
+              },
+              {
+                "ref": "C40",
+                "gnd_pad_xy": [
+                  95.153,
+                  97.525
+                ],
+                "via_gap_mm": 1.265
+              }
+            ]
+          },
+          "ic_fronts": {
+            "checked_pins": 52,
+            "blocked_count": 12,
+            "blocked_rate": 0.2308,
+            "blocked": [
+              {
+                "ic": "U1",
+                "pin": "11",
+                "net": "Net-(U1-ATTACH)",
+                "blockers": [
+                  "C31"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "14",
+                "net": "POWER_OK3",
+                "blockers": [
+                  "C20",
+                  "C27",
+                  "D1"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "15",
+                "net": "Net-(U1-GPIO)",
+                "blockers": [
+                  "C20",
+                  "C27",
+                  "D1"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "16",
+                "net": "/USB PD/VBUS_EN",
+                "blockers": [
+                  "C20",
+                  "C27",
+                  "D1"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "17",
+                "net": "Net-(U1-A_B_SIDE)",
+                "blockers": [
+                  "C20"
+                ]
+              },
+              {
+                "ic": "U2",
+                "pin": "3",
+                "net": "Net-(U2-EN)",
+                "blockers": [
+                  "C37"
+                ]
+              },
+              {
+                "ic": "U2",
+                "pin": "5",
+                "net": "Net-(R14-Pad2)",
+                "blockers": [
+                  "C20",
+                  "C37"
+                ]
+              },
+              {
+                "ic": "U2",
+                "pin": "6",
+                "net": "Net-(R14-Pad2)",
+                "blockers": [
+                  "C20",
+                  "C37"
+                ]
+              },
+              {
+                "ic": "U2",
+                "pin": "12",
+                "net": "Net-(L1-Pad1)",
+                "blockers": [
+                  "C44"
+                ]
+              },
+              {
+                "ic": "U2",
+                "pin": "13",
+                "net": "Net-(L1-Pad1)",
+                "blockers": [
+                  "C44"
+                ]
+              },
+              {
+                "ic": "U2",
+                "pin": "14",
+                "net": "Net-(L1-Pad1)",
+                "blockers": [
+                  "C44"
+                ]
+              },
+              {
+                "ic": "U6",
+                "pin": "4",
+                "net": "/USB PD/SDA",
+                "blockers": [
+                  "C28",
+                  "C9",
+                  "R17"
+                ]
+              }
+            ]
+          },
+          "lint": {
+            "score": null,
+            "raw_score": null,
+            "critical_errors": 0,
+            "finding_count": 0
+          }
+        },
+        "A2_kistack_local_oracle": {
+          "board": "usb-c-power-adapter.placed",
+          "footprints": 124,
+          "copper_layers": 4,
+          "legal": false,
+          "hard_violations": 5,
+          "legality_by_kind": {
+            "courtyard_overlap": 3,
+            "outside_outline": 2
+          },
+          "pro_score_v1": 57.75,
+          "hpwl_mm": 0.0,
+          "crossings": 334,
+          "crossings_per_edge": 3.009,
+          "regularity_pct": 57.87,
+          "decap_n": 3,
+          "decap_p50_mm": 4.714,
+          "decap_p90_mm": 19.074,
+          "pad_polarity_checked": 10,
+          "pad_polarity_backwards": 2,
+          "via_gap_checked": 53,
+          "via_gap_failed": 5,
+          "via_gap_max_mm": 1.725,
+          "ic_fronts_checked": 52,
+          "ic_fronts_blocked": 13,
+          "lint_score": null,
+          "lint_raw_score": null,
+          "lint_critical_errors": 0,
+          "target_ic": "U2",
+          "moves_applied": 4,
+          "wall_s": 157.77
+        },
+        "B2_eai_on_expert_placement": {
+          "board": "expert_stripped.routed",
+          "footprints": 124,
+          "copper_layers": 4,
+          "legal": false,
+          "hard_violations": 13,
+          "legality_by_kind": {
+            "courtyard_overlap": 11,
+            "outside_outline": 2
+          },
+          "pro_score_v1": 49.91,
+          "hpwl_mm": 0.0,
+          "crossings": 32,
+          "crossings_per_edge": 0.2065,
+          "regularity_pct": 75.74,
+          "decap_n": 3,
+          "decap_p50_mm": 5.224,
+          "decap_p90_mm": 15.619,
+          "pad_polarity_checked": 20,
+          "pad_polarity_backwards": 0,
+          "via_gap_checked": 53,
+          "via_gap_failed": 8,
+          "via_gap_max_mm": 1.576,
+          "ic_fronts_checked": 52,
+          "ic_fronts_blocked": 6,
+          "lint_score": 100.0,
+          "lint_raw_score": 100.0,
+          "lint_critical_errors": 0,
+          "route_coverage": 0.4577,
+          "route_unrouted": 141,
+          "route_vias": 1,
+          "route_length_mm": 132.705,
+          "route_seconds": 104.02,
+          "timing_summary": {
+            "helper_overhead_s": 27.38,
+            "freerouting_s": 67.33,
+            "reroute_passes_s": 0.0,
+            "drc_s": 9.31,
+            "other_s": 0.0,
+            "total_s": 104.02,
+            "helper_share_pct": 26.3,
+            "worker_warranted": true
+          },
+          "drc_router_caused": 0,
+          "drc_new_non_routing": 2,
+          "wall_s": 112.23
+        }
+      },
+      "reference_expert": {
+        "board": "usb-c-power-adapter",
+        "footprints": 124,
+        "copper_layers": 4,
+        "legal": false,
+        "hard_violations": 13,
+        "legality_by_kind": {
+          "courtyard_overlap": 11,
+          "outside_outline": 2
+        },
+        "pro_score_v1": 61.87,
+        "hpwl_mm": 0.0,
+        "crossings": 32,
+        "crossings_per_edge": 0.2065,
+        "regularity_pct": 75.74,
+        "decap_n": 3,
+        "decap_p50_mm": 5.224,
+        "decap_p90_mm": 15.619,
+        "pad_polarity_checked": 20,
+        "pad_polarity_backwards": 0,
+        "via_gap_checked": 53,
+        "via_gap_failed": 8,
+        "via_gap_max_mm": 1.576,
+        "ic_fronts_checked": 52,
+        "ic_fronts_blocked": 6,
+        "lint_score": 29.8,
+        "lint_raw_score": 29.8,
+        "lint_critical_errors": 4,
+        "pre_existing_drc_errors": 4,
+        "pre_existing_unconnected": 0
+      },
+      "reference_details": {
+        "legality": {
+          "violations": 13,
+          "strict_violations": 13,
+          "by_kind": {
+            "courtyard_overlap": 11,
+            "outside_outline": 2
+          },
+          "waived": 0,
+          "fixed_only": 1,
+          "findings": [
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "C29",
+                "N1"
+              ],
+              "area_mm2": 0.2377,
+              "side": "B",
+              "detail": "",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "C32",
+                "N1"
+              ],
+              "area_mm2": 0.3258,
+              "side": "B",
+              "detail": "",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "C35",
+                "N1"
+              ],
+              "area_mm2": 0.3258,
+              "side": "B",
+              "detail": "",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "C38",
+                "N1"
+              ],
+              "area_mm2": 0.2945,
+              "side": "B",
+              "detail": "",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "C41",
+                "N1"
+              ],
+              "area_mm2": 1.7112,
+              "side": "B",
+              "detail": "",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "C42",
+                "N1"
+              ],
+              "area_mm2": 1.7112,
+              "side": "B",
+              "detail": "",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "D3",
+                "MP1"
+              ],
+              "area_mm2": 0.0442,
+              "side": "F",
+              "detail": "",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "MP1",
+                "N1"
+              ],
+              "area_mm2": 0.0549,
+              "side": "B",
+              "detail": "thru_hole_pads:MP1",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "N1",
+                "N2"
+              ],
+              "area_mm2": 1.9149,
+              "side": "B",
+              "detail": "",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "TP10",
+                "U1"
+              ],
+              "area_mm2": 0.0237,
+              "side": "F",
+              "detail": "",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "TP8",
+                "U1"
+              ],
+              "area_mm2": 0.0189,
+              "side": "F",
+              "detail": "",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "outside_outline",
+              "refs": [
+                "J1"
+              ],
+              "area_mm2": 14.1681,
+              "side": "B",
+              "detail": "17% of the courtyard",
+              "fixed": true,
+              "waived_by": null
+            },
+            {
+              "kind": "outside_outline",
+              "refs": [
+                "J4"
+              ],
+              "area_mm2": 20.5994,
+              "side": "F",
+              "detail": "23% of the courtyard",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "outside_outline",
+              "refs": [
+                "N2"
+              ],
+              "area_mm2": 5.7979,
+              "side": "B",
+              "detail": "9% of the courtyard",
+              "fixed": false,
+              "waived_by": null
+            }
+          ]
+        },
+        "pad_polarity": {
+          "checked": 20,
+          "backwards_count": 0,
+          "backwards_rate": 0.0,
+          "backwards": []
+        },
+        "via_gaps": {
+          "checked": 53,
+          "failed_count": 8,
+          "limit_mm": 1.2,
+          "max_gap_mm": 1.576,
+          "median_gap_mm": 0.596,
+          "failed": [
+            {
+              "ref": "D2",
+              "gnd_pad_xy": [
+                97.6,
+                92.97
+              ],
+              "via_gap_mm": 1.576
+            },
+            {
+              "ref": "C18",
+              "gnd_pad_xy": [
+                99.8,
+                92.65
+              ],
+              "via_gap_mm": 1.575
+            },
+            {
+              "ref": "C29",
+              "gnd_pad_xy": [
+                90.75,
+                91.95
+              ],
+              "via_gap_mm": 1.465
+            },
+            {
+              "ref": "C43",
+              "gnd_pad_xy": [
+                90.676,
+                98.95
+              ],
+              "via_gap_mm": 1.43
+            },
+            {
+              "ref": "C44",
+              "gnd_pad_xy": [
+                84.676,
+                98.95
+              ],
+              "via_gap_mm": 1.43
+            },
+            {
+              "ref": "C17",
+              "gnd_pad_xy": [
+                88.95,
+                91.95
+              ],
+              "via_gap_mm": 1.4
+            },
+            {
+              "ref": "C32",
+              "gnd_pad_xy": [
+                92.55,
+                91.95
+              ],
+              "via_gap_mm": 1.369
+            },
+            {
+              "ref": "C40",
+              "gnd_pad_xy": [
+                82.476,
+                91.87
+              ],
+              "via_gap_mm": 1.32
+            }
+          ]
+        },
+        "ic_fronts": {
+          "checked_pins": 52,
+          "blocked_count": 6,
+          "blocked_rate": 0.1154,
+          "blocked": [
+            {
+              "ic": "U2",
+              "pin": "1",
+              "net": "Net-(U2-V_{CIN})",
+              "blockers": [
+                "R13",
+                "R5",
+                "R8"
+              ]
+            },
+            {
+              "ic": "U2",
+              "pin": "2",
+              "net": "Net-(U2-P_{GOOD})",
+              "blockers": [
+                "C10",
+                "R5",
+                "R8"
+              ]
+            },
+            {
+              "ic": "U2",
+              "pin": "18",
+              "net": "unconnected-(U2-NC-Pad18)",
+              "blockers": [
+                "C2",
+                "C41",
+                "C42",
+                "C5",
+                "R12"
+              ]
+            },
+            {
+              "ic": "U2",
+              "pin": "19",
+              "net": "/DC-DC Converters/12V_SS",
+              "blockers": [
+                "C2",
+                "C41",
+                "C42",
+                "C5",
+                "R12"
+              ]
+            },
+            {
+              "ic": "U6",
+              "pin": "5",
+              "net": "/USB PD/QWIIC_VCC",
+              "blockers": [
+                "C28",
+                "R38"
+              ]
+            },
+            {
+              "ic": "U6",
+              "pin": "7",
+              "net": "/USB PD/SDA",
+              "blockers": [
+                "C28",
+                "R38"
+              ]
+            }
+          ]
+        },
+        "lint": {
+          "score": 29.8,
+          "raw_score": 29.8,
+          "critical_errors": 4,
+          "finding_count": 12
+        }
+      }
+    },
+    {
+      "board_id": "electroniccats_catsniffer",
+      "domain": "rf_multiband_wireless",
+      "repo": "ElectronicCats/CatSniffer",
+      "pcb_sha256": "76229a480ef3f0ced49884ead0768c411bf4c629f5851d3744fe800c677f50fb",
+      "tracks": {
+        "A1_electronics_ai": {
+          "board": "CatSniffer.placed.routed",
+          "footprints": 100,
+          "copper_layers": 4,
+          "legal": false,
+          "hard_violations": 1,
+          "legality_by_kind": {
+            "outside_outline": 1
+          },
+          "pro_score_v1": 72.98,
+          "hpwl_mm": 0.0,
+          "crossings": 115,
+          "crossings_per_edge": 0.8582,
+          "regularity_pct": 83.38,
+          "decap_n": 23,
+          "decap_p50_mm": 1.49,
+          "decap_p90_mm": 3.297,
+          "pad_polarity_checked": 42,
+          "pad_polarity_backwards": 5,
+          "via_gap_checked": 48,
+          "via_gap_failed": 1,
+          "via_gap_max_mm": 1.497,
+          "ic_fronts_checked": 150,
+          "ic_fronts_blocked": 42,
+          "lint_score": 76.69,
+          "lint_raw_score": 76.69,
+          "lint_critical_errors": 0,
+          "route_coverage": 0.6976,
+          "route_unrouted": 75,
+          "route_vias": 135,
+          "route_length_mm": 630.792,
+          "route_seconds": 144.51,
+          "timing_summary": {
+            "drc_s": 5.09,
+            "freerouting_s": 64.95,
+            "helper_overhead_s": 39.12,
+            "helper_share_pct": 27.1,
+            "other_s": 0.0,
+            "reroute_passes_s": 35.36,
+            "total_s": 144.51,
+            "worker_warranted": true
+          },
+          "drc_router_caused": 0,
+          "drc_new_non_routing": 0,
+          "wall_s": 308.81
+        },
+        "A1_details": {
+          "legality": {
+            "violations": 1,
+            "strict_violations": 1,
+            "by_kind": {
+              "outside_outline": 1
+            },
+            "waived": 0,
+            "fixed_only": 0,
+            "findings": [
+              {
+                "kind": "outside_outline",
+                "refs": [
+                  "J1"
+                ],
+                "area_mm2": 1.2077,
+                "side": "F",
+                "detail": "4% of the courtyard",
+                "fixed": false,
+                "waived_by": null
+              }
+            ]
+          },
+          "pad_polarity": {
+            "checked": 42,
+            "backwards_count": 5,
+            "backwards_rate": 0.119,
+            "backwards": [
+              {
+                "ref": "RESET_CC1",
+                "target_ic": "U8",
+                "net": "/RESET_CC",
+                "sig_dist_mm": 10.318,
+                "gnd_dist_mm": 7.13,
+                "penalty_mm": 3.188
+              },
+              {
+                "ref": "C14",
+                "target_ic": "U8",
+                "net": "/VDDS",
+                "sig_dist_mm": 4.827,
+                "gnd_dist_mm": 3.288,
+                "penalty_mm": 1.539
+              },
+              {
+                "ref": "C36",
+                "target_ic": "Y2",
+                "net": "Net-(U8-X32K_Q2)",
+                "sig_dist_mm": 3.972,
+                "gnd_dist_mm": 2.558,
+                "penalty_mm": 1.415
+              },
+              {
+                "ref": "C37",
+                "target_ic": "U8",
+                "net": "Net-(U8-DCOUPL)",
+                "sig_dist_mm": 4.537,
+                "gnd_dist_mm": 3.389,
+                "penalty_mm": 1.148
+              },
+              {
+                "ref": "C11",
+                "target_ic": "U8",
+                "net": "/VDDS",
+                "sig_dist_mm": 1.912,
+                "gnd_dist_mm": 1.293,
+                "penalty_mm": 0.619
+              }
+            ]
+          },
+          "via_gaps": {
+            "checked": 48,
+            "failed_count": 1,
+            "limit_mm": 1.2,
+            "max_gap_mm": 1.497,
+            "median_gap_mm": 0.64,
+            "failed": [
+              {
+                "ref": "C41",
+                "gnd_pad_xy": [
+                  111.613,
+                  107.686
+                ],
+                "via_gap_mm": 1.497
+              }
+            ]
+          },
+          "ic_fronts": {
+            "checked_pins": 150,
+            "blocked_count": 42,
+            "blocked_rate": 0.28,
+            "blocked": [
+              {
+                "ic": "U2",
+                "pin": "5",
+                "net": "Net-(U2-RF3)",
+                "blockers": [
+                  "C7",
+                  "C8"
+                ]
+              },
+              {
+                "ic": "U2",
+                "pin": "6",
+                "net": "/CTF3",
+                "blockers": [
+                  "C7",
+                  "C8"
+                ]
+              },
+              {
+                "ic": "U2",
+                "pin": "7",
+                "net": "/CTF2",
+                "blockers": [
+                  "C7",
+                  "C8"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "1",
+                "net": "+3V3",
+                "blockers": [
+                  "C2",
+                  "C32"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "2",
+                "net": "/TXD",
+                "blockers": [
+                  "C2",
+                  "C32"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "4",
+                "net": "/BOOT",
+                "blockers": [
+                  "C2",
+                  "C32"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "6",
+                "net": "/BUSY",
+                "blockers": [
+                  "C2"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "8",
+                "net": "unconnected-(U3-GPIO6-Pad8)",
+                "blockers": [
+                  "C2",
+                  "R12"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "9",
+                "net": "unconnected-(U3-GPIO7-Pad9)",
+                "blockers": [
+                  "C2",
+                  "R12"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "43",
+                "net": "+3V3",
+                "blockers": [
+                  "C5",
+                  "L4"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "44",
+                "net": "+3V3",
+                "blockers": [
+                  "C5",
+                  "L4"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "45",
+                "net": "+1V2",
+                "blockers": [
+                  "C5",
+                  "L4"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "46",
+                "net": "Net-(U3-USB_DM)",
+                "blockers": [
+                  "C5",
+                  "L4"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "47",
+                "net": "Net-(U3-USB_DP)",
+                "blockers": [
+                  "C5",
+                  "L4"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "48",
+                "net": "+3V3",
+                "blockers": [
+                  "C3",
+                  "C5",
+                  "L4"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "49",
+                "net": "+3V3",
+                "blockers": [
+                  "C3",
+                  "C5",
+                  "L4"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "51",
+                "net": "/QSPI_SD3",
+                "blockers": [
+                  "C3",
+                  "C5"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "52",
+                "net": "/QSPI_SCK",
+                "blockers": [
+                  "C3",
+                  "C5"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "53",
+                "net": "/QSPI_SD0",
+                "blockers": [
+                  "C3",
+                  "C30",
+                  "C5"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "55",
+                "net": "/QSPI_SD1",
+                "blockers": [
+                  "C3",
+                  "C30",
+                  "C4"
+                ]
+              },
+              {
+                "ic": "U3",
+                "pin": "56",
+                "net": "/QSPI_SS",
+                "blockers": [
+                  "C3",
+                  "C30",
+                  "C4"
+                ]
+              },
+              {
+                "ic": "U5",
+                "pin": "1",
+                "net": "/RFO",
+                "blockers": [
+                  "D2"
+                ]
+              },
+              {
+                "ic": "U5",
+                "pin": "3",
+                "net": "/RFI_N",
+                "blockers": [
+                  "C43"
+                ]
+              },
+              {
+                "ic": "U5",
+                "pin": "6",
+                "net": "/SW_RFI",
+                "blockers": [
+                  "C39",
+                  "C41",
+                  "D3"
+                ]
+              },
+              {
+                "ic": "U5",
+                "pin": "8",
+                "net": "/SW_RFO",
+                "blockers": [
+                  "L5"
+                ]
+              },
+              {
+                "ic": "U7",
+                "pin": "1",
+                "net": "+3V3",
+                "blockers": [
+                  "C22"
+                ]
+              },
+              {
+                "ic": "U7",
+                "pin": "13",
+                "net": "/DIO1",
+                "blockers": [
+                  "C29"
+                ]
+              },
+              {
+                "ic": "U7",
+                "pin": "14",
+                "net": "/BUSY",
+                "blockers": [
+                  "C29",
+                  "C38"
+                ]
+              },
+              {
+                "ic": "U7",
+                "pin": "15",
+                "net": "/RESET_SX",
+                "blockers": [
+                  "C29",
+                  "C38"
+                ]
+              },
+              {
+                "ic": "U7",
+                "pin": "17",
+                "net": "/COPI",
+                "blockers": [
+                  "C29",
+                  "C38"
+                ]
+              }
+            ]
+          },
+          "lint": {
+            "score": 76.69,
+            "raw_score": 76.69,
+            "critical_errors": 0,
+            "finding_count": 10
+          }
+        },
+        "A2_kistack_local_oracle": {
+          "board": "CatSniffer.placed.routed",
+          "footprints": 100,
+          "copper_layers": 4,
+          "legal": false,
+          "hard_violations": 1,
+          "legality_by_kind": {
+            "outside_outline": 1
+          },
+          "pro_score_v1": 82.08,
+          "hpwl_mm": 0.0,
+          "crossings": 116,
+          "crossings_per_edge": 0.8657,
+          "regularity_pct": 79.12,
+          "decap_n": 23,
+          "decap_p50_mm": 1.49,
+          "decap_p90_mm": 3.297,
+          "pad_polarity_checked": 42,
+          "pad_polarity_backwards": 2,
+          "via_gap_checked": 48,
+          "via_gap_failed": 1,
+          "via_gap_max_mm": 1.497,
+          "ic_fronts_checked": 150,
+          "ic_fronts_blocked": 35,
+          "lint_score": 76.69,
+          "lint_raw_score": 76.69,
+          "lint_critical_errors": 0,
+          "target_ic": "U8",
+          "moves_applied": 5,
+          "wall_s": 26.39
+        },
+        "B2_eai_on_expert_placement": {
+          "board": "expert_stripped.routed",
+          "footprints": 100,
+          "copper_layers": 4,
+          "legal": false,
+          "hard_violations": 2,
+          "legality_by_kind": {
+            "courtyard_overlap": 1,
+            "outside_outline": 1
+          },
+          "pro_score_v1": 59.76,
+          "hpwl_mm": 0.0,
+          "crossings": 188,
+          "crossings_per_edge": 1.403,
+          "regularity_pct": 55.35,
+          "decap_n": 23,
+          "decap_p50_mm": 2.97,
+          "decap_p90_mm": 4.948,
+          "pad_polarity_checked": 43,
+          "pad_polarity_backwards": 5,
+          "via_gap_checked": 48,
+          "via_gap_failed": 0,
+          "via_gap_max_mm": 0.953,
+          "ic_fronts_checked": 150,
+          "ic_fronts_blocked": 6,
+          "lint_score": 62.42,
+          "lint_raw_score": 62.42,
+          "lint_critical_errors": 1,
+          "route_coverage": 0.746,
+          "route_unrouted": 63,
+          "route_vias": 53,
+          "route_length_mm": 884.928,
+          "route_seconds": 92.83,
+          "timing_summary": {
+            "helper_overhead_s": 24.19,
+            "freerouting_s": 63.62,
+            "reroute_passes_s": 0.0,
+            "drc_s": 5.01,
+            "other_s": 0.01,
+            "total_s": 92.83,
+            "helper_share_pct": 26.1,
+            "worker_warranted": true
+          },
+          "drc_router_caused": 0,
+          "drc_new_non_routing": 0,
+          "wall_s": 95.53
+        }
+      },
+      "reference_expert": {
+        "board": "CatSniffer",
+        "footprints": 100,
+        "copper_layers": 4,
+        "legal": false,
+        "hard_violations": 2,
+        "legality_by_kind": {
+          "courtyard_overlap": 1,
+          "outside_outline": 1
+        },
+        "pro_score_v1": 68.22,
+        "hpwl_mm": 0.0,
+        "crossings": 188,
+        "crossings_per_edge": 1.403,
+        "regularity_pct": 55.35,
+        "decap_n": 23,
+        "decap_p50_mm": 2.97,
+        "decap_p90_mm": 4.948,
+        "pad_polarity_checked": 43,
+        "pad_polarity_backwards": 5,
+        "via_gap_checked": 48,
+        "via_gap_failed": 0,
+        "via_gap_max_mm": 0.953,
+        "ic_fronts_checked": 150,
+        "ic_fronts_blocked": 6,
+        "lint_score": 64.39,
+        "lint_raw_score": 64.39,
+        "lint_critical_errors": 1,
+        "pre_existing_drc_errors": 64,
+        "pre_existing_unconnected": 0
+      },
+      "reference_details": {
+        "legality": {
+          "violations": 2,
+          "strict_violations": 2,
+          "by_kind": {
+            "courtyard_overlap": 1,
+            "outside_outline": 1
+          },
+          "waived": 0,
+          "fixed_only": 0,
+          "findings": [
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "P1",
+                "U1"
+              ],
+              "area_mm2": 0.0623,
+              "side": "F",
+              "detail": "derived courtyard: P1",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "outside_outline",
+              "refs": [
+                "J1"
+              ],
+              "area_mm2": 1.2077,
+              "side": "F",
+              "detail": "4% of the courtyard",
+              "fixed": false,
+              "waived_by": null
+            }
+          ]
+        },
+        "pad_polarity": {
+          "checked": 43,
+          "backwards_count": 5,
+          "backwards_rate": 0.1163,
+          "backwards": [
+            {
+              "ref": "RESET1",
+              "target_ic": "U3",
+              "net": "/RESET",
+              "sig_dist_mm": 7.348,
+              "gnd_dist_mm": 5.89,
+              "penalty_mm": 1.457
+            },
+            {
+              "ref": "C2",
+              "target_ic": "U9",
+              "net": "+3V3",
+              "sig_dist_mm": 4.573,
+              "gnd_dist_mm": 3.28,
+              "penalty_mm": 1.292
+            },
+            {
+              "ref": "C32",
+              "target_ic": "U8",
+              "net": "/RESET_CC",
+              "sig_dist_mm": 4.635,
+              "gnd_dist_mm": 3.679,
+              "penalty_mm": 0.956
+            },
+            {
+              "ref": "C4",
+              "target_ic": "Y4",
+              "net": "Net-(U3-XIN)",
+              "sig_dist_mm": 2.55,
+              "gnd_dist_mm": 1.899,
+              "penalty_mm": 0.652
+            },
+            {
+              "ref": "C19",
+              "target_ic": "Y1",
+              "net": "/X48M_N",
+              "sig_dist_mm": 2.292,
+              "gnd_dist_mm": 1.751,
+              "penalty_mm": 0.541
+            }
+          ]
+        },
+        "via_gaps": {
+          "checked": 48,
+          "failed_count": 0,
+          "limit_mm": 1.2,
+          "max_gap_mm": 0.953,
+          "median_gap_mm": 0.64,
+          "failed": []
+        },
+        "ic_fronts": {
+          "checked_pins": 150,
+          "blocked_count": 6,
+          "blocked_rate": 0.04,
+          "blocked": [
+            {
+              "ic": "U3",
+              "pin": "24",
+              "net": "unconnected-(U3-SWCLK-Pad24)",
+              "blockers": [
+                "C30",
+                "C39",
+                "C46"
+              ]
+            },
+            {
+              "ic": "U3",
+              "pin": "25",
+              "net": "unconnected-(U3-SWD-Pad25)",
+              "blockers": [
+                "C30",
+                "C39",
+                "C46"
+              ]
+            },
+            {
+              "ic": "U3",
+              "pin": "27",
+              "net": "/CIPO",
+              "blockers": [
+                "C30",
+                "C39"
+              ]
+            },
+            {
+              "ic": "U3",
+              "pin": "28",
+              "net": "/NSS",
+              "blockers": [
+                "C30",
+                "C39"
+              ]
+            },
+            {
+              "ic": "U3",
+              "pin": "44",
+              "net": "+3V3",
+              "blockers": [
+                "C5",
+                "R10",
+                "R11"
+              ]
+            },
+            {
+              "ic": "U3",
+              "pin": "46",
+              "net": "Net-(U3-USB_DM)",
+              "blockers": [
+                "C5",
+                "R10"
+              ]
+            }
+          ]
+        },
+        "lint": {
+          "score": 64.39,
+          "raw_score": 64.39,
+          "critical_errors": 1,
+          "finding_count": 6
+        }
+      }
+    },
+    {
+      "board_id": "cardio_ecg_frontend",
+      "domain": "precision_analog_afe",
+      "repo": "card-io-ecg/card-io-hw",
+      "pcb_sha256": "51e05ce7fb21d1e067a8773a6216981a5b9221a27bcd031a5c4bf46790a12172",
+      "tracks": {
+        "A1_electronics_ai": {
+          "board": "frontend.placed.routed",
+          "footprints": 61,
+          "copper_layers": 2,
+          "legal": true,
+          "hard_violations": 0,
+          "legality_by_kind": {},
+          "pro_score_v1": 77.16,
+          "hpwl_mm": 0.0,
+          "crossings": 27,
+          "crossings_per_edge": 0.3,
+          "regularity_pct": 93.53,
+          "decap_n": 4,
+          "decap_p50_mm": 1.409,
+          "decap_p90_mm": 2.356,
+          "pad_polarity_checked": 14,
+          "pad_polarity_backwards": 3,
+          "via_gap_checked": 17,
+          "via_gap_failed": 0,
+          "via_gap_max_mm": 1.045,
+          "ic_fronts_checked": 28,
+          "ic_fronts_blocked": 12,
+          "lint_score": 99.84,
+          "lint_raw_score": 99.84,
+          "lint_critical_errors": 0,
+          "route_coverage": 0.6095,
+          "route_unrouted": 41,
+          "route_vias": 2,
+          "route_length_mm": 233.681,
+          "route_seconds": 77.55,
+          "timing_summary": {
+            "drc_s": 4.75,
+            "freerouting_s": 63.2,
+            "helper_overhead_s": 9.6,
+            "helper_share_pct": 12.4,
+            "other_s": 0.0,
+            "reroute_passes_s": 0.0,
+            "total_s": 77.55,
+            "worker_warranted": false
+          },
+          "drc_router_caused": 0,
+          "drc_new_non_routing": 0,
+          "wall_s": 108.12
+        },
+        "A1_details": {
+          "legality": {
+            "violations": 0,
+            "strict_violations": 0,
+            "by_kind": {},
+            "waived": 0,
+            "fixed_only": 0,
+            "findings": []
+          },
+          "pad_polarity": {
+            "checked": 14,
+            "backwards_count": 3,
+            "backwards_rate": 0.2143,
+            "backwards": [
+              {
+                "ref": "C10",
+                "target_ic": "U1",
+                "net": "Net-(U1-VREFP)",
+                "sig_dist_mm": 2.885,
+                "gnd_dist_mm": 1.357,
+                "penalty_mm": 1.529
+              },
+              {
+                "ref": "C14",
+                "target_ic": "U1",
+                "net": "/ECG2P",
+                "sig_dist_mm": 7.429,
+                "gnd_dist_mm": 5.91,
+                "penalty_mm": 1.518
+              },
+              {
+                "ref": "C11",
+                "target_ic": "U1",
+                "net": "Net-(U1-IN1N)",
+                "sig_dist_mm": 6.581,
+                "gnd_dist_mm": 5.658,
+                "penalty_mm": 0.923
+              }
+            ]
+          },
+          "via_gaps": {
+            "checked": 17,
+            "failed_count": 0,
+            "limit_mm": 1.2,
+            "max_gap_mm": 1.045,
+            "median_gap_mm": 0.77,
+            "failed": []
+          },
+          "ic_fronts": {
+            "checked_pins": 28,
+            "blocked_count": 12,
+            "blocked_rate": 0.4286,
+            "blocked": [
+              {
+                "ic": "U1",
+                "pin": "3",
+                "net": "Net-(U1-IN1N)",
+                "blockers": [
+                  "C5",
+                  "C6"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "4",
+                "net": "Net-(U1-IN1P)",
+                "blockers": [
+                  "C5",
+                  "C6"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "5",
+                "net": "Net-(U1-IN2N)",
+                "blockers": [
+                  "C5",
+                  "C6"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "6",
+                "net": "/ECG2P",
+                "blockers": [
+                  "C5",
+                  "C6"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "9",
+                "net": "Net-(U1-VREFP)",
+                "blockers": [
+                  "C1",
+                  "C10",
+                  "C5"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "11",
+                "net": "Net-(U1-VCAP1)",
+                "blockers": [
+                  "C1",
+                  "C10"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "14",
+                "net": "/CLKSEL",
+                "blockers": [
+                  "C1",
+                  "C7"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "15",
+                "net": "Net-(U1-~{PDN}{slash}~{RESET})",
+                "blockers": [
+                  "C1",
+                  "C7"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "25",
+                "net": "/IO2",
+                "blockers": [
+                  "C16",
+                  "C3",
+                  "C8"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "26",
+                "net": "/TOUCH_OFF",
+                "blockers": [
+                  "C16",
+                  "C3",
+                  "C8"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "28",
+                "net": "Net-(U1-RLDINV)",
+                "blockers": [
+                  "C16",
+                  "C8"
+                ]
+              },
+              {
+                "ic": "U1",
+                "pin": "29",
+                "net": "+BATT",
+                "blockers": [
+                  "C16",
+                  "C8"
+                ]
+              }
+            ]
+          },
+          "lint": {
+            "score": 99.84,
+            "raw_score": 99.84,
+            "critical_errors": 0,
+            "finding_count": 0
+          }
+        },
+        "A2_kistack_local_oracle": {
+          "board": "frontend.placed.routed",
+          "footprints": 61,
+          "copper_layers": 2,
+          "legal": true,
+          "hard_violations": 0,
+          "legality_by_kind": {},
+          "pro_score_v1": 90.68,
+          "hpwl_mm": 0.0,
+          "crossings": 27,
+          "crossings_per_edge": 0.3,
+          "regularity_pct": 93.53,
+          "decap_n": 4,
+          "decap_p50_mm": 1.409,
+          "decap_p90_mm": 2.356,
+          "pad_polarity_checked": 14,
+          "pad_polarity_backwards": 3,
+          "via_gap_checked": 17,
+          "via_gap_failed": 0,
+          "via_gap_max_mm": 1.045,
+          "ic_fronts_checked": 28,
+          "ic_fronts_blocked": 12,
+          "lint_score": 99.84,
+          "lint_raw_score": 99.84,
+          "lint_critical_errors": 0,
+          "target_ic": "U1",
+          "moves_applied": 0,
+          "wall_s": 32.28
+        },
+        "B2_eai_on_expert_placement": {
+          "board": "expert_stripped.routed",
+          "footprints": 61,
+          "copper_layers": 2,
+          "legal": false,
+          "hard_violations": 13,
+          "legality_by_kind": {
+            "courtyard_overlap": 13
+          },
+          "pro_score_v1": 61.8,
+          "hpwl_mm": 0.0,
+          "crossings": 56,
+          "crossings_per_edge": 0.6222,
+          "regularity_pct": 73.53,
+          "decap_n": 4,
+          "decap_p50_mm": 3.507,
+          "decap_p90_mm": 4.518,
+          "pad_polarity_checked": 14,
+          "pad_polarity_backwards": 5,
+          "via_gap_checked": 17,
+          "via_gap_failed": 0,
+          "via_gap_max_mm": 0.82,
+          "ic_fronts_checked": 28,
+          "ic_fronts_blocked": 2,
+          "lint_score": 99.54,
+          "lint_raw_score": 99.54,
+          "lint_critical_errors": 0,
+          "route_coverage": 0.6476,
+          "route_unrouted": 37,
+          "route_vias": 1,
+          "route_length_mm": 236.672,
+          "route_seconds": 76.36,
+          "timing_summary": {
+            "helper_overhead_s": 8.38,
+            "freerouting_s": 63.17,
+            "reroute_passes_s": 0.0,
+            "drc_s": 4.81,
+            "other_s": 0.0,
+            "total_s": 76.36,
+            "helper_share_pct": 11.0,
+            "worker_warranted": false
+          },
+          "drc_router_caused": 0,
+          "drc_new_non_routing": 0,
+          "wall_s": 77.89
+        }
+      },
+      "reference_expert": {
+        "board": "frontend",
+        "footprints": 61,
+        "copper_layers": 2,
+        "legal": false,
+        "hard_violations": 13,
+        "legality_by_kind": {
+          "courtyard_overlap": 13
+        },
+        "pro_score_v1": 73.29,
+        "hpwl_mm": 0.0,
+        "crossings": 56,
+        "crossings_per_edge": 0.6222,
+        "regularity_pct": 73.53,
+        "decap_n": 4,
+        "decap_p50_mm": 3.507,
+        "decap_p90_mm": 4.518,
+        "pad_polarity_checked": 14,
+        "pad_polarity_backwards": 5,
+        "via_gap_checked": 17,
+        "via_gap_failed": 0,
+        "via_gap_max_mm": 0.82,
+        "ic_fronts_checked": 28,
+        "ic_fronts_blocked": 2,
+        "lint_score": 93.67,
+        "lint_raw_score": 93.67,
+        "lint_critical_errors": 0,
+        "pre_existing_drc_errors": 0,
+        "pre_existing_unconnected": 0
+      },
+      "reference_details": {
+        "legality": {
+          "violations": 13,
+          "strict_violations": 13,
+          "by_kind": {
+            "courtyard_overlap": 13
+          },
+          "waived": 0,
+          "fixed_only": 0,
+          "findings": [
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "AVDD1",
+                "AVSS1"
+              ],
+              "area_mm2": 0.2,
+              "side": "F",
+              "detail": "derived courtyard: AVDD1, AVSS1",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "CLK_EN1",
+                "~{RESET}/~{PDN}1"
+              ],
+              "area_mm2": 0.2,
+              "side": "F",
+              "detail": "derived courtyard: CLK_EN1, ~{RESET}/~{PDN}1",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "DGND1",
+                "DVDD1"
+              ],
+              "area_mm2": 0.2,
+              "side": "F",
+              "detail": "derived courtyard: DGND1, DVDD1",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "DGND1",
+                "~{DRDY}1"
+              ],
+              "area_mm2": 0.2,
+              "side": "F",
+              "detail": "derived courtyard: DGND1, ~{DRDY}1",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "ECG2",
+                "RLD_OUT1"
+              ],
+              "area_mm2": 0.2,
+              "side": "F",
+              "detail": "derived courtyard: ECG2, RLD_OUT1",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "ECG3",
+                "ECG4"
+              ],
+              "area_mm2": 0.2,
+              "side": "F",
+              "detail": "derived courtyard: ECG3, ECG4",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "ECG3",
+                "RLD_OUT1"
+              ],
+              "area_mm2": 0.2,
+              "side": "F",
+              "detail": "derived courtyard: ECG3, RLD_OUT1",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "MISO1",
+                "SCLK1"
+              ],
+              "area_mm2": 0.2,
+              "side": "F",
+              "detail": "derived courtyard: MISO1, SCLK1",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "MISO1",
+                "~{DRDY}1"
+              ],
+              "area_mm2": 0.2,
+              "side": "F",
+              "detail": "derived courtyard: MISO1, ~{DRDY}1",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "MOSI1",
+                "SCLK1"
+              ],
+              "area_mm2": 0.2,
+              "side": "F",
+              "detail": "derived courtyard: MOSI1, SCLK1",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "MOSI1",
+                "~{CS}1"
+              ],
+              "area_mm2": 0.2,
+              "side": "F",
+              "detail": "derived courtyard: MOSI1, ~{CS}1",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "Q6",
+                "~{TOUCH_DET}1"
+              ],
+              "area_mm2": 0.1267,
+              "side": "F",
+              "detail": "derived courtyard: ~{TOUCH_DET}1",
+              "fixed": false,
+              "waived_by": null
+            },
+            {
+              "kind": "courtyard_overlap",
+              "refs": [
+                "~{RESET}/~{PDN}1",
+                "~{TOUCH_DET}1"
+              ],
+              "area_mm2": 0.2,
+              "side": "F",
+              "detail": "derived courtyard: ~{RESET}/~{PDN}1, ~{TOUCH_DET}1",
+              "fixed": false,
+              "waived_by": null
+            }
+          ]
+        },
+        "pad_polarity": {
+          "checked": 14,
+          "backwards_count": 5,
+          "backwards_rate": 0.3571,
+          "backwards": [
+            {
+              "ref": "C12",
+              "target_ic": "U1",
+              "net": "Net-(U1-IN1P)",
+              "sig_dist_mm": 7.976,
+              "gnd_dist_mm": 6.428,
+              "penalty_mm": 1.547
+            },
+            {
+              "ref": "C13",
+              "target_ic": "U1",
+              "net": "Net-(U1-IN2N)",
+              "sig_dist_mm": 8.013,
+              "gnd_dist_mm": 6.472,
+              "penalty_mm": 1.541
+            },
+            {
+              "ref": "C11",
+              "target_ic": "U1",
+              "net": "Net-(U1-IN1N)",
+              "sig_dist_mm": 8.2,
+              "gnd_dist_mm": 6.708,
+              "penalty_mm": 1.492
+            },
+            {
+              "ref": "C14",
+              "target_ic": "U1",
+              "net": "/ECG2P",
+              "sig_dist_mm": 8.321,
+              "gnd_dist_mm": 6.85,
+              "penalty_mm": 1.471
+            },
+            {
+              "ref": "R16",
+              "target_ic": "U1",
+              "net": "Net-(U1-~{PDN}{slash}~{RESET})",
+              "sig_dist_mm": 11.036,
+              "gnd_dist_mm": 9.579,
+              "penalty_mm": 1.457
+            }
+          ]
+        },
+        "via_gaps": {
+          "checked": 17,
+          "failed_count": 0,
+          "limit_mm": 1.2,
+          "max_gap_mm": 0.82,
+          "median_gap_mm": 0.77,
+          "failed": []
+        },
+        "ic_fronts": {
+          "checked_pins": 28,
+          "blocked_count": 2,
+          "blocked_rate": 0.0714,
+          "blocked": [
+            {
+              "ic": "U1",
+              "pin": "26",
+              "net": "/TOUCH_OFF",
+              "blockers": [
+                "C8",
+                "R8"
+              ]
+            },
+            {
+              "ic": "U1",
+              "pin": "29",
+              "net": "+BATT",
+              "blockers": [
+                "C8",
+                "R8"
+              ]
+            }
+          ]
+        },
+        "lint": {
+          "score": 93.67,
+          "raw_score": 93.67,
+          "critical_errors": 0,
+          "finding_count": 0
+        }
+      }
+    }
+  ]
+}

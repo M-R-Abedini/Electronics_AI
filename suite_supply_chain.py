@@ -28,14 +28,24 @@ import urllib.request
 
 import jsonschema
 
+try:
+    from eda_agent.parts_hub.adapters.isee import parse_isee_html as _parts_hub_parse_isee_html
+    from eda_agent.parts_hub.bom_engine import PartsHub as _PartsHub
+    from eda_agent.parts_hub.iran_index import IranSlugIndex as _IranSlugIndex
+except ImportError:  # pragma: no cover - fallback when run outside eda-agent editable install
+    _parts_hub_parse_isee_html = None  # type: ignore[assignment]
+    _PartsHub = None  # type: ignore[assignment]
+    _IranSlugIndex = None  # type: ignore[assignment]
+
 TTL_SECONDS = 6 * 60 * 60
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 PROVIDERS = ("nexar", "digikey", "mouser", "oemsecrets")
-HOSTS = {"isee.sisoog.com", "jlcpcb.com", "www.lcsc.com", "api.nexar.com",
+HOSTS = {"isee.sisoog.com", "lionelectronic.ir", "javanelec.com", "www.javanelec.com",
+         "jlcpcb.com", "www.lcsc.com", "api.nexar.com",
          "identity.nexar.com", "api.digikey.com", "api.mouser.com", "beta.api.oemsecrets.com"}
 ENV_KEYS = {
     "nexar": {"access_token": "NEXAR_ACCESS_TOKEN", "client_id": "NEXAR_CLIENT_ID", "client_secret": "NEXAR_CLIENT_SECRET"},
-    "digikey": {"access_token": "DIGIKEY_ACCESS_TOKEN", "client_id": "DIGIKEY_CLIENT_ID"},
+    "digikey": {"access_token": "DIGIKEY_ACCESS_TOKEN", "client_id": "DIGIKEY_CLIENT_ID", "client_secret": "DIGIKEY_CLIENT_SECRET"},
     "mouser": {"api_key": "MOUSER_API_KEY"},
     "oemsecrets": {"api_key": "OEMSECRETS_API_KEY"},
 }
@@ -238,7 +248,39 @@ def parse_jlcpcb(source: str, url: str) -> list[dict[str, Any]]:
 
 
 def parse_isee(source: str, url: str) -> list[dict[str, Any]]:
-    """Extract displayed seller rows, preserving Toman vs IRR explicitly."""
+    """Extract displayed seller rows via ``eda_agent.parts_hub``, preserving Toman vs IRR explicitly."""
+    if _parts_hub_parse_isee_html is not None:
+        hub_offers = _parts_hub_parse_isee_html(source, url)
+        rows = []
+        for item in hub_offers:
+            status = (
+                "in_stock"
+                if item.fulfillment_mode == "iran_local_stock"
+                else ("out_of_stock" if item.fulfillment_mode == "out_of_stock" else "unknown")
+            )
+            breaks = [
+                {
+                    "quantity": pb.min_qty,
+                    "unit_price": int(pb.unit_price) if pb.unit_price.is_integer() else pb.unit_price,
+                    "currency": pb.currency,
+                }
+                for pb in item.price_breaks
+            ]
+            rows.append(
+                offer(
+                    "isee_sisoog",
+                    item.title,
+                    vendor=item.extra.get("vendor"),
+                    stock_status=status,
+                    currency=item.currency or None,
+                    price_breaks=breaks,
+                    product_url=item.url,
+                    source_url=item.extra.get("source_url", url),
+                    price_stale_warning=bool(item.extra.get("price_stale_warning", False)),
+                    evidence="public_html_seller_row",
+                )
+            )
+        return rows
     page = Page(source)
     name = page.products[0].get("mpn", page.products[0].get("name", "")) if page.products else ""
     rows, seen = [], set()
@@ -523,20 +565,41 @@ class SupplyChain:
         return rows
 
     async def _digikey(self, query: str, keys: dict, limit: int) -> list[dict]:
-        if not keys.get("client_id") or not keys.get("access_token"):
-            raise ProviderError("not_configured", "Set DIGIKEY_CLIENT_ID and a current DIGIKEY_ACCESS_TOKEN")
+        token = keys.get("access_token")
+        if not token:
+            if not keys.get("client_id") or not keys.get("client_secret"):
+                raise ProviderError("not_configured", "Set DIGIKEY_CLIENT_ID with DIGIKEY_CLIENT_SECRET (OAuth2) or DIGIKEY_ACCESS_TOKEN")
+            identity = hashlib.sha256(("digikey:" + keys["client_id"] + keys["client_secret"]).encode()).hexdigest()
+            saved = self._tokens.get(identity)
+            if saved and saved[1] > self.clock() + 30:
+                token = saved[0]
+            else:
+                auth = await self._request(
+                    "POST",
+                    "https://api.digikey.com/v1/oauth2/token",
+                    form={"grant_type": "client_credentials", "client_id": keys["client_id"], "client_secret": keys["client_secret"]},
+                )
+                token = auth.get("access_token") if isinstance(auth, dict) else None
+                if not token:
+                    raise ProviderError("credentials_rejected", "DigiKey OAuth2 did not issue an access token")
+                self._tokens[identity] = (token, self.clock() + min(float(auth.get("expires_in", 600)), 86400))
+        elif not keys.get("client_id"):
+            raise ProviderError("not_configured", "Set DIGIKEY_CLIENT_ID with DIGIKEY_CLIENT_SECRET (OAuth2) or DIGIKEY_ACCESS_TOKEN")
         payload = await self._request("POST", "https://api.digikey.com/products/v4/search/keyword", data={"Keywords": query, "Limit": limit, "Offset": 0},
-                                      headers={"Authorization": "Bearer " + keys["access_token"], "X-DIGIKEY-Client-Id": keys["client_id"], "X-DIGIKEY-Locale-Currency": "USD", "X-DIGIKEY-Locale-Site": "US", "X-DIGIKEY-Locale-Language": "en"})
+                                      headers={"Authorization": "Bearer " + token, "X-DIGIKEY-Client-Id": keys["client_id"], "X-DIGIKEY-Locale-Currency": "USD", "X-DIGIKEY-Locale-Site": "US", "X-DIGIKEY-Locale-Language": "en"})
         if not isinstance(payload, dict) or not isinstance(payload.get("Products"), list):
             raise ProviderError("api_error", "DigiKey returned no product collection")
         rows = []
         for part in payload["Products"]:
             status = part.get("ProductStatus") or {}
             state = status.get("Status") if isinstance(status, dict) else status
+            classifications = part.get("Classifications") or {}
+            rohs = classifications.get("RohsStatus") or part.get("RoHSStatus")
             variations = part.get("ProductVariations") or [{}]
             for variant in variations:
                 rows.append(offer("digikey", part.get("ManufacturerProductNumber"), manufacturer=(part.get("Manufacturer") or {}).get("Name"), vendor="DigiKey",
                                   stock_count=number(variant.get("QuantityAvailableforPackageType", part.get("QuantityAvailable"))),
+                                  moq=number(variant.get("MinimumOrderQuantity")), rohs=rohs,
                                   datasheet_url=safe_url(part.get("DatasheetUrl")), product_url=safe_url(part.get("ProductUrl")),
                                   lifecycle=lifecycle(state), lifecycle_raw=state, currency="USD",
                                   price_breaks=[{"quantity": number(p.get("BreakQuantity")), "unit_price": number(p.get("UnitPrice")), "currency": "USD"} for p in variant.get("StandardPricing", [])]))
@@ -547,22 +610,37 @@ class SupplyChain:
             raise ProviderError("not_configured", "Set MOUSER_API_KEY")
         if len(query) > 40:
             raise ValueError("Mouser part-number search accepts at most 40 characters")
-        url = "https://api.mouser.com/api/v1/search/partnumber?" + urllib.parse.urlencode({"apiKey": keys["api_key"]})
+        url = "https://api.mouser.com/api/v2/search/partnumber?" + urllib.parse.urlencode({"apiKey": keys["api_key"]})
         payload = await self._request("POST", url, data={"SearchByPartRequest": {"mouserPartNumber": query, "partSearchOptions": "Exact"}})
         if not isinstance(payload, dict) or payload.get("Errors"):
             raise ProviderError("api_error", "Mouser search returned an API error")
         rows = []
         for part in (payload.get("SearchResults") or {}).get("Parts", [])[:limit]:
             availability = str(part.get("Availability", ""))
+            stock_in = number(part.get("AvailabilityInStock"))
             stock = re.fullmatch(r"\s*([0-9,]+)\s+(?:In Stock|In stock)\s*", availability)
+            stock_count = stock_in if stock_in is not None else (number(stock[1]) if stock else None)
             state = part.get("LifecycleStatus")
             alternatives = [{"mpn": value, "pin_compatibility": "unverified", "source": "supplier_suggested"} for value in part.get("SuggestedReplacement", "").split("|") if value]
             rows.append(offer("mouser", part.get("ManufacturerPartNumber"), manufacturer=part.get("Manufacturer"), vendor="Mouser",
-                              stock_count=number(stock[1]) if stock else None, availability_raw=availability,
+                              stock_count=stock_count, moq=number(part.get("Min")), rohs=part.get("ROHSStatus"),
+                              availability_raw=availability,
                               datasheet_url=safe_url(part.get("DataSheetUrl")), product_url=safe_url(part.get("ProductDetailUrl")),
                               lifecycle=lifecycle(state), lifecycle_raw=state, alternatives=alternatives,
                               price_breaks=[{"quantity": number(p.get("Quantity")), "unit_price": number(p.get("Price")), "currency": p.get("Currency")} for p in part.get("PriceBreaks", [])]))
         return rows
+
+    @property
+    def parts_hub(self) -> Any:
+        """Unified ``eda_agent.parts_hub.PartsHub`` facade anchored at ``self.data_dir``."""
+        if _PartsHub is None or _IranSlugIndex is None:
+            raise RuntimeError("eda_agent.parts_hub is not available on sys.path")
+        if not hasattr(self, "_parts_hub_instance") or self._parts_hub_instance is None:
+            hub_dir = self.data_dir / "parts_hub"
+            self._parts_hub_instance = _PartsHub(
+                iran_index=_IranSlugIndex(hub_dir / "iran_slugs.db"),
+            )
+        return self._parts_hub_instance
 
     async def _oemsecrets(self, query: str, keys: dict, limit: int) -> list[dict]:
         if not keys.get("api_key"):

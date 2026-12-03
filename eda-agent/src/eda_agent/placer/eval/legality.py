@@ -393,7 +393,13 @@ def placement_obstacle_holes(board: Board, fixed: set[str], two_sided: bool) -> 
     return holes
 
 
-def check(board: Board, *, clearance_mm: float | None = None, fixed: set[str] | None = None) -> list[Finding]:
+def check(
+    board: Board,
+    *,
+    clearance_mm: float | None = None,
+    fixed: set[str] | None = None,
+    intent: dict | None = None,
+) -> list[Finding]:
     """fixed: parts the placer did not move (S1); defaults to the locked footprints."""
     clearance = board.rules.get("courtyard_clearance", 0.0) if clearance_mm is None else clearance_mm
     fixed = board.fixed_refs() if fixed is None else set(fixed)
@@ -706,6 +712,46 @@ def check(board: Board, *, clearance_mm: float | None = None, fixed: set[str] | 
                     "courtyard_overlap", [pair[0], pair[1]], round(max(area, 0.0101), 4), side,
                     detail="pad_overlap", fixed=False, waived_by=None,
                 ))
+
+    # Optional 3D enclosure height ceiling check when intent supplies height_zones + parts.<ref>.height_mm
+    if intent and intent.get("height_zones"):
+        from ..intent import model as _im
+
+        parts_meta = intent.get("parts") or {}
+        for hz_claim in intent.get("height_zones") or ():
+            if _im.is_uncertain(hz_claim):
+                continue
+            hzv = hz_claim.get("value") or {}
+            pts = hzv.get("polygon") or ()
+            if len(pts) < 3:
+                continue
+            zpoly = Polygon([(float(p[0]), float(p[1])) for p in pts])
+            if not zpoly.is_valid:
+                zpoly = zpoly.buffer(0)
+            if zpoly.is_empty:
+                continue
+            zside = hzv.get("side") or "F"
+            max_h = float(hzv.get("max_height_mm", 0.0))
+            zname = hzv.get("name") or "height_zone"
+            for fp in board.footprints:
+                if zside != "both" and fp.side != zside:
+                    continue
+                hc = (parts_meta.get(fp.ref) or {}).get("height_mm")
+                if not hc or _im.is_uncertain(hc):
+                    continue
+                h_mm = float(hc.get("value") or 0.0)
+                if h_mm <= max_h + 1e-6:
+                    continue
+                sh = shapes.get(fp.ref)
+                if sh is None:
+                    continue
+                ovl = sh.intersection(zpoly).area
+                if ovl > OVERLAP_TOL_MM2:
+                    findings.append(Finding(
+                        "height_zone", [fp.ref], round(ovl, 4), fp.side,
+                        detail=f"height_mm={h_mm}>{max_h} in {zname}",
+                        fixed=(fp.ref in fixed),
+                    ))
 
     findings.sort(key=lambda f: (f.kind, f.refs))
     return findings

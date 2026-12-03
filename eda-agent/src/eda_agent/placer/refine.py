@@ -342,7 +342,14 @@ def refine(run: str, change: dict | None = None, out_root: Path | None = None, *
                   "baseline_crossings": metrics.crossings(before)["count"],
                   "candidate_crossings": metrics.crossings(after)["count"]}
     if preview:
+        from .eval import rf_and_escape
+
+        conf_before = rf_and_escape.audit_conflicts(before, intent)
+        conf_after = rf_and_escape.audit_conflicts(after, intent)
         out = {**delta, "status": "preview", **comparison,
+               "baseline_conflicts": conf_before["conflict_count"],
+               "candidate_conflicts": conf_after["conflict_count"],
+               "conflicts_remaining": conf_after["conflicts"][:8],
                "pose_before": {"x_mm": before.fp(ref).x, "y_mm": before.fp(ref).y,
                                "rotation_deg": before.fp(ref).rotation, "side": before.fp(ref).side},
                "pose_after": {"x_mm": fp.x, "y_mm": fp.y, "rotation_deg": fp.rotation, "side": fp.side}}

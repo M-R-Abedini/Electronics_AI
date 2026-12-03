@@ -77,6 +77,26 @@ class Analytical:
             (pb.pins[group[0]], [pb.pins[index] for index in group[1:]], weight)
             for group, weight in pb.affinities
         ]
+        self.chain_terms = list(getattr(pb, "chain_terms", ()) or ())
+        self.matched_pairs = list(getattr(pb, "matched_pairs", ()) or ())
+        self.repulsions = list(getattr(pb, "repulsions", ()) or ())
+        self.domain_polys: list[tuple[int, object, float]] = []
+        raw_domains = getattr(pb, "domain_terms", ()) or ()
+        if raw_domains:
+            from shapely.geometry import Polygon
+            from shapely.ops import unary_union
+
+            for p_idx, rings, _tpins, inc_center, weight in raw_domains:
+                if not inc_center or weight <= 0.0 or p_idx < 0 or p_idx >= self.n:
+                    continue
+                polys = [Polygon(r).buffer(0) for r in rings if len(r) >= 3]
+                if polys:
+                    u = unary_union(polys)
+                    if not u.is_empty:
+                        self.domain_polys.append((p_idx, u, float(weight)))
+        # Precompute part local box centers for differentiable chain/pair/repulsion forces
+        self.box_cx = 0.5 * (self.box[:, 0] + self.box[:, 2])
+        self.box_cy = 0.5 * (self.box[:, 1] + self.box[:, 3])
         # grid over the board's bounding box
         xs = [p[0] for ring in pb.outers for p in ring]
         ys = [p[1] for ring in pb.outers for p in ring]
@@ -187,14 +207,141 @@ class Analytical:
     def wirelength(self, gamma: float) -> tuple[float, np.ndarray, np.ndarray]:
         if not self.net_w.size:
             grad_x, grad_y = np.zeros(self.n), np.zeros(self.n)
-            return self.local_affinity(grad_x, grad_y), grad_x, grad_y
+            local = self.local_affinity(grad_x, grad_y)
+            topo = self._topology_forces(grad_x, grad_y)
+            return local + topo, grad_x, grad_y
         px, py = self._pins_xy()
         wx, gx = self._wa(px, gamma)
         wy, gy = self._wa(py, gamma)
         grad_x = np.bincount(self.pin_part, weights=gx, minlength=self.n)
         grad_y = np.bincount(self.pin_part, weights=gy, minlength=self.n)
         local = self.local_affinity(grad_x, grad_y)
-        return wx + wy + local, grad_x, grad_y
+        topo = self._topology_forces(grad_x, grad_y)
+        return wx + wy + local + topo, grad_x, grad_y
+
+    def _topology_forces(self, grad_x: np.ndarray, grad_y: np.ndarray) -> float:
+        """Differentiable S3 forces for chains, matched_pairs, thermal/HV repulsions, and split-plane domains."""
+        if not self.chain_terms and not self.matched_pairs and not self.repulsions and not self.domain_polys:
+            return 0.0
+        cost = 0.0
+        dcx, dcy = _rot(self.box_cx, self.box_cy, self.r)
+        cx = self.x + dcx
+        cy = self.y + dcy
+
+        # 1. Chains: linear interpolation springs pulling interior member k toward (1-t)*A + t*B
+        for parts_seq, _hops, weight, rf_inline in self.chain_terms:
+            m = len(parts_seq)
+            if m < 3 or weight <= 0.0 or any(idx < 0 or idx >= self.n for idx in parts_seq):
+                continue
+            a, b = parts_seq[0], parts_seq[-1]
+            ax, ay = float(cx[a]), float(cy[a])
+            bx, by = float(cx[b]), float(cy[b])
+            k_scale = (0.35 if rf_inline else 0.20) * float(weight)
+            for idx_k in range(1, m - 1):
+                p = parts_seq[idx_k]
+                t = idx_k / (m - 1)
+                tx = (1.0 - t) * ax + t * bx
+                ty = (1.0 - t) * ay + t * by
+                ex = float(cx[p]) - tx
+                ey = float(cy[p]) - ty
+                d = math.hypot(ex, ey)
+                cost += k_scale * d
+                if d > 1e-6:
+                    gx_p = k_scale * ex / d
+                    gy_p = k_scale * ey / d
+                    grad_x[p] += gx_p
+                    grad_y[p] += gy_p
+                    grad_x[a] -= (1.0 - t) * gx_p
+                    grad_y[a] -= (1.0 - t) * gy_p
+                    grad_x[b] -= t * gx_p
+                    grad_y[b] -= t * gy_p
+
+        # 2. Matched pairs: cohesion beyond max_sep_mm + equal-distance-to-anchor symmetry pull
+        for pa, pb_idx, anc, weight, max_sep in self.matched_pairs:
+            if weight <= 0.0 or pa < 0 or pa >= self.n or pb_idx < 0 or pb_idx >= self.n:
+                continue
+            if anc is not None and (anc < 0 or anc >= self.n):
+                anc = None
+            dx = float(cx[pa] - cx[pb_idx])
+            dy = float(cy[pa] - cy[pb_idx])
+            d = math.hypot(dx, dy)
+            if d > max_sep and d > 1e-6:
+                k_sep = 0.4 * float(weight)
+                cost += k_sep * (d - max_sep)
+                gx_s = k_sep * dx / d
+                gy_s = k_sep * dy / d
+                grad_x[pa] += gx_s
+                grad_y[pa] += gy_s
+                grad_x[pb_idx] -= gx_s
+                grad_y[pb_idx] -= gy_s
+            if anc is not None:
+                dax, day = float(cx[pa] - cx[anc]), float(cy[pa] - cy[anc])
+                dbx, dby = float(cx[pb_idx] - cx[anc]), float(cy[pb_idx] - cy[anc])
+                da = math.hypot(dax, day)
+                db = math.hypot(dbx, dby)
+                diff = da - db
+                if abs(diff) > 1e-6 and da > 1e-6 and db > 1e-6:
+                    k_sym = 0.25 * float(weight)
+                    cost += 0.5 * k_sym * diff * diff
+                    # d/d(pa) [0.5*k*(da-db)^2] = k*(da-db)*(pa-anc)/da
+                    ga_x = k_sym * diff * dax / da
+                    ga_y = k_sym * diff * day / da
+                    gb_x = -k_sym * diff * dbx / db
+                    gb_y = -k_sym * diff * dby / db
+                    grad_x[pa] += ga_x
+                    grad_y[pa] += ga_y
+                    grad_x[pb_idx] += gb_x
+                    grad_y[pb_idx] += gb_y
+                    grad_x[anc] -= (ga_x + gb_x)
+                    grad_y[anc] -= (ga_y + gb_y)
+
+        # 3. Repulsions: smooth quadratic push for pairs inside min_dist_mm (capped to avoid spikes)
+        for ia, ib, min_dist, weight in self.repulsions:
+            if weight <= 0.0 or min_dist <= 0.0 or ia < 0 or ia >= self.n or ib < 0 or ib >= self.n:
+                continue
+            dx = float(cx[ia] - cx[ib])
+            dy = float(cy[ia] - cy[ib])
+            d = math.hypot(dx, dy)
+            if d < min_dist:
+                pen = min_dist - d
+                k_rep = min(float(weight), 10.0) * 0.25
+                cost += 0.5 * k_rep * pen * pen
+                if d > 1e-6:
+                    ux, uy = dx / d, dy / d
+                else:
+                    # Deterministic tie-break push when overlapping at spiral start
+                    ang = 0.61803398875 * (ia * 31 + ib * 17)
+                    ux, uy = math.cos(ang), math.sin(ang)
+                fx = -k_rep * pen * ux
+                fy = -k_rep * pen * uy
+                grad_x[ia] += fx
+                grad_y[ia] += fy
+                grad_x[ib] -= fx
+                grad_y[ib] -= fy
+
+        # 4. Split ground-plane domain pull: smoothly guide single-domain parts into their plane polygon
+        if self.domain_polys:
+            from shapely.geometry import Point
+            from shapely.ops import nearest_points
+
+            for p_idx, poly, weight in self.domain_polys:
+                if self.fixed[p_idx]:
+                    continue
+                px, py = float(cx[p_idx]), float(cy[p_idx])
+                pt = Point(px, py)
+                if poly.covers(pt):
+                    continue
+                _, near = nearest_points(pt, poly)
+                ex = px - float(near.x)
+                ey = py - float(near.y)
+                d = math.hypot(ex, ey)
+                if d > 1e-6:
+                    k_dom = min(weight, 12.0) * 0.65
+                    cost += k_dom * d
+                    grad_x[p_idx] += k_dom * ex / d
+                    grad_y[p_idx] += k_dom * ey / d
+
+        return cost
 
     def local_affinity(self, grad_x: np.ndarray | None = None, grad_y: np.ndarray | None = None,
                        *, affinities=None) -> float:

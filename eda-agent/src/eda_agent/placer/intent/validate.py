@@ -202,15 +202,40 @@ def validate(intent: dict, board: Board) -> dict:
         paired = list(val.get("paired_refs") or [])
         if paired and len(paired) != len(refs_main):
             errors.append(f"arrays/{val['name']}: paired_refs length ({len(paired)}) must match refs ({len(refs_main)})")
-        if val["kind"] == "grid" and val.get("rows") and val.get("cols"):
-            if int(val["rows"]) * int(val["cols"]) < len(refs_main):
-                errors.append(f"arrays/{val['name']}: rows*cols is smaller than len(refs)")
+        if val["kind"] == "grid" and val.get("rows") and val.get("cols") and (
+            int(val["rows"]) * int(val["cols"]) < len(refs_main)
+        ):
+            errors.append(f"arrays/{val['name']}: rows*cols is smaller than len(refs)")
         for r in refs_main + paired:
             if r not in fps:
                 errors.append(f"arrays/{val['name']}: {r} is not on the board")
             elif r in seen_arr_refs:
                 errors.append(f"arrays/{val['name']}: duplicate footprint {r} across arrays")
             seen_arr_refs.add(r)
+    for item in intent.get("chains", []):
+        val = item["value"]
+        for r in val["refs"]:
+            if r not in fps:
+                errors.append(f"chains/{val['name']}: {r} is not on the board")
+    for item in intent.get("matched_pairs", []):
+        val = item["value"]
+        if val["ref_a"] == val["ref_b"]:
+            errors.append(f"matched_pairs/{val['name']}: ref_a and ref_b must differ")
+        for key in ("ref_a", "ref_b"):
+            if val[key] not in fps:
+                errors.append(f"matched_pairs/{val['name']}: {val[key]} is not on the board")
+        anc = val.get("anchor")
+        if anc and anc not in fps:
+            errors.append(f"matched_pairs/{val['name']}: anchor {anc} is not on the board")
+    for item in intent.get("height_zones", []):
+        val = item["value"]
+        if any(not (math.isfinite(pt[0]) and math.isfinite(pt[1])) for pt in val["polygon"]):
+            errors.append(f"height_zones/{val['name']}: polygon coordinates must be finite")
+    for item in intent.get("bus_groups", []):
+        val = item["value"]
+        for nname in val["nets"]:
+            if nname not in nets:
+                errors.append(f"bus_groups/{val['name']}: no such net {nname}")
 
     unclaimed = sorted(set(fps) - set(intent["parts"]), key=model.natural_key)
     if unclaimed:
@@ -218,7 +243,9 @@ def validate(intent: dict, board: Board) -> dict:
                         + " ".join(unclaimed[:20]) + (" ..." if len(unclaimed) > 20 else ""))
 
     claims = [p["role"] for p in intent["parts"].values()] + [p["target"] for p in intent["parts"].values()
-                                                               if p.get("target")]
+                                                               if p.get("target")] + [
+        p["height_mm"] for p in intent["parts"].values() if p.get("height_mm")
+    ]
     claims += (
         intent.get("diff_pairs", [])
         + intent.get("blocks", [])
@@ -229,6 +256,10 @@ def validate(intent: dict, board: Board) -> dict:
         + intent.get("waivers", [])
         + intent.get("edge_rails", [])
         + intent.get("arrays", [])
+        + intent.get("chains", [])
+        + intent.get("matched_pairs", [])
+        + intent.get("height_zones", [])
+        + intent.get("bus_groups", [])
     )
     by_source: dict[str, int] = {}
     for c in claims:

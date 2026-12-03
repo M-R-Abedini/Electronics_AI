@@ -49,7 +49,10 @@ CONTROL_FN = re.compile(r"^(FB|FB\+|FB-|COMP|VC|SS|SS/TR|VSET|VSET\d|RT|ILIM|TRK
 REF_FN = re.compile(r"(REXT|RSET|IREF|ISET|RREF|RBIAS|RCAL|REF\+?|VREF|CREF\+?|IOUT\d*)$")
 OUT_FN = re.compile(r"^(VO|VOUT|OUT|S|VOUT\d|SW_OUT)$")
 IN_FN = re.compile(r"^(VI|VIN|IN|D|PVDD|VBUS)$")
-ESD_VALUE = re.compile(r"(TVS|ESD|TPD\d|PESD|USBLC|SP0\d|RCLAMP|IP42|PRTR|SMAJ|SMBJ|ZENER)", re.IGNORECASE)
+ESD_VALUE = re.compile(
+    r"(TVS|ESD|TPD\d|PESD|USBLC|SP0\d|RCLAMP|IP42|PRTR|SMAJ|SMBJ|SMCJ|SMDJ|P4KE|P6KE|1\.5KE|5KP|ZENER)",
+    re.IGNORECASE,
+)
 LDO_VALUE = re.compile(r"(^78\d\d|^79\d\d|LM317|LM1117|AMS1117|LDO|AP21\d\d|MCP17\d\d|LP59\d\d|TLV7\d|XC62|RT9\d\d\d|"
                        r"NCP1117|LD1117|LD\d{4,5}|TPS7\w+|MIC5\d+|ADP1\d+)", re.IGNORECASE)
 SOCKET_VALUE = re.compile(r"(SIMM|DIMM|SIM\d|SIM72|SODIMM)", re.IGNORECASE)
@@ -117,6 +120,24 @@ def _family(fp: Footprint) -> str:
     lib = fp.lib_id.split(":")[-1]
     p, v = fp.prefix, fp.value
     if not fp.pads or MECH_LIB.search(lib) or p in ("H", "MH", "LOGO", "FID", "HOLE"):
+        return "mechanical"
+    max_drill = max(
+        (
+            float(max(pad.drill)) if isinstance(pad.drill, (tuple, list)) else float(pad.drill)
+            for pad in fp.pads
+            if pad.drill
+        ),
+        default=0.0,
+    )
+    desc_mech = f"{lib} {v}".lower()
+    if (
+        len(fp.pads) <= 2
+        and all((not pad.net) or is_ground_net(pad.net) for pad in fp.pads)
+        and (
+            max_drill >= 2.0
+            or any(tok in desc_mech for tok in ("mountinghole", "mounting_hole", "mount_hole", "mp_pad", "standoff"))
+        )
+    ):
         return "mechanical"
     if "TestPoint" in lib or p == "TP":
         return "test_point"
@@ -376,8 +397,30 @@ class Inference:
 
     def supply_pins(self, ref: str, net: str) -> int:
         """Pins of ``ref`` that draw supply from ``net`` (power-input type or a supply pin name)."""
-        return sum(1 for p in self.f.fp[ref].pads if p.net == net and pin_type(p) != "power_out"
-                   and (pin_type(p) in ("power", "power_in") or POWER_FN.match(fn(p))))
+        fp = self.f.fp[ref]
+        explicit = sum(
+            1
+            for p in fp.pads
+            if p.net == net
+            and pin_type(p) != "power_out"
+            and (pin_type(p) in ("power", "power_in") or POWER_FN.match(fn(p)))
+        )
+        if explicit > 0:
+            return explicit
+        # Fallback for PCBs without schematic pin metadata (e.g. post-route copies, Altium imports):
+        # if ``net`` is a known power rail and this IC also touches a ground net (and has no explicit
+        # pin metadata contradicting power_in, nor sources ``net``), count its rail-connected pads.
+        if net in self.f.rails and ref not in self.sources.get(net, ()):
+            has_gnd = any(p.net in self.f.grounds for p in fp.pads)
+            if has_gnd:
+                unannotated = sum(
+                    1
+                    for p in fp.pads
+                    if p.net == net and not p.pin_type and not p.function
+                )
+                if unannotated > 0:
+                    return unannotated
+        return 0
 
     def loads(self, net: str) -> list[str]:
         """ICs that draw supply from ``net`` (ESD arrays only clamp it)."""
@@ -464,7 +507,8 @@ class Inference:
             rail = target.get("net")
             if part["role"]["value"] != "decap" or not rail or target.get("ref"):
                 continue
-            candidates = target.get("candidates", []) + self.f.parts_on(rail, ("connector",))
+            ic_cands = list(target.get("candidates", []))
+            candidates = ic_cands if ic_cands else self.f.parts_on(rail, ("connector",))
             if schematic := self._schematic_decap_target(ref, rail, candidates):
                 part["target"] = schematic
 
@@ -597,6 +641,8 @@ class Inference:
         ground = any(n in self.f.grounds for n in nets)
         if ground and (ESD_VALUE.search(fp.value) or ESD_VALUE.search(fp.description) or re.fullmatch(r"\d+V\d*", fp.value)):
             conns = Counter()
+            switches = Counter()
+            fuses = Counter()
             for n in nets:
                 if n in self.f.grounds:
                     continue
@@ -607,9 +653,31 @@ class Inference:
                         if q.net and q.net != n:
                             for r in self.f.parts_on(q.net, ("connector",)):
                                 conns[r] += 1
-            target = self._best(conns)
-            self.set(ref, "esd", 0.9, "TVS/ESD diode to ground", target, 0.9 if target["ref"] else 0.4,
-                     "connector on its signal net")
+                for r in self.f.parts_on(n, ("transistor", "unknown", "ic")):
+                    rfp = self.f.fp[r]
+                    if rfp.prefix == "Q":
+                        switches[r] += 2
+                    elif rfp.prefix == "F":
+                        fuses[r] += 1
+            # Power-rail surge/clamp TVS diodes protecting a power switch (Q*) sit tightly
+            # adjacent to the switch drain/bus (or fuse/power entry when no switch shares the net).
+            is_power_tvs = bool(re.search(r"(SM[BCDE]J|P[46]KE|1\.5KE|5KP|D_SM[BC])", f"{fp.value} {fp.lib_id}", re.IGNORECASE))
+            if is_power_tvs and switches:
+                target = self._best(switches)
+                why = "power switch on clamped rail"
+            elif conns:
+                target = self._best(conns)
+                why = "connector on its signal net"
+            elif switches:
+                target = self._best(switches)
+                why = "power switch on protected rail"
+            elif fuses:
+                target = self._best(fuses)
+                why = "fuse on protected rail"
+            else:
+                target = self._best(conns)
+                why = "connector on its signal net"
+            self.set(ref, "esd", 0.9, "TVS/ESD diode to ground", target, 0.9 if target["ref"] else 0.4, why)
             return
         self.set(ref, "diode", 0.8, "discrete diode")
 
@@ -1067,6 +1135,30 @@ def _parse_ohms(value: str) -> float | None:
     return num * {"": 1, "R": 1, "k": 1e3, "K": 1e3, "m": 1e-3, "M": 1e6}[m.group(2)]
 
 
+def _infer_power_w(board: Board, parts: dict[str, dict]) -> dict[str, dict]:
+    """Conservative baseline power dissipation (W) for detected hot power semiconductors/shunts."""
+    from ..eval.emc_safety import classify_instrumentation_thermal_parts
+
+    _analog, hot_refs = classify_instrumentation_thermal_parts(board, {"parts": parts})
+    if not hot_refs:
+        return {}
+    by_ref = {fp.ref: fp for fp in board.footprints}
+    out: dict[str, dict] = {}
+    for ref in sorted(hot_refs, key=natural_key):
+        fp = by_ref.get(ref)
+        if fp is None:
+            continue
+        if fp.prefix == "Q":
+            out[ref] = claim(0.65, MOTIF, 0.75, ref="power transistor package thermal dissipation")
+        elif fp.prefix in ("T", "TR", "BR"):
+            out[ref] = claim(1.0, MOTIF, 0.75, ref="high-power magnetic/rectifier package dissipation")
+        elif fp.prefix == "R":
+            out[ref] = claim(0.5, MOTIF, 0.75, ref="power shunt/resistor thermal dissipation")
+        else:
+            out[ref] = claim(0.75, MOTIF, 0.75, ref="power converter/switcher thermal dissipation")
+    return out
+
+
 def draft(board: Board) -> dict:
     """Intent drafted from netlist and schematic evidence, with unresolved questions."""
     inf = Inference(board)
@@ -1079,7 +1171,8 @@ def draft(board: Board) -> dict:
                   "path": board.source.get("path", "")},
         "policies": {"side_policy": claim("expert", "board", 0.9, ref="default: keep every part's side (P2)"),
                      "stackup": claim(board.stackup.policy, "board", 0.9, ref="stackup policy from the board (S0)")},
-        "parts": inf.parts, "nets": inf.nets(pair_claims), "diff_pairs": pair_claims, "blocks": inf.blocks(), "power_w": {},
+        "parts": inf.parts, "nets": inf.nets(pair_claims), "diff_pairs": pair_claims, "blocks": inf.blocks(),
+        "power_w": _infer_power_w(board, inf.parts),
     }
     intent["questions"] = questions(intent)
     return intent
