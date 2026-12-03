@@ -25,13 +25,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from eda_agent.units import MM_PER_INCH, MM_PER_MIL
+
 NM_PER_MM = 1_000_000.0
 
 _UNIT_TO_MM: dict[str, float] = {
     "mm": 1.0,
     "um": 0.001,
-    "mil": 0.0254,
-    "inch": 25.4,
+    "mil": MM_PER_MIL,
+    "inch": MM_PER_INCH,
     "cm": 10.0,
 }
 

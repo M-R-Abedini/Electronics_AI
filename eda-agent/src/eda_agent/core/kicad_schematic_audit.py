@@ -1116,8 +1116,15 @@ def audit_schematic_rules(
     """
     import re as _re
 
-    p = Path(sch_path_or_text)
-    text = p.read_text(encoding="utf-8") if p.is_file() else str(sch_path_or_text)
+    if isinstance(sch_path_or_text, Path):
+        text = sch_path_or_text.read_text(encoding="utf-8")
+    else:
+        raw_s = str(sch_path_or_text)
+        if "\n" not in raw_s and not raw_s.lstrip().startswith("("):
+            p = Path(raw_s)
+            text = p.read_text(encoding="utf-8") if p.is_file() else raw_s
+        else:
+            text = raw_s
     tree = loads(text)
     conn = _extract_sch_connectivity(tree)
     symbols: list[dict[str, Any]] = conn["symbols"]

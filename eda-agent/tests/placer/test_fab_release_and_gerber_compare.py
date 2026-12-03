@@ -108,7 +108,7 @@ def test_isolated_git_snapshot_preserves_user_index_and_working_tree(tmp_path: P
     subprocess.run(["git", "-C", str(repo), "add", "user_staged.txt"], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "initial"], check=True)
 
-    # Modify user_staged.txt and stage it — snapshot MUST NOT disturb the user's real .git/index!
+    # Modify user_staged.txt and stage it; snapshot MUST NOT disturb the user's real .git/index!
     staged_user_file.write_text("user modified staged work\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "user_staged.txt"], check=True)
     status_before = subprocess.run(

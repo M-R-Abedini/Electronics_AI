@@ -127,7 +127,7 @@ def _write_waivers_md(
     waivers: list[ReleaseWaiver],
 ) -> None:
     lines = [
-        f"# Fabrication Release Waivers — `{board_name}`",
+        f"# Fabrication Release Waivers: `{board_name}`",
         "",
         f"- **Generated (UTC):** `{datetime.now(UTC).isoformat(timespec='seconds')}`",
         f"- **DRC Errors:** `{drc_total}` total (`{drc_unwaived}` unwaived)",

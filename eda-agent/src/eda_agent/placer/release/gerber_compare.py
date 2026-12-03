@@ -13,6 +13,8 @@ from typing import Any
 import numpy as np
 from scipy import ndimage
 
+from eda_agent.units import MM_PER_INCH
+
 _FS_RE = re.compile(r"%FS[LT][AI]X(\d)(\d)Y(\d)(\d)\*%")
 _AP_DEF_RE = re.compile(r"%ADD(\d+)([CRO]),([0-9.]+)(?:X([0-9.]+))?[^*]*\*%")
 _AP_SEL_RE = re.compile(r"^(?:G54)?D(\d+)\*$")
@@ -77,7 +79,7 @@ def parse_gerber_geometry(text: str) -> GerberGeometry:
         if not line or line.startswith("G04"):
             continue
         if "%MOIN*%" in line:
-            scale = 25.4
+            scale = MM_PER_INCH
             continue
         if "%MOMM*%" in line:
             scale = 1.0

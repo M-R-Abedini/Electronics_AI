@@ -44,6 +44,7 @@ CHECKED_SUFFIXES = {
 EXEMPT_PREFIXES = (
     "reference/",
     "tests/fixtures/",
+    "src/eda_agent/parts_hub/_upstream/",
 )
 
 

@@ -167,11 +167,11 @@ class PinVerificationResult:
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    """Compute SHA-256 normalizing CRLF to LF for cross-platform Git checkouts."""
+    raw = path.read_bytes()
+    if b"\r\n" in raw:
+        raw = raw.replace(b"\r\n", b"\n")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def load_pin_manifest(manifest_path: Path = MANIFEST_PATH) -> dict[str, Any]:

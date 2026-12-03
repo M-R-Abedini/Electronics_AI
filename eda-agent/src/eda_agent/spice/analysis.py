@@ -18,7 +18,7 @@ def thin_waveform_min_max(
 
     Compresses long transient/AC waveforms to at most ``max_points`` samples while preserving
     every bucket's exact minimum AND maximum (in chronological order) plus the first and last
-    endpoints — guaranteeing overshoots, ringing peaks, and glitches are never lost.
+    endpoints, guaranteeing overshoots, ringing peaks, and glitches are never lost.
     """
     n = min(len(xs), len(ys))
     if n == 0 or max_points < 4 or n <= max_points:

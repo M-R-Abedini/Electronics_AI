@@ -6,7 +6,7 @@ Design invariants:
    They stage target files inside a temporary ``GIT_INDEX_FILE``, write a tree + commit object,
    and update an isolated ref under ``refs/eai/snapshots/<label>``.
 2. The ``>20%`` deletion gate applies **STRICTLY at the user-file write boundary** and **ONLY to
-   footprints (``.kicad_pcb``) and symbols (``.kicad_sch``)** — NEVER to tracks, vias, or zones
+   footprints (``.kicad_pcb``) and symbols (``.kicad_sch``)**, NEVER to tracks, vias, or zones
    (which placement/routing stages legitimately strip during normal engine operation).
 """
 

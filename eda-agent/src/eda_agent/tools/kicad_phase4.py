@@ -2,12 +2,12 @@
 """MCP tools for Phase 4 KiCad engineering capabilities.
 
 Exposes:
-  1. ``kicad_generate_ipc7351_footprint`` — IPC-7351B ``.kicad_mod`` synthesis + 0-``Rescue`` CLI gate
-  2. ``kicad_generate_multi_unit_symbol`` — Multi-unit ``.kicad_sym`` synthesis + SVG CLI gate
-  3. ``kicad_fab_release`` — Manufacturer-ready release pack + ``scipy.ndimage`` Gerber pixel diff + ``WAIVERS.md``
-  4. ``kicad_sch_macro_edit`` — Batch P1-safe schematic edits + ``>20%`` deletion gate + isolated git snapshot + Delta ERC
-  5. ``kicad_audit_schematic_rules`` — 12 electrical/BOM/datasheet ``schlint`` rules + optional Delta ERC
-  6. ``kicad_spice_simulate_isolated`` — Crash-isolated ``ngspice.dll`` subprocess (Windows Job Object, ``TH_MIN_MAX``,
+  1. ``kicad_generate_ipc7351_footprint``: IPC-7351B ``.kicad_mod`` synthesis + 0-``Rescue`` CLI gate
+  2. ``kicad_generate_multi_unit_symbol``: Multi-unit ``.kicad_sym`` synthesis + SVG CLI gate
+  3. ``kicad_fab_release``: Manufacturer-ready release pack + ``scipy.ndimage`` Gerber pixel diff + ``WAIVERS.md``
+  4. ``kicad_sch_macro_edit``: Batch P1-safe schematic edits + ``>20%`` deletion gate + isolated git snapshot + Delta ERC
+  5. ``kicad_audit_schematic_rules``: 12 electrical/BOM/datasheet ``schlint`` rules + optional Delta ERC
+  6. ``kicad_spice_simulate_isolated``: Crash-isolated ``ngspice.dll`` subprocess (Windows Job Object, ``TH_MIN_MAX``,
      ``.param`` sweep, and Middlebrook/Tian stability loop gain)
 """
 
@@ -33,7 +33,7 @@ def register_kicad_phase4_tools(mcp) -> None:
     ) -> dict[str, Any]:
         """Synthesize an IPC-7351B KiCad 10 footprint (``.kicad_mod``) and verify 0 ``Rescue`` items.
 
-        Uses stock KiCad 10 canonical layer names (``F.SilkS``, ``F.Fab``, ``F.CrtYd`` — never
+        Uses stock KiCad 10 canonical layer names (``F.SilkS``, ``F.Fab``, ``F.CrtYd``, never
         ``F.Silkscreen``), automatic QFN exposed-pad thermal paste window gridding (~60% coverage),
         and optional live verification via ``kicad-cli fp upgrade``.
 
@@ -397,7 +397,7 @@ def register_kicad_phase4_tools(mcp) -> None:
         """Apply P1-safe batch schematic macro edits to a ``.kicad_sch`` file with ``>20%`` deletion guard and Delta ERC.
 
         Supports setting symbol properties (Value, Footprint, MPN, Datasheet), adding wires, labels,
-        global labels, power flags, and removing symbols — automatically refusing silent bulk deletions
+        global labels, power flags, and removing symbols, automatically refusing silent bulk deletions
         (>20% symbol drop unless ``allow_large_deletion=True``) and optionally capturing an isolated
         ``GIT_INDEX_FILE`` snapshot and running Delta ERC.
 

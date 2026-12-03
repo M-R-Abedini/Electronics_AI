@@ -17,11 +17,11 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from eda_agent.units import MM_PER_MIL as MIL_TO_MM
+
 from ..placer.intent import infer, model, validate
 from ..placer.ir import Board, is_ground_net, is_power_net
 from .plan import DesignPlan, Net, Part
-
-MIL_TO_MM = 0.0254
 
 _CONVERTER_TOPOLOGIES = frozenset({
     "buck", "boost", "buck_boost", "sepic", "flyback", "forward", "cuk", "smps", "switching_regulator",

@@ -7,7 +7,7 @@ Key engineering invariants:
 2. Runs an explicit structural Canary check on ``product-order-box`` / ``product-stock`` /
    ``price-row`` markers; on HTML drift or WAF/challenge pages, fails closed to
    ``status="parser_unavailable"`` without throwing or fabricating prices.
-3. Explicitly preserves Rial currency (``currency="IRR"``) — NEVER silently divides by 10
+3. Explicitly preserves Rial currency (``currency="IRR"``): NEVER silently divides by 10
    or confuses Rial with Toman.
 4. Enforces 6-hour SQLite hydration cache and ``>=2.1s/host`` rate limiting.
 """

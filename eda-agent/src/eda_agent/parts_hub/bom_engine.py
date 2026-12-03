@@ -627,7 +627,7 @@ class PartsHub:
                     "currency": chosen.currency,
                     "unit_price": pre_unit,
                     "extended_price": ext_pre,
-                    "note": "China import preorder only — NOT Tehran local stock; excluded from IRR local total.",
+                    "note": "China import preorder only: NOT Tehran local stock; excluded from IRR local total.",
                 }
 
             # 2. Resolve Global / JLCPCB offers (USD)

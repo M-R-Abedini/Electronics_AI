@@ -245,7 +245,3 @@ def register_parts_tools(mcp):
                     result["files"] = {}
                     result["download_error"] = str(exc)
         return result
-
-    from .parts_hub import register_parts_hub_tools
-
-    register_parts_hub_tools(mcp)
