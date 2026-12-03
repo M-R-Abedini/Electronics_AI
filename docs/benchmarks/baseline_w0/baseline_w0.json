@@ -300,7 +300,8 @@
             "info": 0
           }
         }
-      }
+      },
+      "placement_sha256": "1693f63b7bafc67b"
     },
     {
       "board_id": "ch32v305_uac2_dac",
@@ -467,7 +468,8 @@
             "info": 0
           }
         }
-      }
+      },
+      "placement_sha256": "cecc6959e4fc259f"
     },
     {
       "board_id": "adum3165_usb_isolator",
@@ -646,7 +648,8 @@
             "info": 0
           }
         }
-      }
+      },
+      "placement_sha256": "a588a707aa95978d"
     },
     {
       "board_id": "antmicro_usbc_pd",
@@ -839,7 +842,8 @@
             "info": 0
           }
         }
-      }
+      },
+      "placement_sha256": "fcb26650b912e6e8"
     },
     {
       "board_id": "electroniccats_catsniffer",
@@ -1026,7 +1030,8 @@
             "info": 0
           }
         }
-      }
+      },
+      "placement_sha256": "5e92abb5316533d2"
     },
     {
       "board_id": "cardio_ecg_frontend",
@@ -1182,7 +1187,8 @@
             "info": 0
           }
         }
-      }
+      },
+      "placement_sha256": "0b1ace7a48eeb974"
     },
     {
       "board_id": "antmicro_lvds_adapter",
@@ -1349,7 +1355,8 @@
             "info": 0
           }
         }
-      }
+      },
+      "placement_sha256": "a169bbe992c8248e"
     },
     {
       "board_id": "daniestevez_adf4158",
@@ -1510,7 +1517,8 @@
             "info": 0
           }
         }
-      }
+      },
+      "placement_sha256": "4561de3263139254"
     },
     {
       "board_id": "dangerousprototypes_buspirate6",
@@ -1673,7 +1681,8 @@
             "info": 0
           }
         }
-      }
+      },
+      "placement_sha256": "877c7c791e6f5327"
     },
     {
       "board_id": "hugoyhu_sl21a_hub",
@@ -1864,7 +1873,8 @@
             "info": 0
           }
         }
-      }
+      },
+      "placement_sha256": "63ee40c06b2bb026"
     },
     {
       "board_id": "rp2040_mini_sdr",
@@ -2043,7 +2053,8 @@
             "info": 0
           }
         }
-      }
+      },
+      "placement_sha256": "6e7822e6ecaff88f"
     }
   ]
 }

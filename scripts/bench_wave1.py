@@ -55,6 +55,14 @@ def _sha256(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+def _placement_sha256(board) -> str:
+    rows = [
+        (fp.ref, round(float(fp.x), 4), round(float(fp.y), 4), round(float(fp.rotation) % 360.0, 2), str(fp.side))
+        for fp in sorted(board.footprints, key=lambda f: f.ref)
+    ]
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+
 def _git_head() -> str:
     try:
         out = subprocess.check_output(
@@ -272,9 +280,14 @@ def main() -> int:
     parser.add_argument("--no-route", dest="route", action="store_false")
     parser.add_argument("--route-expert", action="store_true", default=False)
     parser.add_argument("--router-timeout-s", type=int, default=120)
-    parser.add_argument("--route-workers", type=int, default=4)
+    parser.add_argument("--route-workers", type=int, default=2)
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--compare-baseline", default=None, help="Path to baseline_w0.json for stop-rule checks")
+    parser.add_argument(
+        "--reuse-identical-from",
+        default=None,
+        help="Carry forward exact routed results from reference JSON when placement_sha256 is identical (eliminates wall-clock router noise).",
+    )
     # Optional G3 ablation flags (passed through to solve() only if solve() accepts sa_flags)
     parser.add_argument("--sa-flags-json", default=None, help="JSON dict of G3 SA feature flags")
     args = parser.parse_args()
@@ -287,12 +300,20 @@ def main() -> int:
     boards_meta = _load_boards(args.suite, allow_u3=args.allow_u3)
     sa_flags = json.loads(args.sa_flags_json) if args.sa_flags_json else None
     solve_sig = inspect.signature(solve)
+    reuse_map: dict[tuple[str, str], dict[str, Any]] = {}
+    if args.reuse_identical_from and Path(args.reuse_identical_from).is_file():
+        ref_d = json.loads(Path(args.reuse_identical_from).read_text(encoding="utf-8"))
+        for rr in ref_d.get("boards", []):
+            psha = rr.get("placement_sha256")
+            if psha and rr.get("eai", {}).get("route_coverage") is not None:
+                reuse_map[(rr["board_id"], psha)] = rr
 
     print(f"[wave1] tag={args.tag} git={_git_head()} suite={args.suite} boards={len(boards_meta)} timeout={args.router_timeout_s}s workers={args.route_workers}", flush=True)
 
     # Phase A: Sequential deterministic placement + expert evaluation
     placed_records: dict[str, dict[str, Any]] = {}
     route_jobs: list[dict[str, Any]] = []
+    routed_by_id: dict[str, dict[str, Any]] = {}
     for meta in boards_meta:
         bid = meta["board_id"]
         src_pcb = Path(meta["pcb"])
@@ -309,6 +330,7 @@ def main() -> int:
         placed, info = solve(board.copy(), **solve_kwargs)
         place_s = round(time.monotonic() - t0, 1)
         fixed = set(info["fixed"])
+        psha = _placement_sha256(placed)
 
         placed_pcb = b_work / f"{src_pcb.stem}.{args.tag}.placed.kicad_pcb"
         write_board(src_pcb, placed, placed_pcb, strip_routing=True, unfill_zones=True, keep_locked_routing=True)
@@ -321,11 +343,14 @@ def main() -> int:
         op_info = fp_info.get("orderliness_polish") or {}
         pa_info = fp_info.get("passive_alignment") or {}
 
+        reused_ref = reuse_map.get((bid, psha))
         placed_records[bid] = {
             "board_id": bid,
             "split": meta["split"],
             "domain": meta["domain"],
             "pcb": str(src_pcb),
+            "placement_sha256": psha,
+            "reused_identical_route": reused_ref is not None,
             "place_s": place_s,
             "selected_variant": fp_info.get("selected_variant"),
             "clear_exits": esc_info.get("clear"),
@@ -340,24 +365,32 @@ def main() -> int:
         print(
             f"  [place] {bid:28s} | {place_s:5.1f}s | var={fp_info.get('selected_variant')!s:12s} | "
             f"exits={esc_info.get('clear')}/{esc_info.get('total')} | viol={info.get('strict_violations', 0)} | "
-            f"ic_crowd={edge_crowd['crowded_count']}/{edge_crowd['ic_count']}",
+            f"ic_crowd={edge_crowd['crowded_count']}/{edge_crowd['ic_count']}"
+            + (" | IDENTICAL(reused)" if reused_ref is not None else " | CHANGED(will route)"),
             flush=True,
         )
-        route_jobs.append({
-            "board_id": bid,
-            "src_pcb": str(src_pcb),
-            "placed_pcb": str(placed_pcb),
-            "work_dir": str(b_work),
-            "router_timeout_s": args.router_timeout_s,
-            "intent": intent,
-            "fixed": sorted(fixed),
-            "do_route": args.route,
-            "route_expert": args.route_expert,
-            "strict_violations": int(info.get("strict_violations", 0)),
-        })
+        if reused_ref is not None:
+            routed_by_id[bid] = {
+                "board_id": bid,
+                "eai": dict(reused_ref["eai"]),
+                "eai_lint_breakdown": reused_ref.get("eai_lint_breakdown") or {},
+                "expert_routed": reused_ref.get("expert_routed"),
+            }
+        else:
+            route_jobs.append({
+                "board_id": bid,
+                "src_pcb": str(src_pcb),
+                "placed_pcb": str(placed_pcb),
+                "work_dir": str(b_work),
+                "router_timeout_s": args.router_timeout_s,
+                "intent": intent,
+                "fixed": sorted(fixed),
+                "do_route": args.route,
+                "route_expert": args.route_expert,
+                "strict_violations": int(info.get("strict_violations", 0)),
+            })
 
-    # Phase B: Parallel routing + KiCad DRC + senior scorecard
-    routed_by_id: dict[str, dict[str, Any]] = {}
+    # Phase B: Parallel routing + KiCad DRC + senior scorecard (only for changed placements)
     if args.route_workers <= 1 or len(route_jobs) <= 1:
         for job in route_jobs:
             res = _route_worker(job)
