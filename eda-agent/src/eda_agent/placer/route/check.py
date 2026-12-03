@@ -9,6 +9,7 @@ copies inside one run directory, and the result is one ``run_report.json``
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import time
@@ -27,7 +28,7 @@ from ..io.kicad import KiCadAdapterError, read_board, run_helper
 from ..ir import Board, is_ground_net, plane_zone_layers, power_layers
 from ..place.mechanical import same_pose
 from ..toolchain import RUNTIME_DIR, sha256_file
-from . import drc, dru, dsn
+from . import closer, drc, dru, dsn
 from .freerouting import RouterConfig, route
 from .freerouting import settled as freerouting_settled
 
@@ -573,7 +574,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     text = dsn.add_wire_keepouts(text, macro_zone_keepouts + intent_kps)
     text = dsn.restore_wiring_precision(text, ir)
     text, stacked_vias_merged = dsn.merge_stacked_fixed_vias(text, ordered_layer_names)
-    text, vippo_attached = dsn.enable_vippo_attach(text, layer_count=len(ir.copper_layers))
+    text, vippo_attached = dsn.enable_vippo_attach(text, layer_count=len(ir.copper_layers), board=ir)
     text, fast_layer_nets = dsn.restrict_fast_net_layers(text, ir, intent, mode=fast_net_layer_lock)
     power_outer_nets: list[str] = []
     mains_width_nets: list[str] = []
@@ -716,7 +717,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 )
                 rr_text = dsn.restore_wiring_precision(rr_text, locked_ir)
                 rr_text, _ = dsn.merge_stacked_fixed_vias(rr_text, ordered_layer_names)
-                rr_text, _ = dsn.enable_vippo_attach(rr_text, layer_count=len(ir.copper_layers))
+                rr_text, _ = dsn.enable_vippo_attach(rr_text, layer_count=len(ir.copper_layers), board=ir)
                 rr_text, _ = dsn.restrict_fast_net_layers(rr_text, locked_ir, intent, mode=fast_net_layer_lock)
                 if restrict_hv_power_outer:
                     rr_text, _ = dsn.restrict_power_hv_outer_layers(rr_text, locked_ir, intent)
@@ -1012,7 +1013,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
             cl_text = dsn.add_wire_keepouts(cl_text, macro_zone_keepouts + intent_kps)
             cl_text = dsn.restore_wiring_precision(cl_text, ir)
             cl_text, _ = dsn.merge_stacked_fixed_vias(cl_text, ordered_layer_names)
-            cl_text, _ = dsn.enable_vippo_attach(cl_text, layer_count=len(ir.copper_layers))
+            cl_text, _ = dsn.enable_vippo_attach(cl_text, layer_count=len(ir.copper_layers), board=ir)
             cl_text, _ = dsn.restrict_fast_net_layers(
                 cl_text, ir, intent, mode=fast_net_layer_lock, exclude_nets=congested_fast,
             )
@@ -1126,6 +1127,50 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                     final_router, final_router_run, final_dsn = cl_routed, "closed_loop_repair", cl_dsn
             t = tick("closed_loop_repair", t)
 
+    # Wave 4b: DRC-gated Rust TiledGridRouter final-mile straggler closer (1..32 remaining ratlines).
+    rust_closer_info: dict = {"attempted": False, "accepted": False}
+    if (closed_loop_repair == "auto"
+            and attribution.counts()["router_caused"] == 0
+            and 1 <= int(finished.get("unrouted_final") or 0) <= 32):
+        rc_res = closer.close_stragglers(
+            out_board,
+            source_ir=ir,
+            cur_drc=result,
+            cur_attr=attribution,
+            reference_drc=reference,
+            ref_exclusions=ref_exclusions,
+            work_dir=work,
+            intent=intent,
+            dru_eff=dru_eff,
+            restrict_hv_power_outer=restrict_hv_power_outer,
+            max_unrouted=32,
+            allowed_new_rule_areas=[row["uuid"] for row in mask_heal_info.get("added", [])],
+        )
+        rust_closer_info = {
+            k: v for k, v in rc_res.items() if k not in ("board_path", "drc", "attribution")
+        }
+        if rc_res.get("accepted") and rc_res.get("board_path") is not None:
+            shutil.copyfile(rc_res["board_path"], out_board)
+            result = rc_res["drc"]
+            attribution = rc_res["attribution"]
+            rc_saved = read_board(out_board, include_fill=True)
+            new_unr = int(rc_saved.source["native_unconnected"])
+            delta_closed = max(0, int(finished["unrouted_final"]) - new_unr)
+            finished["unrouted_final"] = new_unr
+            finished["unrouted_tracks_only"] = max(new_unr, int(finished["unrouted_tracks_only"]) - delta_closed)
+            if isinstance(finished.get("routing"), dict):
+                finished["routing"]["vias"] = len(rc_saved.routing.get("vias", ()))
+                finished["routing"]["length_mm"] = round(
+                    sum(
+                        math.hypot(tr["points"][-1][0] - tr["points"][0][0], tr["points"][-1][1] - tr["points"][0][1])
+                        for tr in rc_saved.routing.get("tracks", ())
+                        if len(tr.get("points", ())) >= 2
+                    ),
+                    3,
+                )
+            rust_closer_info["unrouted_after"] = new_unr
+        t = tick("rust_closer", t)
+
     if postprocess is not None:
         postprocess(out_board)
     final_drc_path = work / "drc_final_saved.json"
@@ -1229,6 +1274,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
             "freerouting": routed.summary(),
             "freerouting_final": {"run": final_router_run, **final_router.summary()},
             "closed_loop_repair": closed_loop_info,
+            "rust_closer": rust_closer_info,
             "finish": {k: v for k, v in finished.items() if k != "pads"},
             "sanitize": sanitize_info,
             "thermal_heal": thermal_heal_info,

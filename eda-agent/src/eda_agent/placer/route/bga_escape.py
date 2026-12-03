@@ -505,6 +505,120 @@ class _BgaContext:
                     return None
         return via
 
+    def validate_escape_stub(
+        self,
+        net: str,
+        layer: str,
+        pts: list[tuple[float, float]],
+        width: float,
+        clr: float,
+    ) -> list[dict] | None:
+        """Validate a multi-segment surface escape stub against outline, keepouts, pads, holes, and copper."""
+        if len(pts) < 2 or self.outline is None:
+            return None
+        rpts = [(round(p[0], 4), round(p[1], 4)) for p in pts]
+        clean: list[tuple[float, float]] = [rpts[0]]
+        for p in rpts[1:]:
+            if math.hypot(p[0] - clean[-1][0], p[1] - clean[-1][1]) > 1e-4:
+                clean.append(p)
+        if len(clean) < 2:
+            return None
+        line = LineString(clean)
+        track_copper = line.buffer(width * 0.5)
+        if not self.outline.covers(track_copper.buffer(self.edge)):
+            return None
+        tko = self.track_keepout.get(layer)
+        if tko is not None and tko.intersects(track_copper):
+            return None
+        if self.pad_tree is not None:
+            search_pad_clr = max(clr, self.max_pad_clr) + 0.02
+            for idx in self.pad_tree.query(track_copper.buffer(search_pad_clr)):
+                p_geom = self.pad_geoms[int(idx)]
+                p_lyrs, p_net, p_kind, p_clr = self.pad_meta[int(idx)]
+                if layer not in p_lyrs:
+                    continue
+                if p_net == net and p_kind != "np_thru_hole":
+                    continue
+                if track_copper.distance(p_geom) < max(clr, p_clr) + 0.004:
+                    return None
+        if self.hole_clearance > 0.0:
+            for hx, hy, hd, h_span in self.holes:
+                if h_span is not None and layer not in h_span:
+                    continue
+                if line.distance(Point(hx, hy)) < 0.5 * width + 0.5 * hd + self.hole_clearance + 0.004:
+                    return None
+        if not self._clears_obstacles(track_copper, layer, net, clr):
+            return None
+        segs = [
+            {"layer": layer, "width": width, "net": net, "points": [clean[k], clean[k + 1]]}
+            for k in range(len(clean) - 1)
+        ]
+        for seg in segs:
+            s_box = _item_bbox(seg)
+            for item, i_box, i_net, i_clr in self.copper:
+                if i_net == net:
+                    continue
+                gap = max(clr, i_clr) + 0.003
+                if not _bboxes_close(s_box, i_box, gap):
+                    continue
+                if not copper_separated([seg], [], [item], gap):
+                    return None
+        return segs
+
+    def validate_through_via_at(
+        self,
+        net: str,
+        via_xy: tuple[float, float],
+        clr: float,
+        diameter: float,
+        drill: float,
+    ) -> dict | None:
+        """Validate a through-hole via site at ``via_xy`` against all board rules and copper."""
+        if self.outline is None:
+            return None
+        vx, vy = round(via_xy[0], 4), round(via_xy[1], 4)
+        via_pt = Point(vx, vy)
+        via_disc = via_pt.buffer(diameter * 0.5)
+        drill_disc = via_pt.buffer(drill * 0.5) if drill > 0.0 else via_pt
+        if not self.outline.covers(via_disc.buffer(self.edge)):
+            return None
+        if self.via_keepout is not None and self.via_keepout.intersects(via_disc):
+            return None
+        if self.pad_tree is not None:
+            search_pad_clr = max(clr, self.max_pad_clr, self.hole_clearance) + 0.02
+            for idx in self.pad_tree.query(via_disc.buffer(search_pad_clr)):
+                p_geom = self.pad_geoms[int(idx)]
+                _p_lyrs, p_net, p_kind, p_clr = self.pad_meta[int(idx)]
+                if p_kind != "smd" and p_kind != "np_thru_hole" and p_net == net:
+                    continue
+                if via_disc.distance(p_geom) < max(clr, p_clr) + 0.005:
+                    return None
+                if self.hole_clearance > 0.0 and drill_disc.distance(p_geom) < self.hole_clearance + 0.004:
+                    return None
+        if not self._clears_obstacles(via_disc, None, net, clr):
+            return None
+        via = {
+            "x": vx,
+            "y": vy,
+            "diameter": diameter,
+            "drill": drill,
+            "net": net,
+            "via_type": "through",
+            "layers": [self.top_layer, self.bottom_layer],
+        }
+        if not holes_separated([via], self.holes, self.hole_to_hole, ordered_layers=self.ordered_layers):
+            return None
+        v_box = _item_bbox(via)
+        for item, i_box, i_net, i_clr in self.copper:
+            if i_net == net:
+                continue
+            gap = max(clr, i_clr) + 0.003
+            if not _bboxes_close(v_box, i_box, gap):
+                continue
+            if not copper_separated([], [via], [item], gap):
+                return None
+        return via
+
     def validate_staggered_microvia(
         self,
         net: str,
@@ -950,3 +1064,344 @@ def plan_bga_escapes(
         })
 
     return {"copper": new_copper, "rows": rows, "packages": packages, "hdi_rule_conflicts": check_hdi_rule_conflicts(board)}
+
+
+FINE_PERIM_MIN_PADS = 8
+FINE_PERIM_MIN_PITCH_MM = 0.30
+FINE_PERIM_MAX_PITCH_MM = 0.55
+
+
+def detect_fine_pitch_perimeter(fp: Footprint) -> dict[str, Any] | None:
+    """Detect fine-pitch perimeter SMD packages (QFN/QFP/DFN, 0.30-0.55 mm pitch) from pad geometry."""
+    smd = [p for p in fp.pads if p.kind == "smd"]
+    if len(smd) < FINE_PERIM_MIN_PADS or detect_bga(fp) is not None:
+        return None
+    areas = sorted(p.size[0] * p.size[1] for p in smd)
+    med_area = areas[len(areas) // 2]
+    perim = [p for p in smd if p.size[0] * p.size[1] <= max(med_area * 2.5, 0.01)]
+    if len(perim) < FINE_PERIM_MIN_PADS:
+        return None
+
+    xmin = min(p.local[0] for p in perim)
+    xmax = max(p.local[0] for p in perim)
+    ymin = min(p.local[1] for p in perim)
+    ymax = max(p.local[1] for p in perim)
+    if (xmax - xmin) < 1.5 and (ymax - ymin) < 1.5:
+        return None
+
+    edge_tol = 0.22
+    edge_buckets: dict[str, list[Pad]] = {"left": [], "right": [], "top": [], "bottom": []}
+    for p in perim:
+        dists = [
+            (abs(p.local[0] - xmin), "left"),
+            (abs(p.local[0] - xmax), "right"),
+            (abs(p.local[1] - ymin), "top"),
+            (abs(p.local[1] - ymax), "bottom"),
+        ]
+        d_min, side_name = min(dists, key=lambda item: item[0])
+        if d_min <= edge_tol:
+            edge_buckets[side_name].append(p)
+
+    normals = {
+        "left": ((-1.0, 0.0), (0.0, 1.0)),
+        "right": ((1.0, 0.0), (0.0, 1.0)),
+        "top": ((0.0, -1.0), (1.0, 0.0)),
+        "bottom": ((0.0, 1.0), (1.0, 0.0)),
+    }
+    edges: list[dict[str, Any]] = []
+    min_pitch = math.inf
+    for ename in ("left", "right", "top", "bottom"):
+        epads = edge_buckets[ename]
+        if len(epads) < 4:
+            continue
+        out_n, tan_v = normals[ename]
+        epads.sort(key=lambda p, tv=tan_v: p.local[0] * tv[0] + p.local[1] * tv[1])
+        coords = [p.local[0] * tan_v[0] + p.local[1] * tan_v[1] for p in epads]
+        steps = [coords[k + 1] - coords[k] for k in range(len(coords) - 1) if (coords[k + 1] - coords[k]) > 0.10]
+        if not steps:
+            continue
+        pitch = _median(steps)
+        if not (FINE_PERIM_MIN_PITCH_MM <= pitch <= FINE_PERIM_MAX_PITCH_MM):
+            continue
+        pad_w = _median([min(p.size[0], p.size[1]) for p in epads])
+        pad_l = _median([max(p.size[0], p.size[1]) for p in epads])
+        edges.append({
+            "name": ename,
+            "pads": epads,
+            "out_local": out_n,
+            "tan_local": tan_v,
+            "pitch_mm": round(pitch, 4),
+            "pad_width_mm": round(pad_w, 4),
+            "pad_length_mm": round(pad_l, 4),
+        })
+        min_pitch = min(min_pitch, pitch)
+
+    if not edges:
+        return None
+    return {
+        "ref": fp.ref,
+        "min_pitch_mm": round(min_pitch, 4),
+        "edges": edges,
+        "pad_count": sum(len(e["pads"]) for e in edges),
+    }
+
+
+def plan_fine_pitch_perimeter_escapes(
+    board: Board,
+    intent: dict | None,
+    *,
+    fixed: list[dict],
+    already_handled: set[tuple[str, str]] | None = None,
+    dru_eff: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Plan DRC-checked radial 45-deg fanout escape stubs for fine-pitch perimeter QFN/QFP packages.
+
+    Activates only on edges where adjacent pad pitch creates a pad-exit clearance pinch against the
+    netclass width/clearance (e.g. 0.40 mm QFN-56 with 0.20 mm Default clearance). Emits short
+    necked stubs fanning out to >= 0.62 mm tip spacing so Freerouting attaches cleanly without
+    pad-exit deadlocks, and drops plane-tap vias at stub tips for inner-plane power/GND pins.
+    """
+    ordered = [cl.canonical for cl in sorted(board.copper_layers, key=lambda c: c.index)]
+    if len(ordered) < 2:
+        return {"copper": [], "rows": [], "packages": [], "taps": []}
+
+    eff = dru_eff or {}
+    board_min_w = max(float(board.rules.get("min_track_width") or 0.0), float(eff.get("min_track_width_mm") or 0.0))
+    board_min_clr = max(float(board.rules.get("min_clearance") or 0.0), float(eff.get("min_clearance_mm") or 0.0))
+    min_legal_w = board_min_w if board_min_w > 0.0 else 0.127
+
+    planes = plane_zone_layers(board)
+    by_canon = {cl.name: cl.canonical for cl in board.copper_layers}
+    outer_lyrs = {ordered[0], ordered[-1]}
+    pours: dict[str, set[str]] = {}
+    plane_polys_by_net: dict[str, Any] = {}
+    for z in board.zones:
+        znet = z.get("net")
+        if not znet or not z.get("outline") or z.get("uuid") not in planes:
+            continue
+        z_lyrs = {by_canon.get(n, n) for n in planes[z["uuid"]]} - outer_lyrs
+        if z_lyrs:
+            pours.setdefault(znet, set()).update(z_lyrs)
+            poly = Polygon(z["outline"][0], z["outline"][1:])
+            if znet in plane_polys_by_net:
+                plane_polys_by_net[znet] = plane_polys_by_net[znet].union(poly)
+            else:
+                plane_polys_by_net[znet] = poly
+
+    ctx = _BgaContext(board, fixed, dru_eff=dru_eff)
+    handled = set(already_handled or ())
+    new_copper: list[dict] = []
+    rows: list[dict] = []
+    packages: list[dict] = []
+    tap_items: list[tuple[dict, dict | None, dict]] = []
+
+    for fp in sorted(board.footprints, key=lambda f: f.ref):
+        det = detect_fine_pitch_perimeter(fp)
+        if det is None:
+            continue
+        pkg_planned = 0
+        pkg_routed = 0
+        for edge in det["edges"]:
+            epads: list[Pad] = edge["pads"]
+            pitch = float(edge["pitch_mm"])
+            pad_w = float(edge["pad_width_mm"])
+            pad_l = float(edge["pad_length_mm"])
+            ux, uy = edge["out_local"]
+            tx, ty = edge["tan_local"]
+            pad_gap = max(0.0, pitch - pad_w)
+            m = len(epads)
+            mid = 0.5 * (m - 1)
+
+            # Process outer pins first (rank 0, 1, ...) so outer 45-deg fanout legs nest cleanly.
+            pad_order = sorted(range(m), key=lambda k: (min(k, m - 1 - k), k))
+            for k in pad_order:
+                pad = epads[k]
+                net = pad.net
+                if not _is_real_net(net) or (fp.ref, str(pad.number)) in handled:
+                    continue
+                lyrs = pad_layers(fp, pad, ordered)
+                if not lyrs:
+                    continue
+                pad_layer = lyrs[0]
+                nc = board.netclass_of(net)
+                nc_w = float(nc.track_width) if nc else 0.20
+                nc_clr = max(board_min_clr, float(nc.clearance) if nc else 0.15)
+                # Activate only when this edge is pinched against the netclass width/clearance.
+                if not (pad_gap <= nc_clr + 0.03 or pad_w < nc_w - 0.01 or pitch <= 0.45):
+                    continue
+                pkg_planned += 1
+                row: dict[str, Any] = {
+                    "ref": fp.ref,
+                    "pad": str(pad.number),
+                    "net": net,
+                    "routed": False,
+                    "kind": "qfn_perimeter_stub",
+                }
+
+                max_clear_w = max(min_legal_w, pitch - nc_clr - 0.045)
+                stub_w = round(max(min_legal_w, min(nc_w, pad_w * 0.85, max_clear_w)), 3)
+                # Ensure stub width does not exceed board min clearance budget against neighbors.
+                if stub_w > nc_w:
+                    stub_w = round(nc_w, 3)
+
+                target_tip_pitch = max(0.62, nc_w + nc_clr + 0.22)
+                d_idx = k - mid
+                rank = min(k, m - 1 - k)
+                lat = d_idx * max(0.0, target_tip_pitch - pitch)
+                step_out = max(0.20, (stub_w + nc_clr + 0.03) * math.sqrt(2.0) - pitch)
+                lx, ly = pad.local
+                base_out = 0.5 * pad_l + 0.25
+
+                candidates_local: list[list[tuple[float, float]]] = []
+                # Candidate 1: Full pyramid 45-deg radial fanout
+                exit1 = (lx + ux * (base_out + rank * step_out), ly + uy * (base_out + rank * step_out))
+                if abs(lat) > 0.05:
+                    sgn = 1.0 if lat > 0 else -1.0
+                    diag = abs(lat)
+                    bend1 = (exit1[0] + ux * diag + tx * sgn * diag, exit1[1] + uy * diag + ty * sgn * diag)
+                    tip1 = (bend1[0] + ux * 0.22, bend1[1] + uy * 0.22)
+                    candidates_local.append([(lx, ly), exit1, bend1, tip1])
+                    # Candidate 2: Half-fan 45-deg
+                    diag2 = 0.5 * diag
+                    bend2 = (exit1[0] + ux * diag2 + tx * sgn * diag2, exit1[1] + uy * diag2 + ty * sgn * diag2)
+                    tip2 = (bend2[0] + ux * 0.20, bend2[1] + uy * 0.20)
+                    candidates_local.append([(lx, ly), exit1, bend2, tip2])
+                    # Candidate 3: Compact 45-deg fanout for tight surrounding passive corridors
+                    short_out = 0.5 * pad_l + 0.12 + min(rank, 2) * 0.18
+                    ex_s = (lx + ux * short_out, ly + uy * short_out)
+                    diag3 = min(diag, 0.35)
+                    bend3 = (ex_s[0] + ux * diag3 + tx * sgn * diag3, ex_s[1] + uy * diag3 + ty * sgn * diag3)
+                    tip3 = (bend3[0] + ux * 0.12, bend3[1] + uy * 0.12)
+                    candidates_local.append([(lx, ly), ex_s, bend3, tip3])
+                else:
+                    candidates_local.append([(lx, ly), (exit1[0] + ux * 0.35, exit1[1] + uy * 0.35)])
+
+                is_inner_plane = net in plane_polys_by_net and net in pours
+                # Only allow straight un-fanned stubs for inner-plane pins (where a tip via completes
+                # the connection cleanly). Never emit un-fanned straight signal stubs at fine pitch,
+                # which cannot widen the tip gap for Freerouting and can leave dangling track warnings.
+                straight_candidates_local: list[list[tuple[float, float]]] = []
+                if is_inner_plane:
+                    for stagger_len in (0.55 + (k % 3) * 0.30, 0.55, 0.35):
+                        straight_candidates_local.append([
+                            (lx, ly),
+                            (lx + ux * (0.5 * pad_l + stagger_len), ly + uy * (0.5 * pad_l + stagger_len)),
+                        ])
+
+                chosen_segs: list[dict] | None = None
+                tip_world: tuple[float, float] | None = None
+                used_straight_only = False
+                for loc_pts in candidates_local:
+                    w_pts = [transform(pt, (fp.x, fp.y), fp.rotation) for pt in loc_pts]
+                    segs = ctx.validate_escape_stub(net, pad_layer, w_pts, stub_w, nc_clr)
+                    if segs is not None:
+                        chosen_segs = segs
+                        tip_world = w_pts[-1]
+                        break
+                if chosen_segs is None and straight_candidates_local:
+                    for loc_pts in straight_candidates_local:
+                        w_pts = [transform(pt, (fp.x, fp.y), fp.rotation) for pt in loc_pts]
+                        segs = ctx.validate_escape_stub(net, pad_layer, w_pts, stub_w, nc_clr)
+                        if segs is not None:
+                            chosen_segs = segs
+                            tip_world = w_pts[-1]
+                            used_straight_only = True
+                            break
+
+                if chosen_segs is None or tip_world is None:
+                    row["failed"] = "perimeter_stub_blocked"
+                    rows.append(row)
+                    continue
+
+                # If this fine-pitch pin belongs to an inner power/GND plane, try placing a
+                # clean plane-tap via at or slightly past the fanned outer tip so S6a taps it cleanly.
+                tapped_via: dict | None = None
+                ext_segs_chosen: list[dict] = []
+                if is_inner_plane:
+                    vd = max(
+                        float(nc.via_diameter) if nc else 0.50,
+                        float(board.rules.get("min_via_diameter") or 0.0),
+                        float(eff.get("min_via_diameter_mm") or 0.0),
+                    )
+                    vdr = max(
+                        float(nc.via_drill) if nc else 0.25,
+                        float(board.rules.get("min_through_drill") or 0.0),
+                        float(eff.get("min_via_drill_mm") or 0.0),
+                    )
+                    min_ann = max(
+                        float(board.rules.get("min_via_annular_width") or 0.0),
+                        float(eff.get("min_via_annular_width_mm") or 0.0),
+                    )
+                    if 0.5 * (vd - vdr) + 1e-6 < min_ann:
+                        vd = round(vdr + 2.0 * min_ann, 4)
+                    plane_poly = plane_polys_by_net[net]
+                    out_w_vec = transform((ux, uy), (0.0, 0.0), fp.rotation)
+                    for ext_mm in (0.0, 0.35, 0.70, 1.15, 1.65):
+                        cand_vxy = (tip_world[0] + out_w_vec[0] * ext_mm, tip_world[1] + out_w_vec[1] * ext_mm)
+                        if not plane_poly.covers(Point(round(cand_vxy[0], 4), round(cand_vxy[1], 4))):
+                            continue
+                        ext_segs: list[dict] = []
+                        if ext_mm > 1e-4:
+                            es = ctx.validate_escape_stub(net, pad_layer, [tip_world, cand_vxy], stub_w, nc_clr)
+                            if es is None:
+                                continue
+                            ext_segs = es
+                        v_ok = ctx.validate_through_via_at(net, cand_vxy, nc_clr, vd, vdr)
+                        if v_ok is not None:
+                            tapped_via = v_ok
+                            ext_segs_chosen = ext_segs
+                            break
+
+                if used_straight_only and tapped_via is None:
+                    row["failed"] = "perimeter_stub_blocked"
+                    rows.append(row)
+                    continue
+
+                all_segs = chosen_segs + ext_segs_chosen
+                if tapped_via is not None:
+                    merged_pts: list[tuple[float, float]] = list(all_segs[0]["points"])
+                    for seg in all_segs[1:]:
+                        for pt in seg["points"][1:]:
+                            if math.hypot(pt[0] - merged_pts[-1][0], pt[1] - merged_pts[-1][1]) > 1e-4:
+                                merged_pts.append(pt)
+                    poly_track = {"layer": pad_layer, "width": stub_w, "net": net, "points": merged_pts}
+                    ctx.register_copper(poly_track, add_hole=False)
+                    new_copper.append(poly_track)
+                    ctx.register_copper(tapped_via, add_hole=True)
+                    new_copper.append(tapped_via)
+                    tot_len = round(
+                        sum(math.dist(merged_pts[j], merged_pts[j + 1]) for j in range(len(merged_pts) - 1)), 3,
+                    )
+                    target_plane_layer = min(pours[net])
+                    row.update(
+                        routed=True,
+                        width_mm=stub_w,
+                        length_mm=tot_len,
+                        layer=target_plane_layer,
+                        pad_layer=pad_layer,
+                        kind="qfn_perimeter_plane_tap",
+                        via_type="through",
+                    )
+                    handled.add((fp.ref, str(pad.number)))
+                    tap_items.append((row, poly_track, tapped_via))
+                else:
+                    for seg in chosen_segs:
+                        ctx.register_copper(seg, add_hole=False)
+                    new_copper.extend(chosen_segs)
+                    tot_len = round(sum(math.dist(s["points"][0], s["points"][1]) for s in chosen_segs), 3)
+                    row.update(routed=True, width_mm=stub_w, length_mm=tot_len, layer=pad_layer)
+                    if not is_inner_plane:
+                        handled.add((fp.ref, str(pad.number)))
+                pkg_routed += 1
+                rows.append(row)
+
+        if pkg_planned > 0:
+            packages.append({
+                "ref": fp.ref,
+                "kind": "fine_pitch_perimeter",
+                "pitch_mm": det["min_pitch_mm"],
+                "planned": pkg_planned,
+                "routed": pkg_routed,
+            })
+
+    return {"copper": new_copper, "rows": rows, "packages": packages, "taps": tap_items}

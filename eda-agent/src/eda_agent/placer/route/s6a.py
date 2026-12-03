@@ -39,7 +39,7 @@ from ..macro import Instance, MTrack, MVia
 from ..macro_proof import apply_instance
 from ..toolchain import RUNTIME_DIR, sha256_file
 from . import drc, dru
-from .bga_escape import plan_bga_escapes
+from .bga_escape import plan_bga_escapes, plan_fine_pitch_perimeter_escapes
 from .bus_match import apply_bus_matching, plan_rf_controlled_traces
 from .check import route_check
 from .copper import pad_layers
@@ -458,6 +458,7 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
                     else f"no via site joins the two sides within {LINK_MAX_MM} mm"
                 )
     escaped_pads: set[tuple[str, str]] = set()
+    fp_esc: dict = {}
     if escapes:
         routed_pair_nets = {
             n for r in report["pairs"] if r.get("routed") for n in (r.get("pair") or ())
@@ -471,11 +472,26 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
         esc = plan_bga_escapes(board, intent, fixed=fixed, already_handled=already_handled,
                                include_signals=escape_signals, microvia=microvia, dru_eff=dru_eff)
         fixed.extend(esc["copper"])
-        report["escapes"] = esc["rows"]
+        report["escapes"] = list(esc["rows"])
         if esc["packages"]:
             report["bga_packages"] = esc["packages"]
         escaped_pads = {(r["ref"], r["pad"]) for r in esc["rows"] if r.get("routed")}
+        fp_esc = plan_fine_pitch_perimeter_escapes(
+            board, intent, fixed=fixed, already_handled=already_handled | escaped_pads, dru_eff=dru_eff,
+        )
+        if fp_esc["copper"]:
+            fixed.extend(fp_esc["copper"])
+        if fp_esc["rows"]:
+            report["escapes"].extend(fp_esc["rows"])
+        if fp_esc["packages"]:
+            report["fine_pitch_packages"] = fp_esc["packages"]
+        # Mark signal stubs and tapped plane stubs as handled so later power taps do not duplicate them.
+        for r in fp_esc["rows"]:
+            if r.get("routed") and (r.get("kind") == "qfn_perimeter_plane_tap" or r.get("net") not in pours):
+                escaped_pads.add((r["ref"], r["pad"]))
     tap_items: list[tuple[dict, dict, dict]] = []
+    if escapes and fp_esc.get("taps"):
+        tap_items.extend(fp_esc["taps"])
     if taps:
         by_canon = {cl.name: cl.canonical for cl in board.copper_layers}
         users: dict[int, int] = {}  # id(via) -> pads on it

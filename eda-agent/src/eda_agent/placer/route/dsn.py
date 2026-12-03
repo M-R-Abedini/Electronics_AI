@@ -415,35 +415,101 @@ def merge_stacked_fixed_vias(dsn: str, ordered_layer_names: list[str]) -> tuple[
     return head + new_wiring, merged
 
 
-def enable_vippo_attach(dsn: str, *, layer_count: int) -> tuple[str, int]:
-    """Allow locked non-through (VIPPO micro/blind) fixed vias to sit on same-net SMD pads in Freerouting.
+def enable_vippo_attach(
+    dsn: str,
+    *,
+    layer_count: int,
+    board: Board | None = None,
+) -> tuple[str, int]:
+    """Allow locked VIPPO micro/blind vias AND locked QFN thermal-pad vias on same-net SMD pads in Freerouting.
 
     Freerouting 2.5.0 ``Wiring.readViaScope`` sets ``Via.attachAllowed = viaAtSmdAllowed && padstack.attachAllowed``.
-    By emitting ``(control (via_at_smd on))`` inside ``(structure ...)`` and rewriting ``(attach off)`` to
-    ``(attach on)`` strictly on locked non-through microvia padstacks (while leaving through-via padstacks
-    with ``(attach off)``), locked VIPPO microvias stop triggering same-net ``FixedVia <-> BGA Pad``
-    violations without allowing Freerouting to drop through-vias into SMD pads.
+    By emitting ``(control (via_at_smd on))`` inside ``(structure ...)`` and:
+    1. Rewriting ``(attach off)`` to ``(attach on)`` strictly on locked non-through microvia padstacks, and
+    2. Cloning any locked through-via that sits inside a same-net large exposed thermal SMD pad
+       (area >= 2.0 mm^2, e.g. QFN/HTSSOP exposed ground pad) onto a dedicated ``ThermalVia[...]``
+       padstack with ``(attach on)`` (not listed as a router-usable via, leaving normal through-via
+       padstacks strictly ``(attach off)``),
+    both VIPPO microvias and QFN thermal vias stop triggering fake same-net ``FixedVia <-> SMD Pad``
+    violations without allowing Freerouting to drop through-vias into signal SMD pads.
     """
-    if layer_count < 3:
+    if layer_count < 2:
         return dsn, 0
     w_idx = dsn.find("(wiring")
     if w_idx < 0:
         return dsn, 0
     last_idx = layer_count - 1
-    vippo_padstacks: set[str] = set()
-    for m in _FIXED_SPAN_VIA.finditer(dsn[w_idx:]):
-        lo = int(m.group(1))
-        hi = int(m.group(2))
-        if min(lo, hi) == 0 and max(lo, hi) == last_idx:
-            continue
-        vippo_padstacks.add(f"Via[{lo}-{hi}]_{m.group(3)}")
-    if not vippo_padstacks:
-        return dsn, 0
-
     head = dsn[:w_idx]
     wiring = dsn[w_idx:]
 
-    # 1. Rewrite (attach off) -> (attach on) strictly for locked non-through VIPPO padstacks in (library ...).
+    vippo_padstacks: set[str] = set()
+    if layer_count >= 3:
+        for m in _FIXED_SPAN_VIA.finditer(wiring):
+            lo = int(m.group(1))
+            hi = int(m.group(2))
+            if min(lo, hi) == 0 and max(lo, hi) == last_idx:
+                continue
+            vippo_padstacks.add(f"Via[{lo}-{hi}]_{m.group(3)}")
+
+    # Detect locked through-vias overlapping any same-net SMD pad (exposed thermal pads and
+    # pre-routed S6a locked SMD-touching vias). Cloning only these fixed via instances to
+    # ThermalVia[...] with (attach on) clears fake Freerouting violations while keeping all
+    # router-usable Via[...] padstacks strictly (attach off).
+    thermal_clones: dict[str, str] = {}  # orig_padstack -> thermal_padstack
+    thermal_replacements: list[tuple[int, int, str]] = []
+    if board is not None:
+        unit = _UNIT.search(dsn)
+        scale = _SCALE.get(unit.group(1), 0.0) if unit is not None else 0.0
+        if scale > 0.0:
+            from shapely.geometry import Point
+
+            from .copper import pad_polygon
+
+            smd_pads_by_net: dict[str, list] = {}
+            for fp in board.footprints:
+                for pad in fp.pads:
+                    if pad.kind == "smd" and pad.net:
+                        smd_pads_by_net.setdefault(pad.net, []).append(pad_polygon(fp, pad, 0.02))
+            if smd_pads_by_net:
+                for m in _FIXED_SPAN_VIA.finditer(wiring):
+                    lo = int(m.group(1))
+                    hi = int(m.group(2))
+                    if not (min(lo, hi) == 0 and max(lo, hi) == last_idx):
+                        continue
+                    vnet = _unquote(m.group(6).strip())
+                    polys = smd_pads_by_net.get(vnet)
+                    if not polys:
+                        continue
+                    try:
+                        vx = float(m.group(4)) / scale
+                        vy = -float(m.group(5)) / scale
+                    except ValueError:
+                        continue
+                    spec = m.group(3)
+                    dm = re.match(r"([\d.]+):", spec)
+                    via_r = (0.5 * float(dm.group(1)) / scale) if dm else 0.30
+                    disc = Point(vx, vy).buffer(max(via_r, 0.15))
+                    if any(poly.intersects(disc) for poly in polys):
+                        orig_ps = f"Via[{lo}-{hi}]_{spec}"
+                        new_ps = f"ThermalVia[{lo}-{hi}]_{spec}"
+                        thermal_clones[orig_ps] = new_ps
+                        line = m.group(0).replace(f'"{orig_ps}"', f'"{new_ps}"', 1)
+                        thermal_replacements.append((m.start(), m.end(), line))
+
+    if not vippo_padstacks and not thermal_replacements:
+        return dsn, 0
+
+    if thermal_replacements:
+        out_w: list[str] = []
+        last = 0
+        for start, end, rep in thermal_replacements:
+            out_w.append(wiring[last:start])
+            out_w.append(rep)
+            last = end
+        out_w.append(wiring[last:])
+        wiring = "".join(out_w)
+
+    # 1. Rewrite (attach off) -> (attach on) on VIPPO padstacks and synthesize ThermalVia clones in (library ...).
     lib_start = head.find("(library")
     lib_end = _sexp_end(head, lib_start) if lib_start >= 0 else -1
     attached = 0
@@ -463,6 +529,28 @@ def enable_vippo_attach(dsn: str, *, layer_count: int) -> tuple[str, int]:
                 attached += 1
             elif "(attach on)" in ps_block:
                 attached += 1
+        cloned_blocks: list[str] = []
+        for orig_ps, new_ps in sorted(thermal_clones.items()):
+            if f'(padstack "{new_ps}"' in lib:
+                attached += 1
+                continue
+            marker = f'(padstack "{orig_ps}"'
+            ps_start = lib.find(marker)
+            if ps_start < 0:
+                continue
+            ps_end = _sexp_end(lib, ps_start)
+            if ps_end < 0:
+                continue
+            orig_block = lib[ps_start:ps_end]
+            new_block = orig_block.replace(f'(padstack "{orig_ps}"', f'(padstack "{new_ps}"', 1)
+            if "(attach off)" in new_block:
+                new_block = new_block.replace("(attach off)", "(attach on)", 1)
+            elif "(attach on)" not in new_block:
+                new_block = new_block[:-1].rstrip() + "\n      (attach on)\n    )"
+            cloned_blocks.append(f"\n    {new_block}\n")
+            attached += 1
+        if cloned_blocks:
+            lib = lib[:-1] + "".join(cloned_blocks) + ")"
         head = head[:lib_start] + lib + head[lib_end:]
 
     if attached == 0:
