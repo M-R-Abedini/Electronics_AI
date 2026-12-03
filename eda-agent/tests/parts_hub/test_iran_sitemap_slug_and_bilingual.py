@@ -141,3 +141,83 @@ def test_index_57685_iran_slugs_under_5_seconds_and_bilingual_search(tmp_path: P
     encoded = encode_iri_url(res_r[0].url)
     encoded.encode("ascii")
     assert "%D9%85%D9%82%D8%A7%D9%88%D9%85%D8%AA" in encoded
+
+
+def test_bom_query_enrichment_and_strict_category_filtering(tmp_path: Path) -> None:
+    """Enriched BOM queries normalize 4k7/2K4/330/0.1uF/5V1/GR and prevent cross-category false hits."""
+    from eda_agent.parts_hub.bom_engine import BomLineInput, build_bom_search_query
+
+    javan_xml = (
+        "<urlset>"
+        "<url><loc>https://www.javanelec.com/shop/product/1/yageo/resistor-330ohms-1206-5-smd/%D9%85%D9%82%D8%A7%D9%88%D9%85%D8%AA-330-%D8%A7%D9%87%D9%85-1206</loc></url>"
+        "<url><loc>https://www.javanelec.com/shop/product/2/yageo/resistor-4-7kohms-1206-5-smd/%D9%85%D9%82%D8%A7%D9%88%D9%85%D8%AA-4-7-%DA%A9%DB%8C%D9%84%D9%88-1206</loc></url>"
+        "<url><loc>https://www.javanelec.com/shop/product/3/yageo/resistor-2-4kohms-0805-1-smd</loc></url>"
+        "<url><loc>https://www.javanelec.com/shop/product/4/yageo/resistor-3-3kohms-1206-5-smd</loc></url>"
+        "<url><loc>https://www.javanelec.com/shop/product/5/yageo/resistor-3kohms-0805-5-smd</loc></url>"
+        "<url><loc>https://www.javanelec.com/shop/product/6/murata/capacitor-330nf-1206-x7r-50v-smd/%D8%AE%D8%A7%D8%B2%D9%86-330-%D9%86%D8%A7%D9%86%D9%88-1206</loc></url>"
+        "<url><loc>https://www.javanelec.com/shop/product/7/murata/capacitor-100nf-0603-x7r-50v-smd/%D8%AE%D8%A7%D8%B2%D9%86-100-%D9%86%D8%A7%D9%86%D9%88-0603</loc></url>"
+        "<url><loc>https://www.javanelec.com/shop/product/8/ti/opa355na-3k-soic-8</loc></url>"
+        "<url><loc>https://www.javanelec.com/shop/product/9/nxp/zener-5-1v-500mw/%D8%AF%DB%8C%D9%88%D8%AF-%D8%B2%D9%86%D8%B1-5-1-%D9%88%D9%84%D8%AA</loc></url>"
+        "<url><loc>https://www.javanelec.com/shop/product/10/kingbright/led-smd-0805-green</loc></url>"
+        "<url><loc>https://www.javanelec.com/shop/product/11/infineon/ir2111s</loc></url>"
+        "<url><loc>https://www.javanelec.com/shop/product/12/ti/ina126u</loc></url>"
+        "<url><loc>https://www.javanelec.com/shop/product/13/generic/fiber-washer-to-220</loc></url>"
+        "<url><loc>https://www.javanelec.com/shop/product/14/generic/smt172-soic</loc></url>"
+        "</urlset>"
+    )
+    idx = IranSlugIndex(tmp_path / "cat_test.db")
+    idx.index_from_xml_blobs(javan_product_xmls=[javan_xml])
+
+    # Bare "330" on R11 must match resistor 330ohms 1206, NEVER capacitor 330nf 1206!
+    q, cat = build_bom_search_query(BomLineInput(["R11"], 4, value="330", package="Resistor_SMD:R_1206_3216Metric"))
+    assert q == "resistor 330Ohm 1206" and cat == "resistor"
+    hits = idx.search(q, expected_category=cat, strict_category=True)
+    assert hits and "resistor 330ohms" in hits[0].title_en
+    assert all("capacitor" not in h.title_en for h in hits)
+
+    # European shorthand "4k7" and "2K4" match URL-split decimal slugs ("4 7kohms", "2 4kohms")
+    q4k7, cat4k7 = build_bom_search_query(BomLineInput(["R15"], 4, value="4k7", package="Resistor_SMD:R_1206_3216Metric"))
+    assert q4k7 == "resistor 4.7kOhm 1206"
+    h4k7 = idx.search(q4k7, expected_category=cat4k7, strict_category=True)
+    assert h4k7 and "4 7kohms" in h4k7[0].title_en
+
+    q2k4, cat2k4 = build_bom_search_query(BomLineInput(["R22"], 1, value="2K4", package="Resistor_SMD:R_1206_3216Metric"))
+    h2k4 = idx.search(q2k4, expected_category=cat2k4, strict_category=True)
+    assert h2k4 and "2 4kohms" in h2k4[0].title_en
+
+    # Exact "3k" resistor must outrank "3.3k" ("3 3kohms") AND never match opamp "opa355na 3k"
+    q3k, cat3k = build_bom_search_query(BomLineInput(["R3"], 2, value="3k", package="Resistor_SMD:R_1206_3216Metric"))
+    h3k = idx.search(q3k, expected_category=cat3k, strict_category=True)
+    assert h3k and "resistor 3kohms" in h3k[0].title_en
+    assert all("opa355" not in h.title_en for h in h3k)
+
+    # "0.1uF/25V" normalizes to 100nF capacitor
+    qc, catc = build_bom_search_query(BomLineInput(["C1"], 3, value="0.1uF/25V", package="Capacitor_SMD:C_0603_1608Metric"))
+    assert qc == "capacitor 100nF 0603" and catc == "capacitor"
+    hc = idx.search(qc, expected_category=catc, strict_category=True)
+    assert hc and "capacitor 100nf 0603" in hc[0].title_en
+
+    # "5V1" zener & "GR" LED color expansion
+    qz, catz = build_bom_search_query(BomLineInput(["D1"], 3, value="5V1", package="Diode_SMD:D_SOD-123"))
+    hz = idx.search(qz, expected_category=catz, strict_category=True)
+    assert hz and "zener 5 1v" in hz[0].title_en
+
+    ql, catl = build_bom_search_query(BomLineInput(["D7"], 1, value="GR", package="LED_SMD:LED_0805_2012Metric"))
+    assert ql == "LED green 0805" and catl == "led"
+    hl = idx.search(ql, expected_category=catl, strict_category=True)
+    assert hl and "led smd 0805 green" in hl[0].title_en
+
+    # Packaging/grade suffix fallback hits IR2111S & INA126U cleanly
+    q_ir, cat_ir = build_bom_search_query(BomLineInput(["IC1"], 1, mpn="IR2111STRPBF", value="IR2111STRPBF", package="Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"))
+    h_ir = idx.search(q_ir, expected_category=cat_ir)
+    assert h_ir and h_ir[0].title_en == "ir2111s"
+
+    q_ina, cat_ina = build_bom_search_query(BomLineInput(["U3"], 1, mpn="INA126UA", value="INA126UA", package="Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"))
+    h_ina = idx.search(q_ina, expected_category=cat_ina)
+    assert h_ina and h_ina[0].title_en == "ina126u"
+
+    # Unstocked specialized MPNs must return NO_HIT (never fall back to bare package tokens like TO-220 / SOIC!)
+    q_mos, _ = build_bom_search_query(BomLineInput(["Q1"], 1, mpn="IPP023N10N5", value="IPP023N10N5", package="Heizmoebel8:TO-220-3_Edge_HS1"))
+    assert idx.search(q_mos) == []
+    q_u1, _ = build_bom_search_query(BomLineInput(["U1"], 2, mpn="INA241A3IDR", value="INA241A3IDR", package="Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"))
+    assert idx.search(q_u1) == []

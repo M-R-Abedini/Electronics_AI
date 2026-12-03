@@ -286,6 +286,12 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
             default=0.0,
         )
 
+    domain_terms = [
+        (indexes[part_i], rings, t_pins, inc_center, w)
+        for part_i, rings, t_pins, inc_center, w in pb.domain_terms
+        if part_i not in owner or part_i in macros
+    ]
+
     return replace(
         pb, parts=parts, pins=pins, refs=[pb.refs[i] for i in retained],
         sub_rects=sub_rects, cavity_eligible=cavity_eligible,
@@ -294,7 +300,7 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
         polarity_terms=polarity_terms, chain_terms=chain_terms,
         matched_pairs=matched_pairs, front_zones=front_zones,
         front_blockers=front_blockers, via_gap_terms=via_gap_terms,
-        part_heights=part_heights,
+        part_heights=part_heights, domain_terms=domain_terms,
         clusters=[], repulsions=[],
     ), retained
 

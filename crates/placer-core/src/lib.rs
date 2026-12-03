@@ -19,7 +19,7 @@ use std::time::Instant;
 use pyo3::prelude::*;
 
 use geom::{Outline, Rect};
-use problem::{ChainTerm, MatchedPairTerm, Net, Part, Pin, PolarityTerm, Problem};
+use problem::{ChainTerm, DomainTerm, MatchedPairTerm, Net, Part, Pin, PolarityTerm, Problem};
 
 /// Half-perimeter wire length of each net, summed.
 ///
@@ -70,6 +70,7 @@ type MatchedPairRow = (usize, usize, Option<usize>, f64, f64);
 type FrontZoneRow = (usize, f64, f64, f64, f64, Vec<usize>, f64);
 type ViaGapRow = (usize, usize, usize, f64, f64, f64);
 type HeightZoneRow = (f64, f64, f64, f64, u8, f64);
+type DomainRow = (usize, Vec<Vec<(f64, f64)>>, Vec<usize>, bool, f64);
 
 /// A placement problem: parts (local courtyard box, side, fixed, rotatable, pose), pins, nets, outline.
 #[pyclass]
@@ -80,7 +81,7 @@ struct PlacementProblem {
 #[pymethods]
 impl PlacementProblem {
     #[new]
-    #[pyo3(signature = (parts, pins, nets, outers, holes, gap, w_hpwl, w_cross, affinities=None, sub_rects=None, cavity_eligible=None, clusters=None, repulsions=None, outline_locals=None, both_sides=None, side_obstacles=None, obstacle_locals=None, opp_locals=None, reg_groups=None, w_reg=0.0, reg_axis_exempt=None, polarity_terms=None, chain_terms=None, matched_pairs=None, front_zones=None, front_blockers=None, via_gap_terms=None, part_heights=None, height_zones=None))]
+    #[pyo3(signature = (parts, pins, nets, outers, holes, gap, w_hpwl, w_cross, affinities=None, sub_rects=None, cavity_eligible=None, clusters=None, repulsions=None, outline_locals=None, both_sides=None, side_obstacles=None, obstacle_locals=None, opp_locals=None, reg_groups=None, w_reg=0.0, reg_axis_exempt=None, polarity_terms=None, chain_terms=None, matched_pairs=None, front_zones=None, front_blockers=None, via_gap_terms=None, part_heights=None, height_zones=None, domain_terms=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         parts: Vec<PartRow>,
@@ -112,6 +113,7 @@ impl PlacementProblem {
         via_gap_terms: Option<Vec<ViaGapRow>>,
         part_heights: Option<Vec<f64>>,
         height_zones: Option<Vec<HeightZoneRow>>,
+        domain_terms: Option<Vec<DomainRow>>,
     ) -> PyResult<Self> {
         let n = parts.len();
         if let Some(bad) = pins.iter().find(|p| p.0 >= n) {
@@ -318,6 +320,19 @@ impl PlacementProblem {
                     .collect(),
             );
         }
+        if let Some(dts) = domain_terms {
+            inner.set_domain_terms(
+                dts.into_iter()
+                    .map(|(part, rings, target_pins, include_center, weight)| DomainTerm {
+                        part,
+                        rings,
+                        target_pins,
+                        include_center,
+                        weight,
+                    })
+                    .collect(),
+            );
+        }
         Ok(PlacementProblem { inner })
     }
 
@@ -348,6 +363,7 @@ impl PlacementProblem {
             ("matched_pairs".to_string(), self.inner.pair_cost()),
             ("fronts".to_string(), self.inner.front_cost()),
             ("via_gap".to_string(), self.inner.via_gap_cost()),
+            ("domain".to_string(), self.inner.domain_cost()),
             ("total".to_string(), self.inner.cost()),
         ])
     }

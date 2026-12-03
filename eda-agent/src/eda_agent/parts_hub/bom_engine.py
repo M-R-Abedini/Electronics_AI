@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -45,6 +46,160 @@ class BomLineInput:
     description: str = ""
     lcsc: str = ""
     iran_urls: list[str] = field(default_factory=list)
+
+
+_REFDES_PREFIX_RE = re.compile(r"^([A-Za-z]+)")
+_IMPERIAL_PKG_RE = re.compile(r"(?<![0-9])(0201|0402|0603|0805|1206|1210|2010|2512)(?![0-9])")
+_IC_PKG_RE = re.compile(
+    r"\b(SOIC-?\d+|SOP-?\d+|TSSOP-?\d+|SSOP-?\d+|MSOP-?\d+|QFN-?\d+|LQFP-?\d+|"
+    r"SOT-?23(?:-\d+)?|SOT-?223|SOT-?89|SOD-?123|SOD-?323|DIP-?\d+|"
+    r"TO-?220(?:-\d+)?|TO-?252|TO-?263(?:-\d+)?|D2PAK|DPAK|SMA|SMB|SMC)\b",
+    re.IGNORECASE,
+)
+_EURO_RES_RE = re.compile(r"^(\d+)[rR](\d+)$")
+_EURO_KMG_RES_RE = re.compile(r"^(\d+)([kKmM])(\d+)$")
+_EURO_CAP_RE = re.compile(r"^(\d+)([pPnNuU])(\d+)$")
+_EURO_VOLT_RE = re.compile(r"^(\d+)[vV](\d+)$")
+_BARE_RES_NUM_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([kKmM]?)\s*(?:ohm|ohms|Ω|r)?$", re.IGNORECASE)
+_CAP_VAL_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([pPnNuUmM])(?:f)?\b", re.IGNORECASE)
+
+
+def extract_normalized_package(footprint_or_pkg: str) -> str:
+    """Extract a clean normalized package code (e.g. ``0603``, ``1206``, ``SOIC-8``) from KiCad/Altium footprints."""
+    raw = (footprint_or_pkg or "").strip()
+    if not raw:
+        return ""
+    # Prefer imperial chip codes (avoid matching metric equivalents like 3216Metric after 1206)
+    m_imp = _IMPERIAL_PKG_RE.search(raw)
+    if m_imp:
+        return m_imp.group(1)
+    m_ic = _IC_PKG_RE.search(raw.replace("_", " "))
+    if m_ic:
+        return m_ic.group(1).upper()
+    return ""
+
+
+def infer_bom_category(item: BomLineInput) -> str | None:
+    """Infer component category from refdes prefix, footprint name, and value/description."""
+    fp_low = f"{item.package} {item.description}".lower()
+    val_low = (item.value or "").lower()
+    prefixes: set[str] = set()
+    for d in item.designators:
+        m = _REFDES_PREFIX_RE.match(d.strip())
+        if m:
+            prefixes.add(m.group(1).upper())
+
+    if "potentiometer" in fp_low or "trimpot" in fp_low or prefixes & {"RV", "POT", "VR"}:
+        return "potentiometer"
+    if "fuse" in fp_low or prefixes & {"F", "FU"}:
+        return "fuse"
+    if "led" in fp_low or "led" in val_low or prefixes & {"LED", "LD"}:
+        return "led"
+    if "resistor" in fp_low or prefixes & {"R", "RN"}:
+        return "resistor"
+    if "capacitor" in fp_low or prefixes & {"C", "CP"}:
+        return "capacitor"
+    if "inductor" in fp_low or "ferrite" in fp_low or prefixes & {"L", "FB"}:
+        return "inductor"
+    if "diode" in fp_low or "zener" in fp_low or "tvs" in fp_low or prefixes & {"D", "DZ", "TVS"}:
+        return "diode"
+    return None
+
+
+_LED_COLOR_MAP: dict[str, str] = {
+    "gr": "green",
+    "gn": "green",
+    "grn": "green",
+    "rd": "red",
+    "ye": "yellow",
+    "yl": "yellow",
+    "yel": "yellow",
+    "or": "orange",
+    "org": "orange",
+    "wh": "white",
+    "wht": "white",
+    "bl": "blue",
+    "blu": "blue",
+}
+
+
+def normalize_passive_value(raw_value: str, category: str | None) -> str:
+    """Normalize shorthand passive values (``4k7 -> 4.7kOhm``, ``100n -> 100nF``, ``5V1 -> zener 5.1V``)."""
+    val = (raw_value or "").strip()
+    if not val:
+        return ""
+    # Split off voltage/power/tolerance modifiers like "0.1uF/25V" or "10k 1%"
+    head = re.split(r"[\s/]+", val, maxsplit=1)[0].strip()
+    if category == "led":
+        low_head = head.lower()
+        return _LED_COLOR_MAP.get(low_head, val)
+    if category == "resistor" or category == "potentiometer":
+        if m := _EURO_KMG_RES_RE.match(head):
+            unit = "kOhm" if m.group(2).lower() == "k" else "MOhm"
+            return f"{m.group(1)}.{m.group(3)}{unit}"
+        if m := _EURO_RES_RE.match(head):
+            return f"{m.group(1)}.{m.group(2)}Ohm"
+        if m := _BARE_RES_NUM_RE.match(head):
+            num, mult = m.group(1), m.group(2).lower()
+            unit = "kOhm" if mult == "k" else ("MOhm" if mult == "m" else "Ohm")
+            return f"{num}{unit}"
+        return head
+    if category == "capacitor":
+        if m := _EURO_CAP_RE.match(head):
+            u = m.group(2).lower()
+            unit = "pF" if u == "p" else ("nF" if u == "n" else "uF")
+            return f"{m.group(1)}.{m.group(3)}{unit}"
+        if m := _CAP_VAL_RE.match(head):
+            num_s, u = m.group(1), m.group(2).lower()
+            if u == "u" and num_s in ("0.1", ".1", "0.10"):
+                return "100nF"
+            if u == "u" and num_s in ("0.01", ".01"):
+                return "10nF"
+            unit = "pF" if u == "p" else ("nF" if u == "n" else ("uF" if u == "u" else "mF"))
+            return f"{num_s}{unit}"
+        return head
+    if category == "diode":
+        if m := _EURO_VOLT_RE.match(head):
+            return f"zener {m.group(1)}.{m.group(2)}V"
+        return val
+    return val
+
+
+def build_bom_search_query(item: BomLineInput) -> tuple[str, str | None]:
+    """Build an enriched search query + expected category from a KiCad/Altium BOM row.
+
+    Prevents bare passive values (e.g. ``330`` on ``R1`` or ``0.1uF/25V`` on ``C4``) from
+    matching unrelated categories (capacitors / op-amps), while keeping active IC MPNs intact.
+    """
+    cat = infer_bom_category(item)
+    pkg = extract_normalized_package(item.package)
+    raw_val = (item.value or "").strip()
+    raw_mpn = (item.mpn or "").strip()
+
+    # If the BOM line has an explicit non-passive MPN (e.g. "IR2111STRPBF", "OPA197IDR"), prefer it
+    if cat is None:
+        base_q = raw_mpn or raw_val
+        parts = [p for p in (base_q, pkg) if p]
+        return " ".join(parts).strip(), None
+
+    # For diodes with a real semiconductor part number (e.g. "1N4148W", "US1M", "BAT54S"), keep MPN + diode hint
+    if cat == "diode" and raw_mpn and raw_mpn != raw_val:
+        return f"{raw_mpn} {pkg}".strip(), "diode"
+    if cat == "diode" and re.match(r"^(?:1n|ss|us|es|bat|bav|bas|bzx|smaj|smbj|mb|sk|sr|mbr)\w+", raw_val, re.IGNORECASE):
+        return f"{raw_val} {pkg}".strip(), "diode"
+
+    norm_val = normalize_passive_value(raw_val or raw_mpn, cat)
+    if cat == "led":
+        # Strip bare "LED" duplication
+        color = re.sub(r"\bled\b", "", norm_val, flags=re.IGNORECASE).strip()
+        parts = [p for p in ("LED", color, pkg) if p]
+        return " ".join(parts).strip(), "led"
+    if cat == "fuse":
+        parts = [p for p in ("fuse", norm_val, pkg) if p]
+        return " ".join(parts).strip(), "fuse"
+
+    parts = [p for p in (cat, norm_val, pkg) if p]
+    return " ".join(parts).strip(), cat
 
 
 @dataclass
@@ -284,11 +439,20 @@ class PartsHub:
         include_preorder: bool = False,
         store: str | None = None,
         limit: int = 20,
+        expected_category: str | None = None,
     ) -> dict[str, Any]:
         """Two-tier bilingual search: <5s FTS5 slug index + lazy live hydration filtered on local stock."""
         bq = parse_bilingual_query(query)
         slug_hits: list[IranSlugHit] = (
-            self.iran_index.search(query, store=store, limit=limit) if self.iran_index else []
+            self.iran_index.search(
+                query,
+                store=store,
+                limit=limit,
+                expected_category=expected_category,
+                strict_category=bool(expected_category),
+            )
+            if self.iran_index
+            else []
         )
 
         local_stock: list[dict[str, Any]] = []
@@ -385,7 +549,7 @@ class PartsHub:
 
         for item in normalized_items:
             req_qty = max(1, item.quantity * boards)
-            query_str = " ".join(p for p in (item.mpn, item.value, item.package) if p).strip()
+            query_str, expected_cat = build_bom_search_query(item)
             line_warnings: list[str] = []
 
             # 1. Resolve Iranian offers (injected resolver OR direct URLs OR Tier 1+2 index/hydrators)
@@ -395,7 +559,12 @@ class PartsHub:
             else:
                 urls_to_check = list(item.iran_urls)
                 if not urls_to_check and self.iran_index is not None and query_str:
-                    slug_hits = self.iran_index.search(query_str, limit=hydrate_limit_per_line)
+                    slug_hits = self.iran_index.search(
+                        query_str,
+                        limit=hydrate_limit_per_line,
+                        expected_category=expected_cat,
+                        strict_category=bool(expected_cat),
+                    )
                     urls_to_check = [h.url for h in slug_hits]
                 for u in urls_to_check[:hydrate_limit_per_line]:
                     iran_offers.extend(self.hydrate_iran_url(u))

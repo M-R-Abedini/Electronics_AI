@@ -334,6 +334,7 @@ class PlaceProblem:
     via_gap_terms: list[tuple[int, int, int, float, float, float]] = field(default_factory=list)
     part_heights: list[float] = field(default_factory=list)
     height_zones: list[tuple[float, float, float, float, int, float]] = field(default_factory=list)
+    domain_terms: list[tuple[int, list[list[tuple[float, float]]], list[int], bool, float]] = field(default_factory=list)
     local_block_links: int = 0
     sheet_cohesion_links: int = 0
 
@@ -934,15 +935,24 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
     dru_path = Path(src_path).with_suffix(".kicad_dru") if src_path else None
     nc_clearances = dru_mod.extract_netclass_clearances(dru_path, board)
     net_to_nc = {n.name: n.netclass for n in board.nets}
+    nc_by_name = {nc.name: float(nc.clearance or 0.0) for nc in board.netclasses}
+    default_nc_clr = max(nc_by_name.get("Default", 0.0), float(board.rules.get("min_clearance") or 0.0), 0.15)
     hv_inflations: dict[str, float] = {}
-    if nc_clearances:
-        for fp in board.footprints:
-            if fp.ref in fixed:
-                continue
-            fp_ncs = {net_to_nc[p.net] for p in fp.pads if p.net and p.net in net_to_nc}
-            hv_clr = max((nc_clearances.get((nc, nc), 0.0) for nc in fp_ncs), default=0.0)
-            if hv_clr >= 1.2:
-                hv_inflations[fp.ref] = min(1.15, max(0.5 * hv_clr, hv_clr - 0.45))
+    for fp in board.footprints:
+        if fp.ref in fixed:
+            continue
+        fp_ncs = {net_to_nc[p.net] for p in fp.pads if p.net and p.net in net_to_nc}
+        if not fp_ncs:
+            continue
+        dru_clr = max((nc_clearances.get((nc, nc), 0.0) for nc in fp_ncs), default=0.0) if nc_clearances else 0.0
+        nc_clr = max((nc_by_name.get(nc, 0.0) for nc in fp_ncs), default=0.0)
+        eff_clr = max(dru_clr, nc_clr)
+        if eff_clr >= 1.2:
+            hv_inflations[fp.ref] = min(1.15, max(0.5 * eff_clr, eff_clr - 0.45))
+        elif eff_clr > max(default_nc_clr + 0.05, 0.40):
+            # Mid-voltage netclasses (e.g. 48V=0.60mm, 100V=0.80mm): standard IPC courtyards
+            # provide ~0.25mm margin per side (~0.50mm pad-to-pad); add shortfall + safety margin.
+            hv_inflations[fp.ref] = min(0.85, max(0.0, eff_clr - 0.42))
     if hv_inflations:
         merged_inf = dict(inflations or {})
         for r, v in hv_inflations.items():
@@ -1428,10 +1438,71 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
     ]
     pb.w_reg = 2.2 if any(pb.reg_groups) else 0.0
     _inject_power_w_repulsions(board, pb, intent, ref_to_idx)
+    _populate_split_plane_domains(board, pb, part_pins, ref_to_idx)
     _populate_precision_terms(
         board, pb, intent, part_pins, ref_to_idx, pin_of, parts, include_auto=use_precision
     )
     return pb
+
+
+def _populate_split_plane_domains(
+    board: Board,
+    pb: PlaceProblem,
+    part_pins: dict[tuple[str, str], list[tuple[int, int]]],
+    ref_to_idx: dict[str, int],
+) -> None:
+    """Compile disjoint split ground-plane zones (e.g. AGND/DGND/PGND) into Rust ``domain_terms``."""
+    from . import domains
+
+    zones_by_net = domains.split_ground_plane_zones(board)
+    if len(zones_by_net) < 2:
+        return
+    direct, inferred, bridges = domains.classify_split_ground_parts(board, zones_by_net)
+    rings_by_net: dict[str, list[list[tuple[float, float]]]] = {}
+    for net, polys in zones_by_net.items():
+        rings: list[list[tuple[float, float]]] = []
+        for poly in polys:
+            coords = [(round(float(x), 4), round(float(y), 4)) for x, y in list(poly.exterior.coords)[:-1]]
+            if len(coords) >= 3:
+                rings.append(coords)
+        if rings:
+            rings_by_net[net] = rings
+    if len(rings_by_net) < 2:
+        return
+
+    all_pins_by_part: dict[int, list[int]] = {}
+    for pin_idx, (part_idx, _lx, _ly) in enumerate(pb.pins):
+        all_pins_by_part.setdefault(part_idx, []).append(pin_idx)
+
+    for fp in board.footprints:
+        idx = ref_to_idx.get(fp.ref)
+        if idx is None or pb.parts[idx][5]:
+            continue
+        if fp.ref in direct:
+            gnet = direct[fp.ref]
+            rings = rings_by_net.get(gnet)
+            if not rings:
+                continue
+            gnd_pins = [pidx for _pad_i, pidx in part_pins.get((fp.ref, gnet), ())]
+            # Keep small passives' pads completely inside their split plane; for larger ICs,
+            # require body center + all ground pads strictly inside the plane.
+            t_pins = all_pins_by_part.get(idx, []) if len(fp.pads) <= 4 else gnd_pins
+            pb.domain_terms.append((idx, rings, t_pins, True, 24.0))
+        elif fp.ref in inferred:
+            gnet = inferred[fp.ref]
+            rings = rings_by_net.get(gnet)
+            if not rings:
+                continue
+            t_pins = all_pins_by_part.get(idx, []) if len(fp.pads) <= 4 else []
+            pb.domain_terms.append((idx, rings, t_pins, True, 14.0))
+        elif fp.ref in bridges:
+            # Galvanic/net-tie bridges (e.g. NT1 AGND-DGND, NT2 DGND-PGND): pull each ground
+            # pad into its own split ground plane so SA seats and orients the bridge on the seam!
+            for gnet in sorted(bridges[fp.ref]):
+                rings = rings_by_net.get(gnet)
+                gnd_pins = [pidx for _pad_i, pidx in part_pins.get((fp.ref, gnet), ())]
+                if rings and gnd_pins:
+                    pb.domain_terms.append((idx, rings, gnd_pins, False, 20.0))
 
 
 def rust_problem(pb: PlaceProblem, *, w_hpwl: float = 1.0, w_cross: float = 2.0, gap: float = GAP_MM,
@@ -1497,6 +1568,8 @@ def rust_problem(pb: PlaceProblem, *, w_hpwl: float = 1.0, w_cross: float = 2.0,
     if pb.height_zones and any(h > 0.0 for h in pb.part_heights):
         kwargs["part_heights"] = pb.part_heights
         kwargs["height_zones"] = pb.height_zones
+    if pb.domain_terms:
+        kwargs["domain_terms"] = pb.domain_terms
     return PlacementProblem(*args, **kwargs)
 
 

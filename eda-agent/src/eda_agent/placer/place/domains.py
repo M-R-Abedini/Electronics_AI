@@ -24,9 +24,10 @@ from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union
 
 from ..eval import legality
-from ..ir import Board, Footprint, Outline
+from ..ir import Board, Footprint, Outline, is_ground_net, is_power_net
 
 MIN_REGION_AREA_MM2 = 40.0
+MIN_SPLIT_PLANE_AREA_MM2 = 25.0
 
 
 def _iter_polys(geom) -> list[Polygon]:
@@ -177,16 +178,181 @@ def make_domain_subboard(
     return sub, sub_intent
 
 
-def ref_regions(board: Board, fixed: set[str]) -> dict[str, Polygon] | None:
-    """Return ``{ref: region_polygon}`` for movable parts on a moat-split board, else ``None``."""
-    doms = decompose_isolated_domains(board, fixed)
-    if not doms:
+def split_ground_plane_zones(board: Board) -> dict[str, list[Polygon]]:
+    """Detect disjoint split ground-plane polygons (e.g. AGND/DGND/PGND) on a reference layer.
+
+    Returns ``{ground_net: [Polygon, ...]}`` when a single copper reference layer carries
+    ``>= 2`` distinct, physically separated ground-net copper pours (each covering ``< 85%``
+    of the board area and ``>= 25 mm^2``); otherwise returns ``{}``.
+    """
+    board_area = float(board.board_area_mm2 or 0.0)
+    if board_area <= 0.0:
+        bpoly = legality.board_polygon(board)
+        board_area = float(bpoly.area) if bpoly is not None and not bpoly.is_empty else 0.0
+    if board_area <= 0.0 or not board.zones:
+        return {}
+
+    lmap = legality.copper_layer_map(board)
+    per_layer: dict[str, dict[str, list[Polygon]]] = defaultdict(lambda: defaultdict(list))
+    for z in board.zones:
+        net = z.get("net")
+        if not net or not is_ground_net(net):
+            continue
+        outline = z.get("outline") or ()
+        if not outline:
+            continue
+        polys: list[Polygon] = []
+        for ring in outline:
+            if len(ring) >= 3:
+                p = Polygon(ring)
+                p = p if p.is_valid else p.buffer(0)
+                for sub in _iter_polys(p):
+                    if sub.area >= MIN_SPLIT_PLANE_AREA_MM2:
+                        polys.append(sub)
+        if not polys:
+            continue
+        for lname in z.get("layers") or ():
+            canon = lmap.get(lname, lname)
+            per_layer[canon][net].extend(polys)
+
+    best_score: tuple[int, float] = (-1, -1.0)
+    best_layer_zones: dict[str, list[Polygon]] = {}
+    for canon, by_net in sorted(per_layer.items()):
+        if len(by_net) < 2:
+            continue
+        merged_nets: dict[str, Polygon] = {}
+        net_polys: dict[str, list[Polygon]] = {}
+        for net, ps in by_net.items():
+            u = unary_union(ps)
+            subs = [s for s in _iter_polys(u) if s.area >= MIN_SPLIT_PLANE_AREA_MM2]
+            area = sum(s.area for s in subs)
+            if subs and area < 0.85 * board_area:
+                merged_nets[net] = u
+                net_polys[net] = subs
+        if len(merged_nets) < 2:
+            continue
+        # Verify distinct ground pours are physically separated rather than overlapping duplicates
+        nets_list = sorted(merged_nets)
+        disjoint_ok = True
+        for i in range(len(nets_list)):
+            for j in range(i + 1, len(nets_list)):
+                pa = merged_nets[nets_list[i]]
+                pb = merged_nets[nets_list[j]]
+                min_a = min(pa.area, pb.area)
+                if min_a > 0.0 and pa.intersection(pb).area >= 0.15 * min_a:
+                    disjoint_ok = False
+                    break
+            if not disjoint_ok:
+                break
+        if not disjoint_ok:
+            continue
+        is_internal = 1 if canon not in ("F.Cu", "B.Cu") else 0
+        total_area = sum(p.area for p in merged_nets.values())
+        score = (is_internal, total_area)
+        if score > best_score:
+            best_score = score
+            best_layer_zones = net_polys
+    return best_layer_zones
+
+
+def classify_split_ground_parts(
+    board: Board,
+    zones_by_net: dict[str, list[Polygon]],
+) -> tuple[dict[str, str], dict[str, str], dict[str, set[str]]]:
+    """Map footprints to split ground domains: ``(direct_single, inferred_signal_single, bridges)``.
+
+    - ``direct_single[ref]``: footprint has ground pins touching exactly ONE split ground net.
+    - ``bridges[ref]``: footprint directly spans ``>= 2`` split ground nets (e.g. NetTie, isolator).
+    - ``inferred_signal_single[ref]``: footprint has NO direct split-ground pin, yet all its
+      connected non-bridge signal neighbors belong to the SAME single split ground domain
+      (up to 2 hops), preventing analog/digital signal passives from crossing the plane split.
+    """
+    if len(zones_by_net) < 2:
+        return {}, {}, {}
+    gnd_set = set(zones_by_net)
+    direct: dict[str, str] = {}
+    bridges: dict[str, set[str]] = {}
+    for fp in board.footprints:
+        touched = {p.net for p in fp.pads if p.net in gnd_set}
+        if len(touched) == 1:
+            direct[fp.ref] = next(iter(touched))
+        elif len(touched) >= 2:
+            bridges[fp.ref] = touched
+
+    # Propagate single-domain membership to pure signal-only parts (e.g. feedback/filter R/C)
+    # whose non-power signal nets connect exclusively to parts in ONE split ground domain.
+    net_refs: dict[str, set[str]] = defaultdict(set)
+    for fp in board.footprints:
+        for p in fp.pads:
+            if p.net and not p.net.startswith("unconnected-(") and not is_power_net(p.net) and p.net not in gnd_set:
+                net_refs[p.net].add(fp.ref)
+
+    assigned = dict(direct)
+    inferred: dict[str, str] = {}
+    for _hop in range(2):
+        added: dict[str, str] = {}
+        for fp in board.footprints:
+            if fp.ref in assigned or fp.ref in bridges:
+                continue
+            sig_nets = {
+                p.net for p in fp.pads
+                if p.net and not p.net.startswith("unconnected-(")
+                and not is_power_net(p.net) and p.net not in gnd_set
+            }
+            if not sig_nets:
+                continue
+            neighbor_domains: set[str] = set()
+            touches_bridge = False
+            for sn in sig_nets:
+                for other_ref in net_refs.get(sn, ()):
+                    if other_ref == fp.ref:
+                        continue
+                    if other_ref in bridges:
+                        touches_bridge = True
+                        continue
+                    if other_ref in assigned:
+                        neighbor_domains.add(assigned[other_ref])
+            if len(neighbor_domains) == 1 and not touches_bridge:
+                added[fp.ref] = next(iter(neighbor_domains))
+        if not added:
+            break
+        assigned.update(added)
+        inferred.update(added)
+    return direct, inferred, bridges
+
+
+def split_plane_ref_regions(board: Board, fixed: set[str]) -> dict[str, Polygon] | None:
+    """Return ``{ref: split_ground_polygon}`` for single-domain movable parts currently inside their plane."""
+    zones_by_net = split_ground_plane_zones(board)
+    if len(zones_by_net) < 2:
         return None
+    direct, inferred, _bridges = classify_split_ground_parts(board, zones_by_net)
+    single = {**direct, **inferred}
+    if not single:
+        return None
+    unions = {net: unary_union(ps).buffer(0.25) for net, ps in zones_by_net.items()}
     out: dict[str, Polygon] = {}
-    for reg, refs in doms:
-        for ref in refs:
-            out[ref] = reg
-    return out
+    for fp in board.footprints:
+        if fp.ref in fixed or fp.ref not in single:
+            continue
+        reg = unions[single[fp.ref]]
+        # Only lock parts that are already seated in their split plane so post-SA refinement
+        # cannot drag them across the plane split (while never blocking recovery if already outside).
+        if reg.covers(Point(fp.x, fp.y)) and all(reg.covers(Point(wx, wy)) for _p, (wx, wy) in fp.pads_world()):
+            out[fp.ref] = reg
+    return out or None
+
+
+def ref_regions(board: Board, fixed: set[str]) -> dict[str, Polygon] | None:
+    """Return ``{ref: region_polygon}`` for movable parts on a moat-split or split-ground board, else ``None``."""
+    doms = decompose_isolated_domains(board, fixed)
+    if doms:
+        out: dict[str, Polygon] = {}
+        for reg, refs in doms:
+            for ref in refs:
+                out[ref] = reg
+        return out
+    return split_plane_ref_regions(board, fixed)
 
 
 def footprints_in_domains(fps: Iterable[Footprint], regions: dict[str, Polygon] | None) -> bool:
@@ -211,11 +377,22 @@ def make_clearance_guard(board: Board) -> Callable[[Board, Iterable[Footprint]],
 
     src_path = (board.source or {}).get("path")
     dru_path = Path(src_path).with_suffix(".kicad_dru") if src_path else None
-    nc_clearances = dru_mod.extract_netclass_clearances(dru_path, board)
-    if not nc_clearances:
+    nc_clearances = dict(dru_mod.extract_netclass_clearances(dru_path, board) or {})
+    nc_by_name = {nc.name: float(nc.clearance or 0.0) for nc in board.netclasses}
+    default_clr = max(nc_by_name.get("Default", 0.0), float(board.rules.get("min_clearance") or 0.0), 0.15)
+    elevated_ncs = {name: clr for name, clr in nc_by_name.items() if clr > max(default_clr + 0.05, 0.40)}
+    if not nc_clearances and not elevated_ncs:
         return None
     net_to_nc = {n.name: n.netclass for n in board.nets}
-    guarded_ncs = {nc for pair in nc_clearances for nc in pair}
+    guarded_ncs = {nc for pair in nc_clearances for nc in pair} | set(elevated_ncs)
+
+    def _pair_req(nca: str, ncb: str) -> float:
+        key = (nca, ncb) if nca <= ncb else (ncb, nca)
+        return max(
+            nc_clearances.get(key, 0.0),
+            elevated_ncs.get(nca, 0.0),
+            elevated_ncs.get(ncb, 0.0),
+        )
 
     def _pad_radius(pad) -> float:
         return 0.5 * max(float(pad.size[0]), float(pad.size[1]))
@@ -224,9 +401,9 @@ def make_clearance_guard(board: Board) -> Callable[[Board, Iterable[Footprint]],
         moved_list = list(moved_fps)
         for fp in moved_list:
             fp_pads = [
-                (pad, pt, net_to_nc.get(pad.net, ""), _pad_radius(pad))
+                (pad, pt, net_to_nc.get(pad.net, "Default"), _pad_radius(pad))
                 for pad, pt in fp.pads_world()
-                if pad.net and net_to_nc.get(pad.net, "") in guarded_ncs
+                if pad.net
             ]
             if not fp_pads:
                 continue
@@ -239,11 +416,10 @@ def make_clearance_guard(board: Board) -> Callable[[Board, Iterable[Footprint]],
                     for pad_b, (bx, by) in other.pads_world():
                         if not pad_b.net or pad_b.net == pad_a.net:
                             continue
-                        ncb = net_to_nc.get(pad_b.net, "")
-                        if not ncb:
+                        ncb = net_to_nc.get(pad_b.net, "Default")
+                        if nca not in guarded_ncs and ncb not in guarded_ncs:
                             continue
-                        key = (nca, ncb) if nca <= ncb else (ncb, nca)
-                        req = nc_clearances.get(key, 0.0)
+                        req = _pair_req(nca, ncb)
                         if req <= 0.0:
                             continue
                         rb = _pad_radius(pad_b)

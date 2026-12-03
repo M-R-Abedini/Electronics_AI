@@ -7,7 +7,7 @@
 //! local bounding boxes, which contain the real polygons, so a state legal here
 //! is legal for the exact Python check too.
 
-use crate::geom::{Outline, Rect, placed_rect, rot90, segments_cross};
+use crate::geom::{Outline, Rect, dist_outside_rings, placed_rect, rot90, segments_cross};
 
 #[derive(Clone, Debug)]
 pub struct Part {
@@ -384,6 +384,21 @@ pub struct ViaGapTerm {
     pub cached_cost: f64,
 }
 
+/// Polygonal split-plane reference-domain keep-in term (e.g. AGND / DGND / PGND on In1.Cu).
+///
+/// Penalizes Euclidean distance outside the union of `rings` for the part center (when
+/// `include_center` is true) and/or specific domain pins (`target_pins`), smoothly keeping
+/// single-domain parts inside their ground polygon and straddling multi-ground bridges
+/// (net ties, optocouplers) cleanly across the exact seam with the right orientation.
+#[derive(Clone, Debug)]
+pub struct DomainTerm {
+    pub part: usize,
+    pub rings: Vec<Vec<(f64, f64)>>,
+    pub target_pins: Vec<usize>,
+    pub include_center: bool,
+    pub weight: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Problem {
     pub parts: Vec<Part>,
@@ -422,6 +437,9 @@ pub struct Problem {
     pub via_gap_terms: Vec<ViaGapTerm>,
     part_via_gap: Vec<Option<usize>>,
     via_gap_cost: f64,
+    pub domain_terms: Vec<DomainTerm>,
+    part_domains: Vec<Vec<usize>>,
+    domain_cost: f64,
     pub side_obstacles: [Vec<Rect>; 2],
     pub opp_side_obstacles: [Vec<Rect>; 2],
     pub part_heights: Vec<f64>,
@@ -548,6 +566,9 @@ impl Problem {
             via_gap_terms: Vec::new(),
             part_via_gap: vec![None; n_parts],
             via_gap_cost: 0.0,
+            domain_terms: Vec::new(),
+            part_domains: vec![Vec::new(); n_parts],
+            domain_cost: 0.0,
             side_obstacles: [Vec::new(), Vec::new()],
             opp_side_obstacles: [Vec::new(), Vec::new()],
             part_heights: vec![0.0; n_parts],
@@ -691,6 +712,7 @@ impl Problem {
         self.pair_cost = self.recompute_matched_pairs();
         self.recompute_fronts();
         self.recompute_via_gaps();
+        self.domain_cost = self.recompute_domains();
     }
 
     pub fn set_clusters(&mut self, clusters: Vec<Vec<usize>>) {
@@ -1302,6 +1324,77 @@ impl Problem {
         self.via_gap_cost
     }
 
+    pub fn set_domain_terms(&mut self, terms: Vec<DomainTerm>) {
+        let n = self.parts.len();
+        self.part_domains = vec![Vec::new(); n];
+        let mut valid = Vec::with_capacity(terms.len());
+        for t in terms {
+            if t.part >= n
+                || t.rings.is_empty()
+                || t.rings.iter().all(|r| r.len() < 3)
+                || !t.weight.is_finite()
+                || t.weight <= 0.0
+                || (!t.include_center && t.target_pins.is_empty())
+            {
+                continue;
+            }
+            let clean_pins: Vec<usize> = t
+                .target_pins
+                .into_iter()
+                .filter(|&pi| pi < self.pins.len() && self.pins[pi].part == t.part)
+                .collect();
+            if !t.include_center && clean_pins.is_empty() {
+                continue;
+            }
+            let did = valid.len();
+            self.part_domains[t.part].push(did);
+            valid.push(DomainTerm {
+                part: t.part,
+                rings: t.rings,
+                target_pins: clean_pins,
+                include_center: t.include_center,
+                weight: t.weight,
+            });
+        }
+        self.domain_terms = valid;
+        self.domain_cost = self.recompute_domains();
+    }
+
+    #[inline]
+    fn domain_term_cost(&self, did: usize) -> f64 {
+        let t = &self.domain_terms[did];
+        let mut dist = 0.0;
+        if t.include_center {
+            let (cx, cy) = self.part_center(t.part);
+            dist += dist_outside_rings(cx, cy, &t.rings);
+        }
+        if !t.target_pins.is_empty() {
+            let mut max_pin_d = 0.0_f64;
+            let mut sum_pin_d = 0.0_f64;
+            for &pi in &t.target_pins {
+                let (px, py) = self.pin_xy(pi);
+                let d = dist_outside_rings(px, py, &t.rings);
+                if d > max_pin_d {
+                    max_pin_d = d;
+                }
+                sum_pin_d += d;
+            }
+            let avg_pin_d = sum_pin_d / (t.target_pins.len() as f64);
+            dist += max_pin_d + 0.5 * avg_pin_d;
+        }
+        if dist > 0.0 { t.weight * dist } else { 0.0 }
+    }
+
+    fn recompute_domains(&self) -> f64 {
+        (0..self.domain_terms.len())
+            .map(|did| self.domain_term_cost(did))
+            .sum()
+    }
+
+    pub fn domain_cost(&self) -> f64 {
+        self.domain_cost
+    }
+
     pub fn set_repulsions(&mut self, repulsions: Vec<(usize, usize, f64, f64)>) {
         self.part_repulsions = vec![Vec::new(); self.parts.len()];
         for (ri, &(a, b, _, _)) in repulsions.iter().enumerate() {
@@ -1502,6 +1595,7 @@ impl Problem {
             + self.pair_cost
             + self.front_cost
             + self.via_gap_cost
+            + self.domain_cost
     }
 
     // ------------------------------------------------------------- legality
@@ -1842,6 +1936,11 @@ impl Problem {
         } else {
             self.part_matched_pairs[i].iter().map(|&pid| self.matched_pair_term_cost(pid)).sum()
         };
+        let domain_before: f64 = if self.part_domains[i].is_empty() {
+            0.0
+        } else {
+            self.part_domains[i].iter().map(|&did| self.domain_term_cost(did)).sum()
+        };
         let old_body = placed_rect(&self.parts[i].local, old.0, old.1, old.2);
         let new_body = placed_rect(&self.parts[i].local, x, y, r);
         let old_opp = self.parts[i].opp_local.map(|o| placed_rect(&o, old.0, old.1, old.2));
@@ -1934,6 +2033,14 @@ impl Problem {
             self.pair_cost += d;
             d
         };
+        let domain_delta = if self.part_domains[i].is_empty() {
+            0.0
+        } else {
+            let domain_after: f64 = self.part_domains[i].iter().map(|&did| self.domain_term_cost(did)).sum();
+            let d = domain_after - domain_before;
+            self.domain_cost += d;
+            d
+        };
         if let Some(gid) = self.ic_front_group[i] {
             self.refresh_ic_front_group_rects(gid);
         }
@@ -2010,6 +2117,7 @@ impl Problem {
             vg_delta,
             vg_old,
             old_vg_probe,
+            domain_delta,
         }
     }
 
@@ -2031,6 +2139,7 @@ impl Problem {
         self.polarity_cost -= u.polarity_delta;
         self.chain_cost -= u.chain_delta;
         self.pair_cost -= u.pair_delta;
+        self.domain_cost -= u.domain_delta;
         if let Some(gid) = self.ic_front_group[i] {
             self.refresh_ic_front_group_rects(gid);
         }
@@ -2103,6 +2212,7 @@ pub struct Undo {
     vg_delta: f64,
     vg_old: Vec<(usize, f64)>,
     old_vg_probe: Option<(usize, Rect)>,
+    domain_delta: f64,
 }
 
 #[inline]
@@ -2549,5 +2659,73 @@ mod tests {
         assert!(!p.can_place_at(0, 5.0, 5.0, 0, None), "8mm tall part must be blocked in 2mm ceiling zone");
         assert!(p.can_place_at(0, 15.0, 15.0, 0, None), "8mm tall part allowed outside ceiling zone");
         assert!(p.can_place_at(1, 5.0, 5.0, 0, Some(0)), "0.5mm short part allowed inside 2mm ceiling zone");
+    }
+
+    #[test]
+    fn domain_terms_nonconvex_incremental_matches_full_and_undo() {
+        // L-shaped DGND polygon covering left column (0..5, 0..20) + top bar (0..15, 0..8)
+        let l_ring = vec![
+            (0.0, 0.0),
+            (15.0, 0.0),
+            (15.0, 8.0),
+            (5.0, 8.0),
+            (5.0, 20.0),
+            (0.0, 20.0),
+        ];
+        // AGND pocket inside the L-notch (6..15, 9..20)
+        let a_ring = vec![(6.0, 9.0), (15.0, 9.0), (15.0, 20.0), (6.0, 20.0)];
+        let parts = vec![
+            part(10.0, 14.0), // part 0: DGND part misplaced into AGND notch
+            part(5.5, 14.0),  // part 1: NetTie bridging DGND (pin 0 at lx=-0.5) & AGND (pin 1 at lx=+0.5)
+        ];
+        let pins = vec![
+            Pin { part: 0, lx: 0.0, ly: 0.0 },
+            Pin { part: 1, lx: -0.6, ly: 0.0 },
+            Pin { part: 1, lx: 0.6, ly: 0.0 },
+        ];
+        let mut p = Problem::new(parts, pins, vec![], square(), 0.02, 1.0, 2.0);
+        p.set_domain_terms(vec![
+            DomainTerm {
+                part: 0,
+                rings: vec![l_ring.clone()],
+                target_pins: vec![0],
+                include_center: true,
+                weight: 20.0,
+            },
+            DomainTerm {
+                part: 1,
+                rings: vec![l_ring],
+                target_pins: vec![1],
+                include_center: false,
+                weight: 15.0,
+            },
+            DomainTerm {
+                part: 1,
+                rings: vec![a_ring],
+                target_pins: vec![2],
+                include_center: false,
+                weight: 15.0,
+            },
+        ]);
+        // Part 0 is inside AGND notch -> non-zero penalty; part 1 straddles x=5.5 -> pin1 at 4.9 in L, pin2 at 6.1 in A -> 0!
+        assert!(p.domain_cost() > 100.0);
+        let snap0 = p.domain_cost();
+        // Flipping NetTie 180 deg swaps its pins to the wrong planes -> penalty rises!
+        let u_flip = p.apply_pose(1, 5.5, 14.0, 2);
+        assert!(p.domain_cost() > snap0 + 10.0);
+        let mut full = p.clone();
+        full.rebuild();
+        assert!((p.domain_cost() - full.domain_cost()).abs() < 1e-9);
+        p.undo(u_flip);
+        assert!((p.domain_cost() - snap0).abs() < 1e-9);
+
+        // Moving part 0 into L-shaped DGND top bar (10, 4) drops domain_cost to 0!
+        let u_fix = p.apply_pose(0, 10.0, 4.0, 0);
+        assert!(p.domain_cost() < 1e-9);
+        let mut full2 = p.clone();
+        full2.rebuild();
+        assert!((p.cost() - full2.cost()).abs() < 1e-9);
+        p.undo(u_fix);
+        assert!((p.domain_cost() - snap0).abs() < 1e-9);
     }
 }

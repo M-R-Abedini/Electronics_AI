@@ -80,6 +80,20 @@ class Analytical:
         self.chain_terms = list(getattr(pb, "chain_terms", ()) or ())
         self.matched_pairs = list(getattr(pb, "matched_pairs", ()) or ())
         self.repulsions = list(getattr(pb, "repulsions", ()) or ())
+        self.domain_polys: list[tuple[int, object, float]] = []
+        raw_domains = getattr(pb, "domain_terms", ()) or ()
+        if raw_domains:
+            from shapely.geometry import Polygon
+            from shapely.ops import unary_union
+
+            for p_idx, rings, _tpins, inc_center, weight in raw_domains:
+                if not inc_center or weight <= 0.0 or p_idx < 0 or p_idx >= self.n:
+                    continue
+                polys = [Polygon(r).buffer(0) for r in rings if len(r) >= 3]
+                if polys:
+                    u = unary_union(polys)
+                    if not u.is_empty:
+                        self.domain_polys.append((p_idx, u, float(weight)))
         # Precompute part local box centers for differentiable chain/pair/repulsion forces
         self.box_cx = 0.5 * (self.box[:, 0] + self.box[:, 2])
         self.box_cy = 0.5 * (self.box[:, 1] + self.box[:, 3])
@@ -206,8 +220,8 @@ class Analytical:
         return wx + wy + local + topo, grad_x, grad_y
 
     def _topology_forces(self, grad_x: np.ndarray, grad_y: np.ndarray) -> float:
-        """Differentiable S3 forces for chains, matched_pairs, and thermal/HV repulsions (Phase 1A)."""
-        if not self.chain_terms and not self.matched_pairs and not self.repulsions:
+        """Differentiable S3 forces for chains, matched_pairs, thermal/HV repulsions, and split-plane domains."""
+        if not self.chain_terms and not self.matched_pairs and not self.repulsions and not self.domain_polys:
             return 0.0
         cost = 0.0
         dcx, dcy = _rot(self.box_cx, self.box_cy, self.r)
@@ -304,6 +318,28 @@ class Analytical:
                 grad_y[ia] += fy
                 grad_x[ib] -= fx
                 grad_y[ib] -= fy
+
+        # 4. Split ground-plane domain pull: smoothly guide single-domain parts into their plane polygon
+        if self.domain_polys:
+            from shapely.geometry import Point
+            from shapely.ops import nearest_points
+
+            for p_idx, poly, weight in self.domain_polys:
+                if self.fixed[p_idx]:
+                    continue
+                px, py = float(cx[p_idx]), float(cy[p_idx])
+                pt = Point(px, py)
+                if poly.covers(pt):
+                    continue
+                _, near = nearest_points(pt, poly)
+                ex = px - float(near.x)
+                ey = py - float(near.y)
+                d = math.hypot(ex, ey)
+                if d > 1e-6:
+                    k_dom = min(weight, 12.0) * 0.65
+                    cost += k_dom * d
+                    grad_x[p_idx] += k_dom * ex / d
+                    grad_y[p_idx] += k_dom * ey / d
 
         return cost
 

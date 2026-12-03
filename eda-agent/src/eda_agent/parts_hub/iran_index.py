@@ -38,7 +38,157 @@ _LION_PRODUCT_RE = re.compile(r"/products?/(\d+)-(.+)$", re.IGNORECASE)
 _JAVAN_PRODUCT_RE = re.compile(r"/shop/product/(\d+)/([^/]+)/([^/]+)(?:/(.+))?$", re.IGNORECASE)
 _SEP_RE = re.compile(r"[-_/]+")
 _NON_ALNUM_COMPACT_RE = re.compile(r"[^a-z0-9]+")
-_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9\u0600-\u06FF]+")
+_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9\u0600-\u06FF]+(?:\.[0-9]+)?[A-Za-z]*")
+_DECIMAL_UNIT_RE = re.compile(
+    r"^(\d+)\.(\d+)(kohm|mohm|ohm|uf|nf|pf|uh|mh|nh|v|a|w|k|m|r)$",
+    re.IGNORECASE,
+)
+_PACKAGING_SUFFIX_RE = re.compile(
+    r"(trpbf|pbf|nopb|dgkr|dbvr|idbvr|dr|tr|g4|e3)$",
+    re.IGNORECASE,
+)
+_PACKAGE_ONLY_OR_SKIP = frozenset({
+    "0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512",
+    "soic", "sop", "tssop", "ssop", "msop", "qfn", "qfp", "lqfp", "tqfp",
+    "sot", "sod", "dip", "to", "sma", "smb", "smc", "d2pak", "dpak",
+    "soic8", "soic16", "sot23", "sod123", "sod323", "to220", "to252", "to263",
+    "8", "16", "23", "123", "220", "252", "263", "3", "4", "5", "6",
+})
+
+# English + Persian category discriminators so a resistor query never ranks a capacitor/op-amp.
+_CATEGORY_MARKERS: dict[str, dict[str, tuple[str, ...]]] = {
+    "resistor": {
+        "positive": ("resistor", "مقاومت", "ohm", "ohms", "اهم", "rc0402", "rc0603", "rc0805", "rc1206", "cr0603", "cr0805", "cr1206"),
+        "negative": ("capacitor", "خازن", "inductor", "سلف", "diode", "دیود", "zener", "زنر", "mosfet", "ماسفت", "opamp", "اپ امپ", "transistor", "ترانزیستور", "led", "ال ای دی", "connector", "کانکتور", "fuse", "فیوز", "regulator", "رگولاتور", "microcontroller", "میکروکنترلر"),
+        "fts_or": '("resistor" OR "مقاومت")',
+    },
+    "capacitor": {
+        "positive": ("capacitor", "خازن", "mlcc", "electrolytic", "tantalum", "ceramic", "polyester", "فاراد", "nf", "uf", "pf"),
+        "negative": ("resistor", "مقاومت", "inductor", "سلف", "diode", "دیود", "mosfet", "ماسفت", "opamp", "transistor", "ترانزیستور", "led", "connector", "کانکتور", "fuse", "فیوز"),
+        "fts_or": '("capacitor" OR "خازن")',
+    },
+    "inductor": {
+        "positive": ("inductor", "سلف", "choke", "چوک", "ferrite", "فریت", "bead", "هانری", "هنری", "uh", "mh"),
+        "negative": ("resistor", "مقاومت", "capacitor", "خازن", "diode", "دیود", "mosfet", "opamp", "led"),
+        "fts_or": '("inductor" OR "سلف" OR "choke" OR "ferrite")',
+    },
+    "led": {
+        "positive": ("led", "ال ای دی", "light emitting", "دیود نورانی"),
+        "negative": ("resistor", "مقاومت", "capacitor", "خازن", "inductor", "سلف", "mosfet", "ماسفت", "opamp", "regulator"),
+        "fts_or": '("led" OR "ال ای دی")',
+    },
+    "diode": {
+        "positive": ("diode", "دیود", "zener", "زنر", "schottky", "شاتکی", "tvs", "rectifier", "یکسو", "1n4", "bav", "bat", "bzx", "smaj", "smbj", "ss14", "ss34", "us1"),
+        "negative": ("resistor", "مقاومت", "capacitor", "خازن", "inductor", "سلف", "opamp", "connector", "کانکتور", "fuse", "فیوز"),
+        "fts_or": '("diode" OR "دیود" OR "zener" OR "زنر" OR "schottky" OR "tvs")',
+    },
+    "potentiometer": {
+        "positive": ("potentiometer", "پتانسیومتر", "trimmer", "trimpot", "مولتی ترن", "ترایمر", "ولوم"),
+        "negative": ("capacitor", "خازن", "diode", "دیود", "mosfet", "led", "connector", "fuse"),
+        "fts_or": '("potentiometer" OR "پتانسیومتر" OR "trimmer" OR "trimpot")',
+    },
+    "fuse": {
+        "positive": ("fuse", "فیوز", "holder", "جا فیوز", "جافیوز", "ptc", "polyfuse"),
+        "negative": ("resistor", "مقاومت", "capacitor", "خازن", "diode", "mosfet", "opamp", "led"),
+        "fts_or": '("fuse" OR "فیوز")',
+    },
+}
+
+
+def _infer_query_category(english_query: str, original_query: str = "") -> str | None:
+    low = f" {english_query} {original_query} ".lower()
+    if any(k in low for k in ("potentiometer", "trimpot", "trimmer", "پتانسیومتر")):
+        return "potentiometer"
+    if any(k in low for k in (" fuse", "فیوز")):
+        return "fuse"
+    if re.search(r"\bled\b|ال ای دی", low):
+        return "led"
+    if any(k in low for k in ("zener", "schottky", "diode", "tvs", "دیود", "زنر", "شاتکی")):
+        return "diode"
+    if any(k in low for k in ("resistor", "مقاومت")):
+        return "resistor"
+    if any(k in low for k in ("capacitor", "خازن")):
+        return "capacitor"
+    if any(k in low for k in ("inductor", "choke", "ferrite", "سلف", "چوک")):
+        return "inductor"
+    return None
+
+
+def _slug_matches_marker(hay_lower: str, marker: str) -> bool:
+    if len(marker) <= 3 and marker.isascii():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(marker)}(?![a-z0-9])", hay_lower))
+    return marker in hay_lower
+
+
+def _category_adjustment(category: str | None, title_en: str, title_fa: str, *, strict: bool) -> tuple[float, bool]:
+    """Return ``(score_delta, keep)`` evaluating category consistency of a slug hit."""
+    if not category or category not in _CATEGORY_MARKERS:
+        return 0.0, True
+    spec = _CATEGORY_MARKERS[category]
+    hay = f" {title_en} {title_fa} ".lower()
+    pos = any(_slug_matches_marker(hay, m) for m in spec["positive"])
+    neg = any(_slug_matches_marker(hay, m) for m in spec["negative"])
+    if neg and not pos:
+        return (-55.0, not strict)
+    if pos:
+        delta = 18.0
+        # Penalize multi-element resistor arrays when searching for a discrete resistor
+        if category == "resistor" and ("array" in hay or "network" in hay or "اری" in hay or "شبکه" in hay):
+            delta -= 14.0
+        return delta, True
+    # Neither explicitly positive nor conflicting: keep with mild penalty if strict passive category
+    return (-12.0 if strict else 0.0), True
+
+
+def _expand_fts_token(tok: str) -> str:
+    """Expand electronics value/unit tokens to match Lion & Javan slug tokenizations."""
+    low = tok.lower()
+    m_dec = _DECIMAL_UNIT_RE.match(low)
+    if m_dec:
+        whole, frac, unit = m_dec.group(1), m_dec.group(2), m_dec.group(3)
+        variants: list[str] = [_escape_fts_token(tok)]
+        if unit in ("kohm", "mohm", "ohm"):
+            short_u = "" if unit == "ohm" else unit[0]
+            # Match e.g. "4.7kohm"*, "4.7k"*, "4k7"*, AND URL-split ("4" "7kohm"*) / ("4" "7k"*)
+            variants.append(f'("{whole}" "{frac}{unit}"*)')
+            if short_u:
+                variants.append(_escape_fts_token(f"{whole}.{frac}{short_u}"))
+                variants.append(_escape_fts_token(f"{whole}{short_u}{frac}"))
+                variants.append(f'("{whole}" "{frac}{short_u}"*)')
+            else:
+                variants.append(_escape_fts_token(f"{whole}r{frac}"))
+                variants.append(f'("{whole}" "{frac}ohm"*)')
+        elif unit == "uf" and whole == "0" and frac == "1":
+            variants.extend([_escape_fts_token("100nf"), f'("{whole}" "{frac}uf"*)'])
+        elif unit == "uf" and whole == "0" and frac == "01":
+            variants.extend([_escape_fts_token("10nf"), f'("{whole}" "{frac}uf"*)'])
+        elif unit == "v":
+            variants.append(_escape_fts_token(f"{whole}v{frac}"))
+            variants.append(f'("{whole}" "{frac}v"*)')
+        else:
+            variants.append(f'("{whole}" "{frac}{unit}"*)')
+        dedup = list(dict.fromkeys(v for v in variants if v))
+        return f"({' OR '.join(dedup)})"
+    if low.endswith("ohm") and len(low) > 3:
+        short = tok[:-3]
+        if short.isdigit():
+            # e.g. "330ohm" -> match "330ohm"*, "330r", OR ("330" "اهم")
+            return f'({_escape_fts_token(tok)} OR {_escape_fts_token(short + "r")} OR ("{short}" "اهم"))'
+        return f'({_escape_fts_token(tok)} OR {_escape_fts_token(short)})'
+    if low in ("smd", "smt"):
+        return '("smd" OR "smt")'
+    return _escape_fts_token(tok)
+
+
+def _safe_mpn_base(compact: str) -> str | None:
+    """Strip ONLY trailing packaging/RoHS suffixes (never voltage/grade identifiers)."""
+    stripped = _PACKAGING_SUFFIX_RE.sub("", compact)
+    if stripped != compact and len(stripped) >= 5:
+        return stripped
+    # TI/Analog SOIC grade suffix like INA126UA -> INA126U (preserve >=6 chars so voltage/family stays intact)
+    if len(compact) >= 7 and compact.endswith("ua") and compact[-3].isdigit():
+        return compact[:-1]
+    return None
 
 Fetcher = Callable[[str], str]
 
@@ -394,12 +544,16 @@ class IranSlugIndex:
         *,
         store: str | None = None,
         limit: int = 20,
+        expected_category: str | None = None,
+        strict_category: bool = False,
     ) -> list[IranSlugHit]:
         """Search indexed Iranian slugs using bilingual query normalization + MPN exact boost."""
         if not self.db_path.is_file() or not (query or "").strip():
             return []
 
         bq = parse_bilingual_query(query)
+        eff_cat = expected_category or _infer_query_category(bq.english_query, query)
+        strict_cat = bool(strict_category or (expected_category is not None))
         conn = self._connect(readonly=True)
         try:
             hits_by_url: dict[str, IranSlugHit] = {}
@@ -409,59 +563,75 @@ class IranSlugIndex:
                 comp = _compact_alnum(cand)
                 if len(comp) < 3:
                     continue
-                sql = (
-                    "SELECT store, product_id, url, manufacturer, title_en, title_fa, mpn_compact "
-                    "FROM iran_slugs WHERE mpn_compact LIKE ?"
-                )
-                params: list[Any] = [f"{comp}%"]
-                if store:
-                    sql += " AND store = ?"
-                    params.append(store)
-                sql += " LIMIT ?"
-                params.append(limit * 2)
-                for row in conn.execute(sql, params):
-                    exact = row["mpn_compact"] == comp
-                    sc = 100.0 if exact else 85.0
-                    # Bonus if package or value hint also appears in title
-                    low_title = f"{row['title_en']} {row['title_fa']}".lower()
-                    if bq.package_hint and bq.package_hint.lower().replace("-", "") in _compact_alnum(low_title):
-                        sc += 10.0
-                    prev = hits_by_url.get(row["url"])
-                    if prev is None or sc > prev.score:
-                        hits_by_url[row["url"]] = IranSlugHit(
-                            store=row["store"],
-                            product_id=row["product_id"],
-                            url=row["url"],
-                            manufacturer=row["manufacturer"],
-                            title_en=row["title_en"],
-                            title_fa=row["title_fa"],
-                            score=round(sc, 3),
-                            matched_by="mpn_exact" if exact else "mpn_prefix",
+                lookup_terms: list[tuple[str, float, str]] = [(comp, 100.0, "mpn_prefix")]
+                base = _safe_mpn_base(comp)
+                if base:
+                    lookup_terms.append((base, 74.0, "mpn_base_family"))
+                for term_comp, base_sc, match_kind in lookup_terms:
+                    sql = (
+                        "SELECT store, product_id, url, manufacturer, title_en, title_fa, mpn_compact "
+                        "FROM iran_slugs WHERE mpn_compact LIKE ?"
+                    )
+                    params: list[Any] = [f"{term_comp}%"]
+                    if store:
+                        sql += " AND store = ?"
+                        params.append(store)
+                    sql += " LIMIT ?"
+                    params.append(limit * 2)
+                    for row in conn.execute(sql, params):
+                        cat_delta, keep = _category_adjustment(
+                            eff_cat, row["title_en"], row["title_fa"], strict=strict_cat
                         )
+                        if not keep:
+                            continue
+                        exact = row["mpn_compact"] == comp
+                        sc = 100.0 if exact else (85.0 if match_kind == "mpn_prefix" else base_sc)
+                        sc += cat_delta
+                        low_title = f"{row['title_en']} {row['title_fa']}".lower()
+                        if bq.package_hint and bq.package_hint.lower().replace("-", "") in _compact_alnum(low_title):
+                            sc += 10.0
+                        prev = hits_by_url.get(row["url"])
+                        if prev is None or sc > prev.score:
+                            hits_by_url[row["url"]] = IranSlugHit(
+                                store=row["store"],
+                                product_id=row["product_id"],
+                                url=row["url"],
+                                manufacturer=row["manufacturer"],
+                                title_en=row["title_en"],
+                                title_fa=row["title_fa"],
+                                score=round(sc, 3),
+                                matched_by="mpn_exact" if exact else match_kind,
+                            )
 
             # 2. FTS5 search using normalized English + Persian tokens
-            # Build clean token sets: prefer parametric English tokens + package + value + original Persian
             en_tokens = _FTS_TOKEN_RE.findall(bq.english_query)
             fa_tokens = _FTS_TOKEN_RE.findall(bq.normalized_persian)
 
-            # Expand values like "10kOhm" -> also match "10k" and "10" + "کیلو" in slugs!
             query_variants: list[tuple[str, float, str]] = []
             if en_tokens:
                 expanded_en: list[str] = []
                 for tok in en_tokens:
                     low = tok.lower()
-                    if low.endswith("ohm") and len(low) > 3:
-                        # "10kohm" -> match ("10kohm" OR "10k")
-                        short = tok[:-3]
-                        expanded_en.append(f'({_escape_fts_token(tok)} OR {_escape_fts_token(short)})')
-                    elif low in ("smd", "smt"):
-                        expanded_en.append('("smd" OR "smt")')
+                    if eff_cat and eff_cat in _CATEGORY_MARKERS and low == eff_cat:
+                        expanded_en.append(_CATEGORY_MARKERS[eff_cat]["fts_or"])
                     else:
-                        esc = _escape_fts_token(tok)
+                        esc = _expand_fts_token(tok)
                         if esc:
                             expanded_en.append(esc)
                 if expanded_en:
                     query_variants.append((" AND ".join(expanded_en), 60.0, "fts_en_and"))
+                # If query includes both category + value + package, also try category + value
+                # (dropping strict package so e.g. 0805 resistor still surfaces when 1206 isn't stocked)
+                if eff_cat and eff_cat in _CATEGORY_MARKERS and bq.package_hint:
+                    pkg_low = bq.package_hint.lower()
+                    no_pkg = [
+                        _CATEGORY_MARKERS[eff_cat]["fts_or"] if t.lower() == eff_cat else _expand_fts_token(t)
+                        for t in en_tokens
+                        if t.lower() != pkg_low and t.lower() not in ("smd", "smt")
+                    ]
+                    no_pkg = [x for x in no_pkg if x]
+                    if len(no_pkg) >= 2:
+                        query_variants.append((" AND ".join(no_pkg), 48.0, "fts_cat_val_and"))
 
             if bq.persian_detected and fa_tokens:
                 fa_terms = [_escape_fts_token(t) for t in fa_tokens if len(t) >= 2]
@@ -469,25 +639,48 @@ class IranSlugIndex:
                     query_variants.append((" AND ".join(fa_terms), 55.0, "fts_fa_and"))
 
             # Broad fallback combining core tokens with OR if AND returns fewer than limit
+            # When the query contains an explicit semiconductor/IC MPN (e.g. INA241A3IDR, IPP023N10N5, SMCJ54A),
+            # never fall back to bare package tokens ("SOIC", "TO", "220", "SMC") that match unrelated parts!
+            has_explicit_mpn = bool(bq.mpn_candidates)
             core_tokens: list[str] = []
             for tok in (*bq.mpn_candidates, *en_tokens, *fa_tokens):
                 low = tok.lower()
-                if low in ("resistor", "capacitor", "inductor", "smd", "ic", "دی", "ام", "اس"):
+                if low in ("resistor", "capacitor", "inductor", "diode", "led", "fuse", "potentiometer", "smd", "ic", "دی", "ام", "اس"):
+                    continue
+                if has_explicit_mpn and (low in _PACKAGE_ONLY_OR_SKIP or (bq.package_hint and low == bq.package_hint.lower())):
                     continue
                 if len(low) >= 2:
-                    esc = _escape_fts_token(tok)
+                    esc = _expand_fts_token(tok)
                     if esc and esc not in core_tokens:
                         core_tokens.append(esc)
-                        if low.endswith("ohm") and len(low) > 3:
-                            core_tokens.append(_escape_fts_token(tok[:-3]))
             if core_tokens:
-                query_variants.append((" OR ".join(core_tokens[:10]), 30.0, "fts_bilingual_or"))
+                or_clause = " OR ".join(core_tokens[:10])
+                if eff_cat and eff_cat in _CATEGORY_MARKERS:
+                    cat_clause = _CATEGORY_MARKERS[eff_cat]["fts_or"]
+                    query_variants.append((f"{cat_clause} AND ({or_clause})", 34.0, "fts_cat_or"))
+                elif not has_explicit_mpn:
+                    query_variants.append((or_clause, 30.0, "fts_bilingual_or"))
+                else:
+                    # Explicit MPN query: only OR across the MPN candidate tokens themselves (never generic words)
+                    mpn_or = [
+                        _escape_fts_token(m)
+                        for m in bq.mpn_candidates
+                        if len(_compact_alnum(m)) >= 4
+                    ]
+                    if mpn_or:
+                        query_variants.append((" OR ".join(mpn_or[:6]), 30.0, "fts_mpn_or"))
 
             pkg_compact = _compact_alnum(bq.package_hint or "")
             val_compacts = [_compact_alnum(v.replace("Ohm", "")) for v in bq.value_hints if v]
+            # Extract integer value tokens (e.g. "3k" from "3kOhm") to penalize decimal mismatch ("3 3kohms")
+            int_unit_vals: list[tuple[str, str]] = []
+            for t in en_tokens:
+                m_iv = re.match(r"^(\d+)(kohm|mohm|ohm|uf|nf|pf)$", t, re.IGNORECASE)
+                if m_iv:
+                    int_unit_vals.append((m_iv.group(1), m_iv.group(2).lower()))
 
             for fts_expr, base_score, label in query_variants:
-                if label == "fts_bilingual_or" and len(hits_by_url) >= limit:
+                if label in ("fts_bilingual_or", "fts_cat_or") and len(hits_by_url) >= limit:
                     break
                 sql = (
                     "SELECT s.store, s.product_id, s.url, s.manufacturer, s.title_en, s.title_fa, "
@@ -507,15 +700,26 @@ class IranSlugIndex:
                 except sqlite3.OperationalError:
                     continue
                 for row in rows:
-                    # bm25 is negative (more negative = better in FTS5)
+                    cat_delta, keep = _category_adjustment(
+                        eff_cat, row["title_en"], row["title_fa"], strict=strict_cat
+                    )
+                    if not keep:
+                        continue
                     bm = max(-50.0, min(0.0, float(row["rank"] or 0.0)))
-                    sc = base_score + (-bm) * 0.5
+                    sc = base_score + (-bm) * 0.5 + cat_delta
                     hay = _compact_alnum(f"{row['title_en']} {row['title_fa']}")
                     if pkg_compact and pkg_compact in hay:
                         sc += 12.0
                     for vc in val_compacts:
                         if vc and vc in hay:
                             sc += 10.0
+                    low_en = f" {row['title_en']} ".lower()
+                    for num_s, unit_s in int_unit_vals:
+                        # Penalize decimal split like "3 3kohms" when exact integer "3kohms" was requested
+                        if re.search(rf"\b\d+\s+{re.escape(num_s)}{re.escape(unit_s)}", low_en):
+                            sc -= 22.0
+                        elif re.search(rf"(?<!\d\s)\b{re.escape(num_s)}{re.escape(unit_s)}s?\b", low_en):
+                            sc += 12.0
                     prev = hits_by_url.get(row["url"])
                     if prev is None or sc > prev.score:
                         hits_by_url[row["url"]] = IranSlugHit(
