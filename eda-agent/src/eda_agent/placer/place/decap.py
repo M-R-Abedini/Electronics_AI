@@ -973,16 +973,36 @@ def align_passives(board: Board, intent: dict | None, fixed: set[str], *,
         # Phase 1A Hard Non-Regression Guards for align_passives:
         # Never flip pad polarity backwards, break matched_pairs axis parity, backtrack chains,
         # or newly block an IC signal pin's fanout corridor during cosmetic passive alignment.
-        from ..eval.senior_scorecard import audit_pad_polarity
+        from ..eval.senior_scorecard import audit_blocked_ic_fronts, audit_pad_polarity
         from ..ir import is_ground_net as _is_gnd
 
         _by_ref_res = {f.ref: f for f in result.footprints}
         _ic_pads_by_net: dict[str, list[tuple[float, float]]] = {}
+        _ic_front_halos_ap: list[tuple[float, float, float, float, str, str]] = []
         for _fp in result.footprints:
             if len(_fp.pads) >= 8 and _fp.prefix not in ("J", "P", "H", "MH", "TP", "CN", "CON"):
+                _bx0, _by0, _bx1, _by1 = _fp.box()
+                _ic_front_halos_ap.append((_bx0 - 2.0, _by0 - 2.0, _bx1 + 2.0, _by1 + 2.0, _fp.side, _fp.ref))
                 for _p in _fp.pads:
                     if _p.net and not _is_gnd(_p.net):
                         _ic_pads_by_net.setdefault(_p.net, []).append(_fp.pad_world(_p))
+        _base_blocked_fronts_ap = audit_blocked_ic_fronts(result)["blocked_count"]
+
+        def _touches_ic_halo_ap(moved_fps: tuple, orig_boxes: list[tuple[float, float, float, float, str]]) -> bool:
+            if not _ic_front_halos_ap:
+                return False
+            for f in moved_fps:
+                if len(f.pads) >= 8 and f.prefix not in ("J", "P", "H", "MH", "TP", "CN", "CON"):
+                    return True
+                fx0, fy0, fx1, fy1 = box(f)
+                for hx0, hy0, hx1, hy1, hside, href in _ic_front_halos_ap:
+                    if hside == f.side and href != f.ref and fx0 < hx1 and fx1 > hx0 and fy0 < hy1 and fy1 > hy0:
+                        return True
+            for fx0, fy0, fx1, fy1, fside in orig_boxes:
+                for hx0, hy0, hx1, hy1, hside, _href in _ic_front_halos_ap:
+                    if hside == fside and fx0 < hx1 and fx1 > hx0 and fy0 < hy1 and fy1 > hy0:
+                        return True
+            return False
 
         _parts_meta_ap = (intent or {}).get("parts") or {}
         _polarity_specs: dict[str, tuple[object, object, list[tuple[float, float]]]] = {}
@@ -1111,6 +1131,11 @@ def align_passives(board: Board, intent: dict | None, fixed: set[str], *,
                 return False, cur_res, cur_all
             if any(f.ref in sig_refs for f in moved_fps) and (
                     metrics.rudy(result).get("over_capacity_fraction", 0.0) > base_rudy + 1e-6):
+                return False, cur_res, cur_all
+            if (
+                _touches_ic_halo_ap(moved_fps, orig_boxes)
+                and audit_blocked_ic_fronts(result)["blocked_count"] > _base_blocked_fronts_ap
+            ):
                 return False, cur_res, cur_all
             return True, n_res, n_all
 
@@ -1537,6 +1562,10 @@ def align_passives(board: Board, intent: dict | None, fixed: set[str], *,
     cross = metrics.crossings(result)["count"]
     failed_per_ref: dict[str, int] = defaultdict(int)
 
+    from ..eval.senior_scorecard import audit_blocked_ic_fronts as _audit_bf_simple
+
+    _base_bf_simple = _audit_bf_simple(result)["blocked_count"]
+
     def _try_legal_and_decap(ref: str, axis: str, other_ref: str) -> tuple[bool, bool, float, float, dict, dict, dict]:
         nonlocal trials
         fp, other = result.fp(ref), result.fp(other_ref)
@@ -1566,7 +1595,8 @@ def align_passives(board: Board, intent: dict | None, fixed: set[str], *,
                 or not domains.footprints_in_domains((fp,), dom_regions)
                 or (clr_guard is not None and not clr_guard(result, (fp,)))
                 or any(not f.fixed for f in legality.check(result, fixed=fixed))
-                or (preserve_escapes is not None and not preserve_escapes(result))):
+                or (preserve_escapes is not None and not preserve_escapes(result))
+                or _audit_bf_simple(result)["blocked_count"] > _base_bf_simple):
             fp.x, fp.y = ox, oy
             return False, True, ox, oy, best_reg, cur_res, cur_all
         return True, True, ox, oy, t_reg, n_res, n_all
@@ -1759,6 +1789,35 @@ def polish_orderliness(
     base_backwards = {r for r in polarity_specs if _is_backwards(by_ref[r])}
     init_pol_total = audit_pad_polarity(result, intent)["backwards_count"]
     base_blocked_fronts = audit_blocked_ic_fronts(result)["blocked_count"]
+    ic_refs_po = {
+        fp.ref for fp in result.footprints
+        if len(fp.pads) >= 8 and fp.prefix not in ("J", "P", "H", "MH", "TP", "CN", "CON")
+    }
+
+    def _touches_ic_halo_po(
+        moved_fps: tuple[Footprint, ...],
+        orig_boxes: list[tuple[float, float, float, float, str]],
+    ) -> bool:
+        if not ic_refs_po:
+            return False
+        for f in moved_fps:
+            if f.ref in ic_refs_po:
+                return True
+        halos = []
+        for ic_r in ic_refs_po:
+            ic_fp = by_ref[ic_r]
+            ix0, iy0, ix1, iy1 = box(ic_fp)
+            halos.append((ix0 - 2.0, iy0 - 2.0, ix1 + 2.0, iy1 + 2.0, ic_fp.side))
+        for f in moved_fps:
+            fx0, fy0, fx1, fy1 = box(f)
+            for hx0, hy0, hx1, hy1, hside in halos:
+                if hside == f.side and fx0 < hx1 and fx1 > hx0 and fy0 < hy1 and fy1 > hy0:
+                    return True
+        for fx0, fy0, fx1, fy1, fside in orig_boxes:
+            for hx0, hy0, hx1, hy1, hside in halos:
+                if hside == fside and fx0 < hx1 and fx1 > hx0 and fy0 < hy1 and fy1 > hy0:
+                    return True
+        return False
 
     matched_pairs: list[tuple[str, str]] = []
     for mp in (intent or {}).get("matched_pairs", []):
@@ -1845,7 +1904,7 @@ def polish_orderliness(
         *,
         check_decap: bool = True,
         max_hpwl_delta: float | None = 1.5,
-        check_fronts: bool = False,
+        check_fronts: bool = True,
         require_reg_non_regress: bool = True,
     ) -> bool:
         nonlocal best_reg, before_res, before_all, base_blocked_fronts
@@ -1891,7 +1950,7 @@ def polish_orderliness(
             return _revert()
         if not _check_preserve(moved_fps, orig_boxes):
             return _revert()
-        if check_fronts:
+        if check_fronts and _touches_ic_halo_po(moved_fps, orig_boxes):
             new_bf = audit_blocked_ic_fronts(result)["blocked_count"]
             if new_bf > base_blocked_fronts:
                 return _revert()

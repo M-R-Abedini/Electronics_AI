@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! Placement state with incremental cost: weighted HPWL and pin-pair (MST) crossings.
+//! Placement state with O(1) incremental cost across HPWL, MST crossings,
+//! repulsion, regularity, pad polarity, signal/power chains, matched pairs,
+//! IC escape front zones, GND via-gap pockets, and floorplan/split-plane domains.
 //!
 //! Legality (rectangle inside the outline, no same-side overlap with the
 //! configured gap) is a hard predicate, not a cost term: the annealer and the

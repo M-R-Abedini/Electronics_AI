@@ -710,9 +710,15 @@ class KiCad11Session:
             raise
 
         save_res = self.save_board(out_board)
+        stripped_gr = 0
+        if strip_routing and out_board.is_file():
+            from . import kicad as kicad_io
+
+            stripped_gr = kicad_io._strip_unlocked_copper_graphics(out_board)
         return {
             "updated_footprints": len(updated_fps),
             "stripped_routing_items": len(strip_ids),
+            "stripped_copper_graphics": stripped_gr,
             **save_res,
         }
 
