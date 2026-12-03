@@ -207,22 +207,115 @@ def _in_place_sidecars_match(
     return True
 
 
-def _check_kicad_ipc() -> None:
+def _check_kicad_ipc(ipc_client: Any = None) -> Any:
+    if ipc_client is not None:
+        ipc_client.ping()
+        return ipc_client
     try:
         import kipy  # type: ignore[import-not-found]
     except ImportError as exc:
         raise ApplyError(
-            "kicad_ipc adapter requires the optional `kicad-python` (`kipy`) package and a running KiCad 10 GUI "
+            "kicad_ipc adapter requires the optional `kicad-python` (`kipy`) package and a running KiCad 10/11 GUI "
             "with IPC API enabled; use adapter='kicad_file' (default) for file-based apply."
         ) from exc
     try:
         client = kipy.KiCad()
         client.ping()
+        return client
     except Exception as exc:
         raise ApplyError(
             f"KiCad live IPC connection failed ({type(exc).__name__}: {exc}); "
             "open KiCad with IPC enabled or use adapter='kicad_file'."
         ) from exc
+
+
+def _build_kicad_ipc_delta(
+    input_path: Path,
+    artifact_path: Path,
+    *,
+    allow_flip: bool,
+) -> dict[str, Any]:
+    """Compute minimal Partial-Proto ``UpdateItems`` + ``FlipItems`` forward & inverse rollback ops."""
+    src_board = read_board(input_path)
+    dst_board = read_board(artifact_path)
+
+    update_ops: list[dict[str, Any]] = []
+    revert_update_ops: list[dict[str, Any]] = []
+    flip_refs: list[str] = []
+
+    for fp_new in sorted(dst_board.footprints, key=lambda f: f.ref):
+        fp_old = src_board.fp(fp_new.ref)
+        flipped = fp_new.side != fp_old.side
+        if flipped:
+            flip_refs.append(fp_new.ref)
+        moved = (
+            abs(fp_new.x - fp_old.x) > 1e-4
+            or abs(fp_new.y - fp_old.y) > 1e-4
+            or abs((fp_new.rotation - fp_old.rotation) % 360.0) > 1e-3
+        )
+        if not (moved or flipped):
+            continue
+        update_ops.append({
+            "ref": fp_new.ref,
+            "x_mm": round(fp_new.x, 4),
+            "y_mm": round(fp_new.y, 4),
+            "rotation_deg": round(fp_new.rotation % 360.0, 3),
+            "side": fp_new.side,
+        })
+        revert_update_ops.append({
+            "ref": fp_old.ref,
+            "x_mm": round(fp_old.x, 4),
+            "y_mm": round(fp_old.y, 4),
+            "rotation_deg": round(fp_old.rotation % 360.0, 3),
+            "side": fp_old.side,
+        })
+
+    if flip_refs and not allow_flip:
+        raise ApplyError(
+            f"kicad_ipc blocked {len(flip_refs)} side flip(s) ({', '.join(flip_refs[:10])}); "
+            "pass allow_flip=True explicitly to invoke FlipItems."
+        )
+    return {
+        "update_items": update_ops,
+        "flip_items": flip_refs,
+        "revert_update_items": revert_update_ops,
+        "revert_flip_items": list(flip_refs),
+    }
+
+
+def _execute_kicad_ipc_transaction(
+    client: Any,
+    delta: dict[str, Any],
+) -> dict[str, Any]:
+    """Apply Partial-Proto ``UpdateItems`` + ``FlipItems`` transactionally with automatic rollback on failure."""
+    applied_updates: list[dict[str, Any]] = []
+    applied_flips: list[str] = []
+    try:
+        if delta["flip_items"]:
+            client.flip_items(delta["flip_items"])
+            applied_flips = list(delta["flip_items"])
+        if delta["update_items"]:
+            client.update_items(delta["update_items"])
+            applied_updates = list(delta["update_items"])
+    except Exception as exc:
+        # Automatic transactional rollback of partial mutations before re-raising ApplyError!
+        rollback_errors: list[str] = []
+        if applied_updates:
+            try:
+                client.update_items(delta["revert_update_items"])
+            except Exception as rb_exc:  # noqa: BLE001 - rollback must report failure without masking original error
+                rollback_errors.append(f"update_items rollback failed: {rb_exc}")
+        if applied_flips:
+            try:
+                client.flip_items(delta["revert_flip_items"])
+            except Exception as rb_exc:  # noqa: BLE001 - rollback must report failure without masking original error
+                rollback_errors.append(f"flip_items rollback failed: {rb_exc}")
+        suffix = f" (rollback warnings: {'; '.join(rollback_errors)})" if rollback_errors else " (rolled back cleanly)"
+        raise ApplyError(f"kicad_ipc live mutation failed: {exc}{suffix}") from exc
+    return {
+        "updated_count": len(applied_updates),
+        "flipped_count": len(applied_flips),
+    }
 
 
 def _build_altium_plan_bundle(
@@ -311,8 +404,12 @@ def apply_run(
     allow_failed_gates: bool = False,
     force_stale: bool = False,
     allow_flip: bool = False,
+    allow_large_deletion: bool = False,
+    git_snapshot: bool = False,
     center_on_sheet: bool = False,
     dry_run: bool = False,
+    allow_live_ipc: bool = False,
+    ipc_client: Any = None,
 ) -> dict[str, Any]:
     """Apply a verified placement/routing run safely with full rollback metadata."""
     t0 = time.monotonic()
@@ -338,8 +435,63 @@ def apply_run(
     reviewed_sidecars = resolved["artifact_sidecars"]
 
     if adapter == "kicad_ipc":
-        _check_kicad_ipc()
-        raise ApplyError("kicad_ipc live mutation is not yet enabled; use adapter='kicad_file'")
+        client = _check_kicad_ipc(ipc_client=ipc_client)
+        ipc_delta = _build_kicad_ipc_delta(input_path, artifact_path, allow_flip=allow_flip)
+        if dry_run:
+            return {
+                "dry_run": True,
+                "adapter": "kicad_ipc",
+                "run_report": str(resolved["run_report_path"]),
+                "artifact_path": str(artifact_path),
+                "update_count": len(ipc_delta["update_items"]),
+                "flip_count": len(ipc_delta["flip_items"]),
+                "delta": ipc_delta,
+            }
+        if not allow_live_ipc:
+            raise ApplyError(
+                "kicad_ipc live mutation is opt-in; pass allow_live_ipc=True explicitly or use adapter='kicad_file'."
+            )
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        apply_id = f"{input_path.stem}-{stamp}-{uuid4().hex[:6]}"
+        hist_root = _default_history_dir(history_dir)
+        entry_dir = hist_root / apply_id
+        entry_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "schema": SCHEMA,
+            "schema_version": SCHEMA_VERSION,
+            "apply_id": apply_id,
+            "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
+            "adapter": "kicad_ipc",
+            "in_place": True,
+            "state": "applying",
+            "run_report": str(resolved["run_report_path"]),
+            "artifact_kind": resolved["artifact_kind"],
+            "artifact_path": str(artifact_path),
+            "artifact_sha256": artifact_sha,
+            "input_board_path": str(input_path),
+            "input_board_sha256": input_sha,
+            "target_path": str(input_path),
+            "before_sha256": input_sha,
+            "after_sha256": None,
+            "ipc_delta": ipc_delta,
+            "backup_files": [],
+            "created_files": [],
+            "reverted": False,
+        }
+        _atomic_write_text(entry_dir / "manifest.json", json.dumps(manifest, indent=1, sort_keys=True))
+        try:
+            tx_summary = _execute_kicad_ipc_transaction(client, ipc_delta)
+        except ApplyError:
+            manifest.update(state="rolled_back", reverted=True, reverted_utc=datetime.now(UTC).isoformat(timespec="seconds"))
+            _atomic_write_text(entry_dir / "manifest.json", json.dumps(manifest, indent=1, sort_keys=True))
+            raise
+        manifest.update(
+            state="applied",
+            ipc_summary=tx_summary,
+            elapsed_ms=round((time.monotonic() - t0) * 1000, 2),
+        )
+        _atomic_write_text(entry_dir / "manifest.json", json.dumps(manifest, indent=1, sort_keys=True))
+        return manifest
 
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     apply_id = f"{input_path.stem}-{stamp}-{uuid4().hex[:6]}"
@@ -470,6 +622,36 @@ def apply_run(
                              + "; ".join(sheet_centering["reasons"]))
         publish_path, publish_sha = staged, sha256_file(staged)
 
+    # User-boundary >20% footprint deletion gate (STRICTLY footprints, never tracks/vias!)
+    deletion_gate: dict[str, Any] | None = None
+    if target.is_file():
+        from .release.git_snapshot import (
+            DeletionGateError,
+            check_user_boundary_deletion_gate,
+        )
+
+        try:
+            deletion_gate = check_user_boundary_deletion_gate(
+                target, publish_path, max_deletion_ratio=0.20, allow_large_deletion=allow_large_deletion
+            )
+        except DeletionGateError as exc:
+            raise ApplyError(str(exc)) from exc
+
+    # Optional isolated Git snapshot (refs/eai/snapshots/<apply_id>) via GIT_INDEX_FILE
+    snapshot_meta: dict[str, Any] | None = None
+    if git_snapshot and target.is_file():
+        from .release.git_snapshot import create_isolated_git_snapshot
+
+        snap_files = [target] + [target.with_suffix(s) for s in SIDECARS if target.with_suffix(s).is_file()]
+        snap = create_isolated_git_snapshot(snap_files, label=apply_id)
+        snapshot_meta = {
+            "ok": snap.ok,
+            "ref": snap.ref,
+            "commit_sha": snap.commit_sha,
+            "files": snap.files,
+            "reason": snap.reason,
+        }
+
     backup_dir = entry_dir / "backup"
     backup_files: list[dict[str, str]] = []
     created_files: list[str] = []
@@ -505,6 +687,8 @@ def apply_run(
         "before_sha256": live_sha,
         "after_sha256": publish_sha,
         "sheet_centering": sheet_centering,
+        "deletion_gate": deletion_gate,
+        "git_snapshot": snapshot_meta,
         "backup_files": backup_files,
         "created_files": [] if target.is_file() else [str(target)],
         "warnings": apply_warnings,
@@ -584,6 +768,7 @@ def revert_apply(
     *,
     history_dir: str | Path | None = None,
     force: bool = False,
+    ipc_client: Any = None,
 ) -> dict[str, Any]:
     """Revert a recorded apply transaction and prove restoration via SHA-256 (< 2 s gate)."""
     t0 = time.monotonic()
@@ -621,6 +806,28 @@ def revert_apply(
 
     restored: list[dict[str, str]] = []
     removed: list[str] = []
+
+    if manifest["adapter"] == "kicad_ipc":
+        client = _check_kicad_ipc(ipc_client=ipc_client)
+        delta = manifest.get("ipc_delta") or {}
+        if delta.get("revert_flip_items"):
+            client.flip_items(delta["revert_flip_items"])
+        if delta.get("revert_update_items"):
+            client.update_items(delta["revert_update_items"])
+        elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
+        manifest["reverted"] = True
+        manifest["reverted_utc"] = datetime.now(UTC).isoformat(timespec="seconds")
+        manifest["revert_elapsed_ms"] = elapsed_ms
+        _atomic_write_text(manifest_path, json.dumps(manifest, indent=1, sort_keys=True))
+        return {
+            "reverted": True,
+            "apply_id": manifest["apply_id"],
+            "adapter": "kicad_ipc",
+            "reverted_updates": len(delta.get("revert_update_items") or []),
+            "reverted_flips": len(delta.get("revert_flip_items") or []),
+            "elapsed_ms": elapsed_ms,
+            "within_budget": elapsed_ms <= REVERT_BUDGET_S * 1000,
+        }
 
     if manifest["adapter"] == "altium_plan":
         elapsed_ms = round((time.monotonic() - t0) * 1000, 2)

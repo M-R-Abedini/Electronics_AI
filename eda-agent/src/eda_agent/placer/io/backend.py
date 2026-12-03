@@ -442,12 +442,41 @@ class Kicad11IpcBackend:
         return json.dumps(res)
 
 
+def is_kicad11_ga_version(version: str) -> bool:
+    """Return True when ``version`` is KiCad 11.0+ GA (stable major >= 11, excluding 10.99 nightly)."""
+    parts = [p for p in str(version or "").strip().split(".") if p.isdigit()]
+    if not parts:
+        return False
+    return int(parts[0]) >= 11
+
+
+def backend_switch_readiness(install: KiCad | None = None) -> dict[str, Any]:
+    """Report KiCad 11.0 GA default-switch readiness while preserving ``Kicad10SwigBackend``."""
+    inst = install or kicad(allow_11_ipc=True)
+    ga = is_kicad11_ga_version(inst.version)
+    default_kind = "kicad11_ipc" if (ga or inst.ipc_api_server_capable) else "kicad10_swig"
+    return {
+        "installed_version": inst.version,
+        "is_kicad11_ga": ga,
+        "ipc_api_server_capable": inst.ipc_api_server_capable,
+        "default_backend": default_kind,
+        "legacy_swig_preserved": True,
+        "swig_frozen": SWIG_FROZEN,
+        "env_override": BACKEND_ENV_VAR,
+        "supported_modes": ("auto", "kicad11_ipc", "kicad10_swig"),
+    }
+
+
 def select_backend(
     kind: str | None = None,
     *,
     cli_path: str | Path | None = None,
 ) -> KiCadBackend:
-    """Resolve the active KiCad backend (``auto`` | ``kicad10_swig`` | ``kicad11_ipc``)."""
+    """Resolve the active KiCad backend (``auto`` | ``kicad10_swig`` | ``kicad11_ipc``).
+
+    On KiCad 11.0+ GA (or an IPC-capable 10.99 server), ``auto`` defaults to
+    ``Kicad11IpcBackend`` while keeping ``Kicad10SwigBackend`` available as the legacy path.
+    """
     mode = (kind or os.environ.get(BACKEND_ENV_VAR) or "auto").strip().lower()
     if mode == "kicad10_swig":
         return Kicad10SwigBackend()
@@ -460,6 +489,6 @@ def select_backend(
     if cli_path is not None:
         return Kicad11IpcBackend(cli_path=cli_path)
     inst = kicad(allow_11_ipc=True)
-    if inst.ipc_api_server_capable:
+    if is_kicad11_ga_version(inst.version) or inst.ipc_api_server_capable:
         return Kicad11IpcBackend(cli_path=inst.cli)
     return Kicad10SwigBackend(install=inst)

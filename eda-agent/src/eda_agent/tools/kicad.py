@@ -1249,11 +1249,12 @@ def register_kicad_tools(mcp) -> None:
         mode. Pass ``sch_path`` to run headless without a live KiCad GUI."""
         import shutil
         import tempfile
+        from ..spice import find_ngspice_dll, run_spice_isolated
+
         ng = shutil.which("ngspice")
-        if not ng:
-            return {"ok": False, "reason": "ngspice not found on PATH. Install "
-                    "standalone ngspice to run simulations (KiCad bundles only "
-                    "ngspice.dll, used by its GUI simulator)."}
+        dll = None if ng else find_ngspice_dll()
+        if not ng and dll is None:
+            return {"ok": False, "reason": "ngspice not found on PATH and KiCad ngspice.dll not found."}
         try:
             if sch_path:
                 cli = _require_cli_path()
@@ -1263,7 +1264,8 @@ def register_kicad_tools(mcp) -> None:
                 cli = br.kicad_cli_path()
                 sch = br.sch_file_path()
         except KiCadNotReachableError as e:
-            return {"ok": False, "reason": str(e)}
+            prefix = "ngspice CLI not on PATH; " if not ng else ""
+            return {"ok": False, "reason": f"{prefix}{e}"}
         if not os.path.exists(sch):
             return {"ok": False, "reason": f"no schematic found at {sch}"}
         fd, cir = tempfile.mkstemp(suffix=".cir", prefix="eda_spice_")
@@ -1274,7 +1276,25 @@ def register_kicad_tools(mcp) -> None:
             if exp["returncode"] != 0:
                 return {"ok": False, "reason": exp.get("stderr")
                         or "SPICE netlist export failed"}
-            result = await run_cli(ng, ["-b", cir])
+            if ng:
+                result = await run_cli(ng, ["-b", cir])
+                return {"ok": result["returncode"] == 0,
+                        "output": result.get("stdout", "")[:6000],
+                        "errors": result.get("stderr", "")[:2000]}
+            netlist_txt = Path(cir).read_text(encoding="utf-8", errors="replace")
+            iso = run_spice_isolated(netlist_txt, dll_path=dll)
+            return {
+                "ok": iso.ok,
+                "backend": "isolated_ngspice_dll",
+                "plot": iso.plot,
+                "vectors": iso.vectors,
+                "output": "\n".join(iso.logs)[:6000],
+                "errors": "\n".join(iso.errors)[:2000],
+                "reason": iso.reason,
+                "crashed": iso.crashed,
+                "timed_out": iso.timed_out,
+                "job_object_active": iso.job_object_active,
+            }
         except Exception as e:
             return {"ok": False, "reason": str(e)}
         finally:
@@ -1282,9 +1302,6 @@ def register_kicad_tools(mcp) -> None:
                 os.remove(cir)
             except OSError:
                 pass
-        return {"ok": result["returncode"] == 0,
-                "output": result.get("stdout", "")[:6000],
-                "errors": result.get("stderr", "")[:2000]}
 
     @mcp.tool()
     async def kicad_export_spice(output_dir: str | None = None,
