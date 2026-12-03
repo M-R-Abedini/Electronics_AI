@@ -54,7 +54,7 @@ from .fanout import (
     traps_pads,
 )
 from .freerouting import RouterConfig
-from .hv_mains import plan_mains_highways
+from .hv_mains import plan_high_current_trunks, plan_mains_highways
 from .pairs import route_pair, rule_for
 
 LINK_MAX_MM = 5.0  # declared: straight-line decap-to-pin eligibility; farther is a placement problem
@@ -343,6 +343,10 @@ def plan(board: Board, intent: dict, *, pairs: bool = True, links: bool = True, 
         if mh["copper"]:
             fixed.extend(mh["copper"])
         report["mains_highways"] = mh["rows"]
+        hc = plan_high_current_trunks(board, intent, fixed=fixed)
+        if hc["copper"]:
+            fixed.extend(hc["copper"])
+        report["high_current_trunks"] = hc["rows"]
 
     reservations: list[dict] = []
     if pairs and not power_first:

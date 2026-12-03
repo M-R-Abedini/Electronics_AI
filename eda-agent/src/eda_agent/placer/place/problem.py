@@ -885,6 +885,118 @@ def _populate_precision_terms(
             if len(members) >= 3:
                 _add_chain(members, 3.5, True)
 
+    # 4b. Auto-derived switching gate-drive chains (driver IC -> gate resistor -> power MOSFET),
+    #     surge/clamp TVS proximity to power switches, and precision analog Kelvin/AFE chains & matched pairs.
+    from ..eval.emc_safety import (
+        _POWER_SEMI_PKG_RE,
+        _SURGE_TVS_RE,
+        classify_instrumentation_thermal_parts,
+    )
+    from ..intent.infer import _parse_ohms
+
+    analog_refs_auto, hot_power_auto = classify_instrumentation_thermal_parts(board, intent)
+    # Build non-GND/non-power net -> refs lookup
+    sig_net_refs: dict[str, list[str]] = {}
+    for fp in board.footprints:
+        for net_n in sorted(fp.nets):
+            if net_n and not net_n.startswith("unconnected-(") and not is_ground_net(net_n):
+                sig_net_refs.setdefault(net_n, []).append(fp.ref)
+
+    power_switches = [
+        fp for fp in board.footprints
+        if fp.prefix == "Q"
+        and len(fp.pads) >= 3
+        and (
+            fp.ref in hot_power_auto
+            or bool(_POWER_SEMI_PKG_RE.search(f"{fp.value} {fp.lib_id}"))
+            or (fp.courtyard_area or 0.0) >= 15.0
+        )
+    ]
+    for qfp in power_switches:
+        q_idx = ref_to_idx.get(qfp.ref)
+        if q_idx is None:
+            continue
+        # Gate-drive chain: IC -> 2-pin gate resistor (1..220 Ohm) -> Q*
+        for qnet in sorted(qfp.nets):
+            if not qnet or is_ground_net(qnet) or is_power_net(qnet):
+                continue
+            for r_ref in sig_net_refs.get(qnet, ()):
+                if r_ref == qfp.ref:
+                    continue
+                rfp = board.fp(r_ref)
+                if rfp.prefix != "R" or len(rfp.pads) != 2:
+                    continue
+                ohms = _parse_ohms(rfp.value or "")
+                if ohms is not None and not (0.5 <= ohms <= 250.0):
+                    continue
+                other_nets = [n for n in sorted(rfp.nets) if n and n != qnet and not is_ground_net(n)]
+                for drv_net in other_nets:
+                    for d_ref in sig_net_refs.get(drv_net, ()):
+                        if d_ref in (qfp.ref, r_ref):
+                            continue
+                        dfp = board.fp(d_ref)
+                        if dfp.prefix in ("U", "IC") and len(dfp.pads) >= 4:
+                            _add_chain([d_ref, r_ref, qfp.ref], 3.5, False)
+                            break
+        # Surge/clamp TVS diode sharing a protected high-power/switching net with Q*
+        for qnet in sorted(qfp.nets):
+            if not qnet or is_ground_net(qnet):
+                continue
+            for d_ref in sig_net_refs.get(qnet, ()):
+                if d_ref == qfp.ref:
+                    continue
+                dfp = board.fp(d_ref)
+                if dfp.prefix != "D" or len(dfp.pads) != 2:
+                    continue
+                if not _SURGE_TVS_RE.search(f"{dfp.value} {dfp.lib_id}"):
+                    continue
+                d_idx = ref_to_idx.get(d_ref)
+                if d_idx is None or pb.parts[d_idx][5]:
+                    continue
+                # Pull surge TVS directly to the clamped power switch pad(s) + high affinity
+                d_sig = part_pins.get((d_ref, qnet), [])
+                q_sig = part_pins.get((qfp.ref, qnet), [])
+                if d_sig and q_sig:
+                    pb.affinities.append(([d_sig[0][1], q_sig[0][1]], 12.0))
+                    pb.reg_axis_exempt[d_idx] = True
+
+    # Precision analog AFE: matched symmetric passive pairs (Kelvin sense / bridge) & multi-stage AFE chains
+    for aref in sorted(analog_refs_auto):
+        afp = board.fp(aref)
+        anets = [
+            n for n in sorted(afp.nets)
+            if n and not n.startswith("unconnected-(") and not is_ground_net(n) and not is_power_net(n)
+        ]
+        # Group identical 2-pin passives attached to distinct signal pins of this precision analog IC
+        by_sig_sig: dict[tuple[str, str, str], list[str]] = {}
+        for anet in anets:
+            for pref in sig_net_refs.get(anet, ()):
+                if pref == aref:
+                    continue
+                pfp = board.fp(pref)
+                if pfp.prefix in ("R", "C") and len(pfp.pads) == 2:
+                    key = (pfp.prefix, (pfp.value or "").strip().lower(), pfp.lib_id)
+                    if pref not in by_sig_sig.setdefault(key, []):
+                        by_sig_sig[key].append(pref)
+        for _key, prefs in sorted(by_sig_sig.items()):
+            if len(prefs) == 2:
+                _add_matched_pair(prefs[0], prefs[1], aref, 3.0, 5.0)
+        # Multi-stage analog AFE chain: analog IC A -> 2-pin series passive -> analog IC B
+        for anet in anets:
+            for pref in sig_net_refs.get(anet, ()):
+                if pref == aref:
+                    continue
+                pfp = board.fp(pref)
+                if pfp.prefix != "R" or len(pfp.pads) != 2:
+                    continue
+                for n2 in sorted(pfp.nets):
+                    if not n2 or n2 == anet or is_ground_net(n2) or is_power_net(n2):
+                        continue
+                    for bref in sig_net_refs.get(n2, ()):
+                        if bref in (aref, pref) or bref not in analog_refs_auto or bref <= aref:
+                            continue
+                        _add_chain([aref, pref, bref], 2.5, False)
+
     # 5. Soft IC Fanout Corridor FrontZones (1.65 mm outward per perimeter non-GND IC signal pin)
     half_w = max(0.16, (track_w + clr) * 0.5)
     front_len = 1.65
@@ -1451,58 +1563,91 @@ def _populate_split_plane_domains(
     part_pins: dict[tuple[str, str], list[tuple[int, int]]],
     ref_to_idx: dict[str, int],
 ) -> None:
-    """Compile disjoint split ground-plane zones (e.g. AGND/DGND/PGND) into Rust ``domain_terms``."""
+    """Compile disjoint split ground-plane and partial power-plane zones into Rust ``domain_terms``."""
     from . import domains
-
-    zones_by_net = domains.split_ground_plane_zones(board)
-    if len(zones_by_net) < 2:
-        return
-    direct, inferred, bridges = domains.classify_split_ground_parts(board, zones_by_net)
-    rings_by_net: dict[str, list[list[tuple[float, float]]]] = {}
-    for net, polys in zones_by_net.items():
-        rings: list[list[tuple[float, float]]] = []
-        for poly in polys:
-            coords = [(round(float(x), 4), round(float(y), 4)) for x, y in list(poly.exterior.coords)[:-1]]
-            if len(coords) >= 3:
-                rings.append(coords)
-        if rings:
-            rings_by_net[net] = rings
-    if len(rings_by_net) < 2:
-        return
 
     all_pins_by_part: dict[int, list[int]] = {}
     for pin_idx, (part_idx, _lx, _ly) in enumerate(pb.pins):
         all_pins_by_part.setdefault(part_idx, []).append(pin_idx)
 
-    for fp in board.footprints:
-        idx = ref_to_idx.get(fp.ref)
-        if idx is None or pb.parts[idx][5]:
-            continue
-        if fp.ref in direct:
-            gnet = direct[fp.ref]
-            rings = rings_by_net.get(gnet)
-            if not rings:
-                continue
-            gnd_pins = [pidx for _pad_i, pidx in part_pins.get((fp.ref, gnet), ())]
-            # Keep small passives' pads completely inside their split plane; for larger ICs,
-            # require body center + all ground pads strictly inside the plane.
-            t_pins = all_pins_by_part.get(idx, []) if len(fp.pads) <= 4 else gnd_pins
-            pb.domain_terms.append((idx, rings, t_pins, True, 24.0))
-        elif fp.ref in inferred:
-            gnet = inferred[fp.ref]
-            rings = rings_by_net.get(gnet)
-            if not rings:
-                continue
-            t_pins = all_pins_by_part.get(idx, []) if len(fp.pads) <= 4 else []
-            pb.domain_terms.append((idx, rings, t_pins, True, 14.0))
-        elif fp.ref in bridges:
-            # Galvanic/net-tie bridges (e.g. NT1 AGND-DGND, NT2 DGND-PGND): pull each ground
-            # pad into its own split ground plane so SA seats and orients the bridge on the seam!
-            for gnet in sorted(bridges[fp.ref]):
-                rings = rings_by_net.get(gnet)
-                gnd_pins = [pidx for _pad_i, pidx in part_pins.get((fp.ref, gnet), ())]
-                if rings and gnd_pins:
-                    pb.domain_terms.append((idx, rings, gnd_pins, False, 20.0))
+    gnd_direct: dict[str, str] = {}
+    gnd_inferred: dict[str, str] = {}
+    gnd_zones_by_net = domains.split_ground_plane_zones(board)
+    if len(gnd_zones_by_net) >= 2:
+        gnd_direct, gnd_inferred, bridges = domains.classify_split_ground_parts(board, gnd_zones_by_net)
+        rings_by_net: dict[str, list[list[tuple[float, float]]]] = {}
+        for net, polys in gnd_zones_by_net.items():
+            rings: list[list[tuple[float, float]]] = []
+            for poly in polys:
+                coords = [(round(float(x), 4), round(float(y), 4)) for x, y in list(poly.exterior.coords)[:-1]]
+                if len(coords) >= 3:
+                    rings.append(coords)
+            if rings:
+                rings_by_net[net] = rings
+        if len(rings_by_net) >= 2:
+            for fp in board.footprints:
+                idx = ref_to_idx.get(fp.ref)
+                if idx is None or pb.parts[idx][5]:
+                    continue
+                if fp.ref in gnd_direct:
+                    gnet = gnd_direct[fp.ref]
+                    rings = rings_by_net.get(gnet)
+                    if not rings:
+                        continue
+                    gnd_pins = [pidx for _pad_i, pidx in part_pins.get((fp.ref, gnet), ())]
+                    t_pins = all_pins_by_part.get(idx, []) if len(fp.pads) <= 4 else gnd_pins
+                    pb.domain_terms.append((idx, rings, t_pins, True, 24.0))
+                elif fp.ref in gnd_inferred:
+                    gnet = gnd_inferred[fp.ref]
+                    rings = rings_by_net.get(gnet)
+                    if not rings:
+                        continue
+                    t_pins = all_pins_by_part.get(idx, []) if len(fp.pads) <= 4 else []
+                    pb.domain_terms.append((idx, rings, t_pins, True, 14.0))
+                elif fp.ref in bridges:
+                    for gnet in sorted(bridges[fp.ref]):
+                        rings = rings_by_net.get(gnet)
+                        gnd_pins = [pidx for _pad_i, pidx in part_pins.get((fp.ref, gnet), ())]
+                        if rings and gnd_pins:
+                            pb.domain_terms.append((idx, rings, gnd_pins, False, 20.0))
+
+    # Partial / split power-plane zones (e.g. In2.Cu 12V vs PSU+5V): tuned lower weight than split GND
+    # so Rick Hartley ground return-path continuity always wins ties while eliminating wandering power stubs.
+    pwr_zones_by_net = domains.split_power_plane_zones(board)
+    if len(pwr_zones_by_net) >= 2:
+        from shapely.ops import unary_union
+
+        pwr_direct = domains.classify_split_power_parts(board, pwr_zones_by_net)
+        pwr_rings: dict[str, list[list[tuple[float, float]]]] = {}
+        pwr_unions = {net: unary_union(polys) for net, polys in pwr_zones_by_net.items()}
+        gnd_unions = {net: unary_union(polys) for net, polys in gnd_zones_by_net.items()}
+        for net, polys in pwr_zones_by_net.items():
+            rings = []
+            for poly in polys:
+                coords = [(round(float(x), 4), round(float(y), 4)) for x, y in list(poly.exterior.coords)[:-1]]
+                if len(coords) >= 3:
+                    rings.append(coords)
+            if rings:
+                pwr_rings[net] = rings
+        if len(pwr_rings) >= 2:
+            for fp in board.footprints:
+                idx = ref_to_idx.get(fp.ref)
+                if idx is None or pb.parts[idx][5] or fp.ref not in pwr_direct:
+                    continue
+                pnet = pwr_direct[fp.ref]
+                rings = pwr_rings.get(pnet)
+                if not rings:
+                    continue
+                # Guard: if the part also has a split-GND assignment whose polygon is disjoint from this
+                # power pour, skip the power pull so we never fight the primary GND domain constraint.
+                assigned_gnd = gnd_direct.get(fp.ref) or gnd_inferred.get(fp.ref)
+                if assigned_gnd and assigned_gnd in gnd_unions and pwr_unions[pnet].intersection(gnd_unions[assigned_gnd]).area < 1.0:
+                    continue
+                p_pins = [pidx for _pad_i, pidx in part_pins.get((fp.ref, pnet), ())]
+                if not p_pins:
+                    continue
+                t_pins = all_pins_by_part.get(idx, []) if len(fp.pads) <= 4 else p_pins
+                pb.domain_terms.append((idx, rings, t_pins, len(fp.pads) <= 4, 11.0))
 
 
 def rust_problem(pb: PlaceProblem, *, w_hpwl: float = 1.0, w_cross: float = 2.0, gap: float = GAP_MM,

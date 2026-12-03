@@ -975,6 +975,7 @@ def restrict_power_hv_outer_layers(
 
     from ..eval.emc_safety import hv_power_and_switch_nets
     from ..ir import plane_zone_layers
+    from .hv_mains import infer_high_current_nets
 
     by_canon = {cl.name: cl.canonical for cl in ordered}
     name_by_canon = {cl.canonical: cl.name for cl in ordered}
@@ -992,6 +993,7 @@ def restrict_power_hv_outer_layers(
             inner_plane_nets.add(znet)
 
     groups = hv_power_and_switch_nets(board, intent)
+    hc_nets = set(infer_high_current_nets(board, intent))
     waived_hv_nets: set[str] = set()
     if intent:
         from ..intent import model as _intent_model
@@ -1003,7 +1005,7 @@ def restrict_power_hv_outer_layers(
                     waived_hv_nets |= groups["hv_power"]
                 else:
                     waived_hv_nets.add(tgt)
-    candidates = ((groups["hv_power"] - waived_hv_nets) | groups["switch_nodes"]) - inner_plane_nets
+    candidates = (((groups["hv_power"] | hc_nets) - waived_hv_nets) | groups["switch_nodes"]) - inner_plane_nets
     if not candidates:
         return dsn, []
 
@@ -1256,10 +1258,9 @@ def apply_intent_net_layer_rules(
         ok = True
         for fp in board.footprints:
             for pad in fp.pads:
-                if pad.net == nname and pad.kind == "smd":
-                    if not ({by_canon.get(lyr, lyr) for lyr in pad.layers} <= allowed_canons):
-                        ok = False
-                        break
+                if pad.net == nname and pad.kind == "smd" and not ({by_canon.get(lyr, lyr) for lyr in pad.layers} <= allowed_canons):
+                    ok = False
+                    break
             if not ok:
                 break
         if not ok:

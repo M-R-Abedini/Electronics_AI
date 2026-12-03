@@ -82,13 +82,22 @@ _SENSITIVE_FEEDBACK_RE = re.compile(
 )
 
 _PRECISION_ANALOG_PART_RE = re.compile(
-    r"(ADS1\d|AD7\d|LTC24|MAX11|DAC8\d|DAC7\d|REF5\d|REF3\d|LM4040|ADR4\d|INA\d|OPA\d|AD84\d|MAX31865|ADC|VREF)",
+    r"(ADS1\d|AD7\d|LTC24|MAX11|DAC8\d|DAC7\d|REF5\d|REF3\d|LM4040|ADR4\d|INA\d|OPA\d|"
+    r"OP07|OP27|OP37|AD84\d|AD82\d|AD86\d|AD62\d|MAX31865|ADC|VREF)",
     re.IGNORECASE,
 )
 
 _HOT_POWER_PART_RE = re.compile(
     r"(INN3\d|LNK\d|TNY\d|TOP\d|UC38\d|UCC28\d|LM25\d|LM78\d|MB6S|MB10S|DF06|GBU|KBP|Diode_Bridge|Bridge[ _-]?Rect"
     r"|Transformer|Flyback|EE16|EF20)",
+    re.IGNORECASE,
+)
+_POWER_SEMI_PKG_RE = re.compile(
+    r"(TO-?220|TO-?247|TO-?263|TO-?262|TO-?252|D2PAK|DPAK|LFPAK|PowerSO|DirectFET|SOT-?223|Edge_HS|Heatsink)",
+    re.IGNORECASE,
+)
+_POWER_SHUNT_RE = re.compile(
+    r"(2512|4527|2725|3920|Shunt|WSH|WSL|CSS|mOhm|\b\d+(?:\.\d+)?\s*m(?:Ohm|R)\b)",
     re.IGNORECASE,
 )
 # Passives are never "hot" by name: a value such as "100 (bridge zero)" on a trimmer or
@@ -146,10 +155,25 @@ def classify_instrumentation_thermal_parts(
             or role_val in ("converter_ic", "power_switch", "transformer", "bridge_rectifier")
             or (fp.prefix not in _PASSIVE_PREFIXES and bool(_HOT_POWER_PART_RE.search(desc)))
             or (
+                fp.prefix == "Q"
+                and (
+                    bool(_POWER_SEMI_PKG_RE.search(desc))
+                    or (bool(fp.nets & hv_nets) and (fp.courtyard_area or 0.0) >= 20.0)
+                )
+            )
+            or (
                 fp.prefix == "R"
-                and any(p.kind == "thru_hole" for p in fp.pads)
-                and bool(fp.nets & hv_nets)
-                and (fp.courtyard_area or 0.0) >= 25.0
+                and (
+                    (
+                        any(p.kind == "thru_hole" for p in fp.pads)
+                        and bool(fp.nets & hv_nets)
+                        and (fp.courtyard_area or 0.0) >= 25.0
+                    )
+                    or (
+                        bool(_POWER_SHUNT_RE.search(desc))
+                        and (fp.courtyard_area or 0.0) >= 12.0
+                    )
+                )
             )
         )
         if is_hot_power:

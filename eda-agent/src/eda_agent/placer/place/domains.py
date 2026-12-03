@@ -255,6 +255,122 @@ def split_ground_plane_zones(board: Board) -> dict[str, list[Polygon]]:
     return best_layer_zones
 
 
+def split_power_plane_zones(board: Board) -> dict[str, list[Polygon]]:
+    """Detect disjoint or priority-nested partial power-plane zones (e.g. 12V / PSU+5V / 3V3) on a power layer.
+
+    Handles KiCad zone priority subtraction (higher-priority power islands carve out of lower-priority
+    pours on the same copper layer) so partial power planes on internal layers (e.g. ``In2.Cu``)
+    pull their powered components cleanly over their pour.
+    """
+    board_area = float(board.board_area_mm2 or 0.0)
+    if board_area <= 0.0:
+        bpoly = legality.board_polygon(board)
+        board_area = float(bpoly.area) if bpoly is not None and not bpoly.is_empty else 0.0
+    if board_area <= 0.0 or not board.zones:
+        return {}
+
+    lmap = legality.copper_layer_map(board)
+    # Collect (priority, net, [Polygon]) per copper layer for non-ground power zones
+    per_layer: dict[str, list[tuple[int, str, list[Polygon]]]] = defaultdict(list)
+    for z in board.zones:
+        net = z.get("net")
+        if not net or is_ground_net(net):
+            continue
+        outline = z.get("outline") or ()
+        if not outline:
+            continue
+        polys: list[Polygon] = []
+        for ring in outline:
+            if len(ring) >= 3:
+                p = Polygon(ring)
+                p = p if p.is_valid else p.buffer(0)
+                for sub in _iter_polys(p):
+                    if sub.area >= MIN_SPLIT_PLANE_AREA_MM2:
+                        polys.append(sub)
+        if not polys:
+            continue
+        prio = int(z.get("priority") or 0)
+        for lname in z.get("layers") or ():
+            canon = lmap.get(lname, lname)
+            # Internal layer copper pours are split power planes regardless of net naming
+            # (e.g. PSU+5V, 12V, VBUS_SYS); outer pours require power-net evidence.
+            if canon in ("F.Cu", "B.Cu") and not is_power_net(net):
+                continue
+            per_layer[canon].append((prio, net, polys))
+
+    best_score: tuple[int, float] = (-1, -1.0)
+    best_zones: dict[str, list[Polygon]] = {}
+    for canon, items in sorted(per_layer.items()):
+        nets_here = {net for _, net, _ in items}
+        if len(nets_here) < 2:
+            continue
+        # Subtract strictly higher-priority zones on the same layer (KiCad fill precedence)
+        effective_by_net: dict[str, list[Polygon]] = defaultdict(list)
+        for prio, net, ps in items:
+            higher = [
+                hp
+                for hprio, hnet, hps in items
+                if hprio > prio and hnet != net
+                for hp in hps
+            ]
+            u = unary_union(ps)
+            if higher:
+                u = u.difference(unary_union(higher))
+            for sub in _iter_polys(u):
+                if sub.area >= MIN_SPLIT_PLANE_AREA_MM2:
+                    effective_by_net[net].append(sub)
+        if len(effective_by_net) < 2:
+            continue
+        merged: dict[str, Polygon] = {}
+        net_polys: dict[str, list[Polygon]] = {}
+        for net, ps in effective_by_net.items():
+            u = unary_union(ps)
+            subs = [s for s in _iter_polys(u) if s.area >= MIN_SPLIT_PLANE_AREA_MM2]
+            area = sum(s.area for s in subs)
+            if subs and area < 0.92 * board_area:
+                merged[net] = u
+                net_polys[net] = subs
+        if len(merged) < 2:
+            continue
+        nets_list = sorted(merged)
+        disjoint_ok = True
+        for i in range(len(nets_list)):
+            for j in range(i + 1, len(nets_list)):
+                pa = merged[nets_list[i]]
+                pb = merged[nets_list[j]]
+                min_a = min(pa.area, pb.area)
+                if min_a > 0.0 and pa.intersection(pb).area >= 0.15 * min_a:
+                    disjoint_ok = False
+                    break
+            if not disjoint_ok:
+                break
+        if not disjoint_ok:
+            continue
+        is_internal = 1 if canon not in ("F.Cu", "B.Cu") else 0
+        total_area = sum(p.area for p in merged.values())
+        score = (is_internal, total_area)
+        if score > best_score:
+            best_score = score
+            best_zones = net_polys
+    return best_zones
+
+
+def classify_split_power_parts(
+    board: Board,
+    zones_by_net: dict[str, list[Polygon]],
+) -> dict[str, str]:
+    """Map footprints touching exactly ONE split power-plane net to that pour."""
+    if len(zones_by_net) < 2:
+        return {}
+    pwr_set = set(zones_by_net)
+    direct: dict[str, str] = {}
+    for fp in board.footprints:
+        touched = {p.net for p in fp.pads if p.net in pwr_set}
+        if len(touched) == 1:
+            direct[fp.ref] = next(iter(touched))
+    return direct
+
+
 def classify_split_ground_parts(
     board: Board,
     zones_by_net: dict[str, list[Polygon]],
