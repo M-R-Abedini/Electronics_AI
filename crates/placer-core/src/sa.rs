@@ -455,7 +455,7 @@ pub fn anneal(
             let g = p.reg_groups[i] as usize;
             let members = &p.reg_members[g];
             let mut best_peer = None;
-            let mut best_d2 = 25.0_f64; // within 5.0 mm ALIGN_RADIUS_MM (matches metrics.regularity)
+            let mut best_d2 = 100.0_f64; // within 10.0 mm bank alignment radius
             for &m in members {
                 if m == i {
                     continue;
@@ -484,13 +484,17 @@ pub fn anneal(
             };
             let jit = if rng.random_bool(0.55) { 0.0 } else { radius.min(1.2) };
             let (nx, ny) = if snap_x {
-                (jx, if jit == 0.0 { y } else { round3(y + rng.random_range(-jit..=jit)) })
+                let ty = if jit == 0.0 { y } else { round3(y + rng.random_range(-jit..=jit)) };
+                let ty = if f >= 0.70 && rng.random_bool(0.50) { (ty * 4.0).round() / 4.0 } else { ty };
+                (jx, ty)
             } else {
-                (if jit == 0.0 { x } else { round3(x + rng.random_range(-jit..=jit)) }, jy)
+                let tx = if jit == 0.0 { x } else { round3(x + rng.random_range(-jit..=jit)) };
+                let tx = if f >= 0.70 && rng.random_bool(0.50) { (tx * 4.0).round() / 4.0 } else { tx };
+                (tx, jy)
             };
             let nr = if p.parts[i].can_rotate
                 && !p.reg_axis_exempt.get(i).copied().unwrap_or(false)
-                && rng.random_bool(0.70)
+                && rng.random_bool(0.85)
             {
                 (jr & 1) | (r & 2)
             } else {
@@ -672,66 +676,122 @@ pub fn anneal_soft_tunnel(
     stats
 }
 
-/// Deterministic post-SA Rail-Snap pass: snaps near-aligned same-group passives (within 0.20 mm
-/// of a peer within 5.0 mm) onto exact peer X or Y coordinates when strictly legal and non-worsening.
+/// Deterministic post-SA Rail-Snap & Local-Axis pass: snaps near-aligned same-group passives
+/// (within 0.45 mm of a peer within 10.0 mm) onto exact peer X or Y coordinates and harmonizes
+/// local neighbor orientations when strictly legal, precision-preserving, and non-worsening.
 pub fn rail_snap_pass(p: &mut Problem) -> usize {
     if p.w_reg <= 0.0 || p.reg_members.len() <= 1 {
         return 0;
     }
     let mut snapped = 0usize;
-    let max_snap = 0.22_f64;
-    let rad2 = 25.0_f64;
+    let max_snap = 0.45_f64;
+    let rad2 = 100.0_f64;
+    let coh_rad2 = 64.0_f64;
     let n_groups = p.reg_members.len();
-    for g in 1..n_groups {
-        let members = p.reg_members[g].clone();
-        if members.len() < 2 {
-            continue;
-        }
-        for &i in &members {
-            if p.parts[i].fixed {
+    for _round in 0..2 {
+        let mut round_snapped = 0usize;
+        for g in 1..n_groups {
+            let members = p.reg_members[g].clone();
+            if members.len() < 2 {
                 continue;
             }
-            let (ix, iy, ir) = (p.parts[i].x, p.parts[i].y, p.parts[i].r);
-            let mut best_cand: Option<(f64, f64, f64)> = None;
-            for &j in &members {
-                if j == i {
+            for &i in &members {
+                if p.parts[i].fixed {
                     continue;
                 }
-                let (jx, jy) = (p.parts[j].x, p.parts[j].y);
-                let dx = (jx - ix).abs();
-                let dy = (jy - iy).abs();
-                if dx * dx + dy * dy > rad2 {
-                    continue;
+                let (ix, iy, ir) = (p.parts[i].x, p.parts[i].y, p.parts[i].r);
+                let mut best_cand: Option<(f64, f64, f64)> = None;
+                let mut axis_votes = [0usize; 2];
+                for &j in &members {
+                    if j == i {
+                        continue;
+                    }
+                    let (jx, jy, jr) = (p.parts[j].x, p.parts[j].y, p.parts[j].r);
+                    let dx = (jx - ix).abs();
+                    let dy = (jy - iy).abs();
+                    let d2 = dx * dx + dy * dy;
+                    if d2 > rad2 {
+                        continue;
+                    }
+                    if dx > 1e-4 && dx <= max_snap && best_cand.is_none_or(|c| dx < c.2) {
+                        best_cand = Some((jx, iy, dx));
+                    }
+                    if dy > 1e-4 && dy <= max_snap && best_cand.is_none_or(|c| dy < c.2) {
+                        best_cand = Some((ix, jy, dy));
+                    }
+                    if d2 <= coh_rad2 {
+                        axis_votes[(jr & 1) as usize] += 1;
+                    }
                 }
-                if dx > 1e-4 && dx <= max_snap && best_cand.is_none_or(|c| dx < c.2) {
-                    best_cand = Some((jx, iy, dx));
+                let cur_r = ir;
+                if let Some((nx, ny, _)) = best_cand
+                    && p.can_place_at(i, nx, ny, cur_r, None)
+                {
+                    let before = p.cost();
+                    let pol_before = p.polarity_cost();
+                    let chain_before = p.chain_cost();
+                    let pair_before = p.pair_cost();
+                    let front_before = p.front_cost();
+                    let vg_before = p.via_gap_cost();
+                    let dom_before = p.domain_cost();
+                    let undo = p.apply_pose(i, nx, ny, cur_r);
+                    let precision_ok = p.polarity_cost() <= pol_before + 1e-9
+                        && p.chain_cost() <= chain_before + 1e-9
+                        && p.pair_cost() <= pair_before + 1e-9
+                        && p.front_cost() <= front_before + 1e-9
+                        && p.via_gap_cost() <= vg_before + 1e-9
+                        && p.domain_cost() <= dom_before + 1e-9;
+                    if precision_ok && p.cost() <= before + 1e-6 {
+                        snapped += 1;
+                        round_snapped += 1;
+                    } else {
+                        p.undo(undo);
+                    }
                 }
-                if dy > 1e-4 && dy <= max_snap && best_cand.is_none_or(|c| dy < c.2) {
-                    best_cand = Some((ix, jy, dy));
+                // Local orientation harmonization (strictly guarded against polarity/pair/chain/domain regressions).
+                if p.parts[i].can_rotate {
+                    let own_ax = (cur_r & 1) as usize;
+                    let other_ax = 1 - own_ax;
+                    if axis_votes[other_ax] > axis_votes[own_ax] {
+                        let (cx, cy) = body_center(&p.parts[i]);
+                        let mut best_rot: Option<(f64, f64, u8, f64)> = None;
+                        for cand_r in [other_ax as u8, (other_ax as u8) | 2] {
+                            let (rx, ry) = pose_for_center(&p.parts[i], cx, cy, cand_r);
+                            if !p.can_place_at(i, rx, ry, cand_r, None) {
+                                continue;
+                            }
+                            let before = p.cost();
+                            let pol_before = p.polarity_cost();
+                            let chain_before = p.chain_cost();
+                            let pair_before = p.pair_cost();
+                            let front_before = p.front_cost();
+                            let vg_before = p.via_gap_cost();
+                            let dom_before = p.domain_cost();
+                            let undo = p.apply_pose(i, rx, ry, cand_r);
+                            let after = p.cost();
+                            let ok = p.polarity_cost() <= pol_before + 1e-9
+                                && p.chain_cost() <= chain_before + 1e-9
+                                && p.pair_cost() <= pair_before + 1e-9
+                                && p.front_cost() <= front_before + 1e-9
+                                && p.via_gap_cost() <= vg_before + 1e-9
+                                && p.domain_cost() <= dom_before + 1e-9
+                                && after < before - 1e-6;
+                            p.undo(undo);
+                            if ok && best_rot.is_none_or(|b| after < b.3) {
+                                best_rot = Some((rx, ry, cand_r, after));
+                            }
+                        }
+                        if let Some((rx, ry, nr, _)) = best_rot {
+                            let _ = p.apply_pose(i, rx, ry, nr);
+                            snapped += 1;
+                            round_snapped += 1;
+                        }
+                    }
                 }
             }
-            if let Some((nx, ny, _)) = best_cand {
-                if !p.can_place_at(i, nx, ny, ir, None) {
-                    continue;
-                }
-                let before = p.cost();
-                let pol_before = p.polarity_cost();
-                let chain_before = p.chain_cost();
-                let pair_before = p.pair_cost();
-                let front_before = p.front_cost();
-                let vg_before = p.via_gap_cost();
-                let undo = p.apply_pose(i, nx, ny, ir);
-                let precision_ok = p.polarity_cost() <= pol_before + 1e-9
-                    && p.chain_cost() <= chain_before + 1e-9
-                    && p.pair_cost() <= pair_before + 1e-9
-                    && p.front_cost() <= front_before + 1e-9
-                    && p.via_gap_cost() <= vg_before + 1e-9;
-                if precision_ok && p.cost() <= before + 1e-6 {
-                    snapped += 1;
-                } else {
-                    p.undo(undo);
-                }
-            }
+        }
+        if round_snapped == 0 {
+            break;
         }
     }
     snapped

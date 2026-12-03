@@ -894,6 +894,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
     reservations_used = variant in ("reserve", "combined", "combined_s2")
     congestion_refinement = None
     passive_alignment = None
+    orderliness_polish = None
     rigid_macros = info.get("rigid_macros") or {}
     if use_floorplan and not rigid_macros.get("corridors", {}).get("total") and not any(_legality_key(info)):
         placed, audit, congestion_refinement = _refine_congestion(
@@ -966,16 +967,26 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
                     }
             info.setdefault("cost_final_stage", "before_passive_alignment")
             passive_alignment["output_metrics"] = _floorplan_metrics(placed, intent)
+        blocked = blocked_exits(audit)
+        placed, orderliness_polish = decap.polish_orderliness(
+            placed, intent, refine_fixed, preserve_escapes=preserve_align,
+        )
+        if orderliness_polish["moved"]:
+            audit = measure(placed)
+            info.setdefault("cost_final_stage", "before_orderliness_polish")
+            orderliness_polish["output_metrics"] = _floorplan_metrics(placed, intent)
     info["pathfinder"] = congestion.summary(placed)
     info["congestion_refinement"] = congestion_refinement
     info["passive_alignment"] = passive_alignment
+    info["orderliness_polish"] = orderliness_polish
     info["floorplan"] = {"requested": use_floorplan, "reservations_used": reservations_used,
                          "reserved_pad_count": sum(map(len, selected.values())) if reservations_used else 0,
                          "selected_variant": variant, "quality_guard": comparisons.get(variant),
                          "comparisons": comparisons, "escape": audit, "iteration_budget_divisor": divisor,
                          "parallel_workers": workers,
                          "decap_refinement": tail_refinement, "congestion_refinement": congestion_refinement,
-                         "passive_alignment": passive_alignment}
+                         "passive_alignment": passive_alignment,
+                         "orderliness_polish": orderliness_polish}
     for row in anchors:
         ref = row["ref"]
         placed.fp(ref).locked = original.fp(ref).locked

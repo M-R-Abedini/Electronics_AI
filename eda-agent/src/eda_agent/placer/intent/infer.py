@@ -397,8 +397,30 @@ class Inference:
 
     def supply_pins(self, ref: str, net: str) -> int:
         """Pins of ``ref`` that draw supply from ``net`` (power-input type or a supply pin name)."""
-        return sum(1 for p in self.f.fp[ref].pads if p.net == net and pin_type(p) != "power_out"
-                   and (pin_type(p) in ("power", "power_in") or POWER_FN.match(fn(p))))
+        fp = self.f.fp[ref]
+        explicit = sum(
+            1
+            for p in fp.pads
+            if p.net == net
+            and pin_type(p) != "power_out"
+            and (pin_type(p) in ("power", "power_in") or POWER_FN.match(fn(p)))
+        )
+        if explicit > 0:
+            return explicit
+        # Fallback for PCBs without schematic pin metadata (e.g. post-route copies, Altium imports):
+        # if ``net`` is a known power rail and this IC also touches a ground net (and has no explicit
+        # pin metadata contradicting power_in, nor sources ``net``), count its rail-connected pads.
+        if net in self.f.rails and ref not in self.sources.get(net, ()):
+            has_gnd = any(p.net in self.f.grounds for p in fp.pads)
+            if has_gnd:
+                unannotated = sum(
+                    1
+                    for p in fp.pads
+                    if p.net == net and not p.pin_type and not p.function
+                )
+                if unannotated > 0:
+                    return unannotated
+        return 0
 
     def loads(self, net: str) -> list[str]:
         """ICs that draw supply from ``net`` (ESD arrays only clamp it)."""
@@ -485,7 +507,8 @@ class Inference:
             rail = target.get("net")
             if part["role"]["value"] != "decap" or not rail or target.get("ref"):
                 continue
-            candidates = target.get("candidates", []) + self.f.parts_on(rail, ("connector",))
+            ic_cands = list(target.get("candidates", []))
+            candidates = ic_cands if ic_cands else self.f.parts_on(rail, ("connector",))
             if schematic := self._schematic_decap_target(ref, rail, candidates):
                 part["target"] = schematic
 

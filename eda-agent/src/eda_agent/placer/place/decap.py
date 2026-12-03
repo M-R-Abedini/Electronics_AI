@@ -1592,3 +1592,730 @@ def align_passives(board: Board, intent: dict | None, fixed: set[str], *,
 
     report.update(after=metrics.regularity(result), trials=trials, moved=moved)
     return (result if moved else board), report
+
+
+def _orderliness_bucket(fp: Footprint) -> str | None:
+    """Physical package-size bucket for unified passive, signal-diode, and LED-bar alignment."""
+    from .problem import local_box
+
+    lib_val = f"{fp.lib_id} {fp.value}".lower()
+    if fp.prefix in ("D", "LED", "LD") and len(fp.pads) <= 4 and ("led" in lib_val or fp.prefix in ("LED", "LD")):
+        return "led_bar"
+    has_th = any(p.kind == "thru_hole" for p in fp.pads)
+    lx0, ly0, lx1, ly1 = local_box(fp)
+    long_mm = max(lx1 - lx0, ly1 - ly0)
+    if fp.prefix in metrics.PASSIVE_PREFIXES and len(fp.pads) <= 3:
+        if has_th:
+            return "tht_s" if long_mm <= 7.0 else ("tht_m" if long_mm <= 13.0 else "tht_l")
+        if long_mm <= 1.85:
+            return "smd_micro"
+        if long_mm <= 3.15:
+            return "smd_0603"
+        if long_mm <= 4.30:
+            return "smd_0805"
+        if long_mm <= 6.20:
+            return "smd_1206"
+        return "smd_large"
+    if fp.prefix == "D" and len(fp.pads) <= 3:
+        if any(tok in lib_val for tok in ("tvs", "smb", "smc", "sma", "smf", "to-", "d2pak", "dpak", "bridge")):
+            return None
+        if has_th and long_mm <= 13.0:
+            return "tht_s" if long_mm <= 7.0 else "tht_m"
+        if not has_th and long_mm <= 4.30:
+            return "smd_0603" if long_mm <= 3.15 else "smd_0805"
+    return None
+
+
+def _snap_grid(val: float, step: float) -> float:
+    return round(round(val / step) * step, 4)
+
+
+def polish_orderliness(
+    board: Board,
+    intent: dict | None,
+    fixed: set[str],
+    *,
+    preserve_escapes: Callable[..., bool] | None = None,
+    time_budget_s: float = 12.0,
+) -> tuple[Board, dict]:
+    """Guarded deterministic 3-stage post-SA orderliness polish pass.
+
+    1. Local Decap/ESD/Crystal-Load snugger on a 0.25 mm grid beside target IC pins.
+    2. Unified multi-package bank centerline snapping, local axis coherence, and uniform pitch equalization.
+    3. IC datum rail alignment and atomic-rail + individual 0.25 mm / 0.10 mm manufacturing grid snap.
+    """
+    from ..eval.senior_scorecard import audit_blocked_ic_fronts, audit_pad_polarity
+    from ..ir import is_ground_net as _is_gnd
+
+    report: dict = {
+        "snugged": [],
+        "bank_aligned": [],
+        "axis_aligned": [],
+        "pitch_equalized": [],
+        "ic_aligned": [],
+        "grid_snapped": [],
+        "moved": [],
+    }
+    if not board.footprints:
+        return board, report
+
+    deadline = time.monotonic() + time_budget_s
+    result = board.copy()
+    by_ref = {fp.ref: fp for fp in result.footprints}
+    dom_regions = domains.ref_regions(result, fixed)
+    clr_guard = domains.make_clearance_guard(result)
+    side_obs = _side_obstacles_by_side(result, fixed)
+    obs_locals = _local_obs_boxes(board)
+    outline = legality.board_polygon(result)
+    outline_bounds = outline.bounds if outline is not None else None
+
+    boxes_cache: dict[str, tuple[tuple[float, float, float], Box]] = {}
+
+    def box(fp: Footprint) -> Box:
+        pose = (fp.x, fp.y, fp.rotation)
+        cached = boxes_cache.get(fp.ref)
+        if cached is None or cached[0] != pose:
+            cached = boxes_cache[fp.ref] = (pose, fp.box())
+        return cached[1]
+
+    spatial_grid = _SpatialBoxes(result.footprints, box)
+
+    def blockers(fp: Footprint) -> list | None:
+        return _find_blockers(
+            result, fp, outline_bounds, box,
+            side_obstacles=side_obs, grid=spatial_grid, obs_locals=obs_locals,
+        )
+
+    tracker = CrossingTracker(result)
+    init_crossings = tracker.total
+    reg_tracker = _RegTracker(result)
+    best_reg = metrics.regularity(result)
+    res_d, cand_d, before_res, before_all = _measure(result, intent or {})
+    has_res, has_all = bool(res_d), bool(res_d or cand_d)
+    decap_refs = set(res_d) | set(cand_d)
+
+    # Non-plane, non-GND net membership for fast local HPWL guards.
+    plane_nets = metrics.zone_nets(result)
+    hpwl_net_pads: dict[str, list[tuple[Footprint, object]]] = defaultdict(list)
+    part_hpwl_nets: dict[str, list[str]] = defaultdict(list)
+    for fp in result.footprints:
+        seen_n: set[str] = set()
+        for p in fp.pads:
+            if p.net and p.net not in plane_nets and not _is_gnd(p.net):
+                hpwl_net_pads[p.net].append((fp, p))
+                if p.net not in seen_n:
+                    seen_n.add(p.net)
+                    part_hpwl_nets[fp.ref].append(p.net)
+
+    def _local_hpwl(moved_fps: tuple[Footprint, ...]) -> float:
+        touched: set[str] = set()
+        for fp in moved_fps:
+            touched.update(part_hpwl_nets.get(fp.ref, ()))
+        total = 0.0
+        for n in touched:
+            pts = [f.pad_world(p) for f, p in hpwl_net_pads[n]]
+            if len(pts) >= 2:
+                xs = [pt[0] for pt in pts]
+                ys = [pt[1] for pt in pts]
+                total += (max(xs) - min(xs)) + (max(ys) - min(ys))
+        return total
+
+    # Precision non-regression guards (polarity, matched pairs, chains, blocked IC fronts).
+    parts_meta = (intent or {}).get("parts") or {}
+    ic_pads_by_net: dict[str, list[tuple[float, float]]] = {}
+    for fp in result.footprints:
+        if len(fp.pads) >= 8 and fp.prefix not in ("J", "P", "H", "MH", "TP", "CN", "CON"):
+            for p in fp.pads:
+                if p.net and not _is_gnd(p.net):
+                    ic_pads_by_net.setdefault(p.net, []).append(fp.pad_world(p))
+
+    polarity_specs: dict[str, tuple[object, object, list[tuple[float, float]]]] = {}
+    for fp in result.footprints:
+        if len(fp.pads) != 2 or _passive_prefix(fp.ref) not in ("C", "R", "L", "FB", "D"):
+            continue
+        gp = [p for p in fp.pads if p.net and _is_gnd(p.net)]
+        sp = [p for p in fp.pads if p.net and not _is_gnd(p.net)]
+        if len(gp) != 1 or len(sp) != 1:
+            continue
+        tref = ((parts_meta.get(fp.ref) or {}).get("target") or {}).get("value", {}).get("ref")
+        cands = (
+            [by_ref[tref].pad_world(p) for p in by_ref[tref].pads if p.net == sp[0].net]
+            if (tref and tref in by_ref)
+            else []
+        ) or ic_pads_by_net.get(sp[0].net, [])
+        if cands:
+            polarity_specs[fp.ref] = (sp[0], gp[0], cands)
+
+    def _is_backwards(fp_item: Footprint) -> bool:
+        spec = polarity_specs.get(fp_item.ref)
+        if spec is None:
+            return False
+        sp, gp, cands = spec
+        txy = min(cands, key=lambda q: math.dist((fp_item.x, fp_item.y), q))
+        d_sig = math.dist(fp_item.pad_world(sp), txy)
+        d_gnd = math.dist(fp_item.pad_world(gp), txy)
+        return min(d_sig, d_gnd) <= 10.0 and (d_gnd + 0.05 < d_sig)
+
+    base_backwards = {r for r in polarity_specs if _is_backwards(by_ref[r])}
+    init_pol_total = audit_pad_polarity(result, intent)["backwards_count"]
+    base_blocked_fronts = audit_blocked_ic_fronts(result)["blocked_count"]
+
+    matched_pairs: list[tuple[str, str]] = []
+    for mp in (intent or {}).get("matched_pairs", []):
+        mv = mp.get("value") or {}
+        if mv.get("ref_a") in by_ref and mv.get("ref_b") in by_ref:
+            matched_pairs.append((mv["ref_a"], mv["ref_b"]))
+    pair_partners: dict[str, list[str]] = defaultdict(list)
+    for ra, rb in matched_pairs:
+        pair_partners[ra].append(rb)
+        pair_partners[rb].append(ra)
+    base_pair_axis_ok = {
+        (ra, rb): (round(by_ref[ra].rotation) % 180 == round(by_ref[rb].rotation) % 180)
+        for ra, rb in matched_pairs
+    }
+
+    chain_lists: list[list[str]] = [
+        [r for r in (c.get("value") or {}).get("refs", ()) if r in by_ref]
+        for c in (intent or {}).get("chains", [])
+    ]
+    chain_lists = [ch for ch in chain_lists if len(ch) >= 3]
+    part_chains: dict[str, list[int]] = defaultdict(list)
+    for ci, ch in enumerate(chain_lists):
+        for r in ch:
+            part_chains[r].append(ci)
+
+    def _chain_backtrack(ch_refs: list[str]) -> float:
+        ax, ay = by_ref[ch_refs[0]].x, by_ref[ch_refs[0]].y
+        bx, by = by_ref[ch_refs[-1]].x, by_ref[ch_refs[-1]].y
+        span = math.hypot(bx - ax, by - ay)
+        if span <= 1e-3:
+            return 0.0
+        ux, uy = (bx - ax) / span, (by - ay) / span
+        prev, bt = 0.0, 0.0
+        for r in ch_refs[1:]:
+            pfp = by_ref[r]
+            proj = (pfp.x - ax) * ux + (pfp.y - ay) * uy
+            if proj < prev:
+                bt += prev - proj
+            prev = proj
+        return bt
+
+    base_chain_bt = [_chain_backtrack(ch) for ch in chain_lists]
+    # _try_commit already strictly forbids backwards polarity flips and decap-budget regressions,
+    # so Stage 2b only needs to exempt matched pairs and explicit signal chains from axis flips.
+    axis_exempt_refs = set(pair_partners) | set(part_chains)
+
+    def _precision_ok(moved_fps: tuple[Footprint, ...]) -> bool:
+        for f in moved_fps:
+            if f.ref in polarity_specs and f.ref not in base_backwards and _is_backwards(f):
+                return False
+            for partner in pair_partners.get(f.ref, ()):
+                pk = (f.ref, partner) if (f.ref, partner) in base_pair_axis_ok else (partner, f.ref)
+                if base_pair_axis_ok.get(pk) and (
+                    round(f.rotation) % 180 != round(by_ref[partner].rotation) % 180
+                ):
+                    return False
+            for ci in part_chains.get(f.ref, ()):
+                if _chain_backtrack(chain_lists[ci]) > base_chain_bt[ci] + 0.05:
+                    return False
+        return True
+
+    def _check_preserve(moved_fps: tuple[Footprint, ...], orig_boxes: list[tuple[float, float, float, float, str]]) -> bool:
+        if preserve_escapes is None:
+            return True
+        all_boxes = list(orig_boxes) + [(*box(f), f.side) for f in moved_fps]
+        try:
+            return bool(preserve_escapes(result, moved_boxes=all_boxes))
+        except TypeError:
+            return bool(preserve_escapes(result))
+
+    moved_set: set[str] = set()
+
+    def _record_moved(refs: list[str], stage_key: str) -> None:
+        for r in refs:
+            if r not in report[stage_key]:
+                report[stage_key].append(r)
+            if r not in moved_set:
+                moved_set.add(r)
+                report["moved"].append(r)
+
+    def _try_commit(
+        moved_fps: tuple[Footprint, ...],
+        new_poses: list[tuple[float, float, float]],
+        *,
+        check_decap: bool = True,
+        max_hpwl_delta: float | None = 1.5,
+        check_fronts: bool = False,
+        require_reg_non_regress: bool = True,
+    ) -> bool:
+        nonlocal best_reg, before_res, before_all, base_blocked_fronts
+        if time.monotonic() >= deadline:
+            return False
+        saved = [(f.x, f.y, f.rotation) for f in moved_fps]
+        orig_boxes = [(*box(f), f.side) for f in moved_fps]
+        base_hpwl = _local_hpwl(moved_fps) if max_hpwl_delta is not None else 0.0
+        query, commit = tracker.prepare(moved_fps)
+        for f, (nx, ny, nr) in zip(moved_fps, new_poses, strict=True):
+            f.x, f.y, f.rotation = nx, ny, nr
+
+        def _revert() -> bool:
+            for f, (ox, oy, orot) in zip(moved_fps, saved, strict=True):
+                f.x, f.y, f.rotation = ox, oy, orot
+            return False
+
+        for f in moved_fps:
+            if blockers(f) != []:
+                return _revert()
+        if not _precision_ok(moved_fps):
+            return _revert()
+        if max_hpwl_delta is not None and _local_hpwl(moved_fps) > base_hpwl + max_hpwl_delta:
+            return _revert()
+        nr_reg = reg_tracker.evaluate(moved_fps)
+        if (require_reg_non_regress and best_reg.get("n", 0) > 0
+                and nr_reg.get("aligned_fraction", 0.0) < best_reg.get("aligned_fraction", 0.0) - 1e-9):
+            return _revert()
+        nc, nmap = query()
+        if nc > tracker.total:
+            return _revert()
+        if check_decap and any(f.ref in decap_refs for f in moved_fps):
+            ok_d, _n_res, _n_all = _decap_ok(result, intent, has_res, has_all, before_res, before_all)
+            if not ok_d:
+                return _revert()
+        if any(_touches_same_side_neighbor(result, f) for f in moved_fps):
+            return _revert()
+        if not domains.footprints_in_domains(moved_fps, dom_regions):
+            return _revert()
+        if clr_guard is not None and not clr_guard(result, moved_fps):
+            return _revert()
+        if not _local_legal(result, moved_fps, fixed, outline_bounds):
+            return _revert()
+        if not _check_preserve(moved_fps, orig_boxes):
+            return _revert()
+        if check_fronts:
+            new_bf = audit_blocked_ic_fronts(result)["blocked_count"]
+            if new_bf > base_blocked_fronts:
+                return _revert()
+            base_blocked_fronts = new_bf
+        commit(nc, nmap)
+        reg_tracker.commit(moved_fps)
+        for f in moved_fps:
+            spatial_grid.update(f)
+        best_reg = nr_reg if best_reg.get("n", 0) > 0 else best_reg
+        return True
+
+    # ------------------------------------------------------------------ Stage 1: Decap / ESD / Crystal-Load Snugger
+    snug_targets: list[tuple[float, Footprint, object, object | None, list[tuple[float, float]]]] = []
+    for ref, meta in sorted(parts_meta.items()):
+        if ref in fixed or ref not in by_ref or by_ref[ref].locked:
+            continue
+        rc = meta.get("role")
+        tc = meta.get("target")
+        if not rc or model.is_uncertain(rc):
+            continue
+        role_v = rc.get("value")
+        if role_v not in ("decap", "esd", "crystal_load_cap") or not tc:
+            continue
+        tv = tc.get("value") or {}
+        t_refs = [tv["ref"]] if tv.get("ref") else list(tv.get("candidates") or ())
+        t_refs = [r for r in t_refs if r in by_ref and r != ref]
+        if not t_refs:
+            continue
+        fp = by_ref[ref]
+        req_net = tv.get("net")
+        pin_nums = set(tv.get("pins") or ()) if tv.get("ref") else set()
+        sig_pads = [p for p in fp.pads if p.net and not _is_gnd(p.net) and (not req_net or p.net == req_net)]
+        gnd_pads = [p for p in fp.pads if p.net and _is_gnd(p.net)]
+        if not sig_pads:
+            continue
+        sig_pad = sig_pads[0]
+        gnd_pad = gnd_pads[0] if len(gnd_pads) == 1 else None
+        t_pts: list[tuple[float, float]] = []
+        for tr in t_refs:
+            tfp = by_ref[tr]
+            for tp, txy in tfp.pads_world():
+                if tp.net == sig_pad.net and (not pin_nums or tp.number in pin_nums):
+                    t_pts.append(txy)
+        if not t_pts:
+            continue
+        sp_xy = fp.pad_world(sig_pad)
+        d0 = min(math.dist(sp_xy, pt) for pt in t_pts)
+        if 1.35 < d0 <= 18.0:
+            snug_targets.append((d0, fp, sig_pad, gnd_pad, t_pts))
+
+    snug_targets.sort(key=lambda row: (-row[0], row[1].ref))
+    for d0, fp, sig_pad, gnd_pad, t_pts in snug_targets:
+        if time.monotonic() >= deadline:
+            break
+        t_pts_sorted = sorted(t_pts, key=lambda pt: math.dist((fp.x, fp.y), pt))[:2]
+        r_lim = min(4.25, d0 - 0.20)
+        if r_lim < 0.50:
+            continue
+        n_steps = int(r_lim / 0.25)
+        cands_s1: list[tuple[float, float, float, float]] = []
+        seen_s1: set[tuple[float, float, float]] = set()
+        for tx, ty in t_pts_sorted:
+            bx0 = _snap_grid(tx, 0.25)
+            by0 = _snap_grid(ty, 0.25)
+            for ix in range(-n_steps, n_steps + 1):
+                gx = round(bx0 + ix * 0.25, 4)
+                dx_g = gx - tx
+                if abs(dx_g) > r_lim + 1.0:
+                    continue
+                for iy in range(-n_steps, n_steps + 1):
+                    gy = round(by0 + iy * 0.25, 4)
+                    if math.hypot(dx_g, gy - ty) > r_lim + 1.0:
+                        continue
+                    for rot in (0.0, 90.0, 180.0, 270.0):
+                        key_s = (gx, gy, rot)
+                        if key_s in seen_s1:
+                            continue
+                        seen_s1.add(key_s)
+                        s_xy = transform(sig_pad.local, (gx, gy), rot)
+                        d_sig = min(math.dist(s_xy, pt) for pt in t_pts)
+                        if d_sig >= d0 - 0.22:
+                            continue
+                        if gnd_pad is not None:
+                            g_xy = transform(gnd_pad.local, (gx, gy), rot)
+                            d_gnd = min(math.dist(g_xy, pt) for pt in t_pts)
+                            if d_gnd + 0.05 < d_sig:
+                                continue
+                        cands_s1.append((d_sig, gx, gy, rot))
+        cands_s1.sort(key=lambda row: (round(row[0], 4), row[1], row[2], row[3]))
+        legal_checked = 0
+        saved_s1 = (fp.x, fp.y, fp.rotation)
+        for d_sig, gx, gy, rot in cands_s1:
+            if legal_checked >= 32 or time.monotonic() >= deadline:
+                break
+            fp.x, fp.y, fp.rotation = gx, gy, rot
+            is_clear = blockers(fp) == []
+            fp.x, fp.y, fp.rotation = saved_s1
+            if not is_clear:
+                continue
+            legal_checked += 1
+            allow_reg_relax = (d0 - d_sig) >= 0.65
+            if _try_commit(
+                (fp,), [(gx, gy, rot)],
+                check_decap=True, max_hpwl_delta=None,
+                check_fronts=True, require_reg_non_regress=not allow_reg_relax,
+            ):
+                _record_moved([fp.ref], "snugged")
+                _rd, _cd, before_res, before_all = _measure(result, intent or {})
+                break
+
+    # ------------------------------------------------------------------ Stage 2: Unified Passive/LED Bank Polish
+    buckets: dict[tuple[str, str], list[Footprint]] = defaultdict(list)
+    for fp in sorted(result.footprints, key=lambda f: f.ref):
+        bk = _orderliness_bucket(fp)
+        if bk is not None:
+            buckets[(bk, fp.side)].append(fp)
+
+    # 2a: Bank centerline rail detection and 0.25 mm median rail snapping.
+    for _bkey, grp in sorted(buckets.items()):
+        if len(grp) < 2 or time.monotonic() >= deadline:
+            continue
+
+        def _cluster_axis(items: list[Footprint], axis: str, tol: float, span: float) -> list[list[Footprint]]:
+            n = len(items)
+            adj: list[list[int]] = [[] for _ in range(n)]
+            for i in range(n):
+                for j in range(i + 1, n):
+                    dx = abs(items[i].x - items[j].x)
+                    dy = abs(items[i].y - items[j].y)
+                    if (axis == "y" and dy <= tol and dx <= span) or (axis == "x" and dx <= tol and dy <= span):
+                        adj[i].append(j)
+                        adj[j].append(i)
+            seen = [False] * n
+            comps: list[list[Footprint]] = []
+            for i in range(n):
+                if seen[i] or not adj[i]:
+                    continue
+                stack = [i]
+                seen[i] = True
+                comp: list[Footprint] = []
+                while stack:
+                    u = stack.pop()
+                    comp.append(items[u])
+                    for v in adj[u]:
+                        if not seen[v]:
+                            seen[v] = True
+                            stack.append(v)
+                if len(comp) >= 2:
+                    comp.sort(key=lambda item, ax=axis: (item.x if ax == "y" else item.y, item.ref))
+                    comps.append(comp)
+            return comps
+
+        h_banks = [("y", c) for c in _cluster_axis(grp, "y", 0.65, 10.0)]
+        v_banks = [("x", c) for c in _cluster_axis(grp, "x", 0.65, 10.0)]
+        all_banks = sorted(
+            h_banks + v_banks,
+            key=lambda item: (
+                -len(item[1]),
+                max((f.y if item[0] == "y" else f.x) for f in item[1])
+                - min((f.y if item[0] == "y" else f.x) for f in item[1]),
+                tuple(f.ref for f in item[1]),
+            ),
+        )
+        snapped_bank_axis: dict[str, str] = {}
+        for axis, comp in all_banks:
+            if time.monotonic() >= deadline:
+                break
+            vals = [f.y if axis == "y" else f.x for f in comp]
+            if max(vals) - min(vals) <= 0.045:
+                # Already aligned; try clean 0.25 mm rail shift only if all members are movable.
+                if not any(f.ref in fixed or f.locked for f in comp):
+                    med_v = sorted(vals)[len(vals) // 2]
+                    rail_v = _snap_grid(med_v, 0.25)
+                    if 1e-4 < abs(rail_v - med_v) <= 0.13:
+                        poses_b = [
+                            (f.x, rail_v, f.rotation) if axis == "y" else (rail_v, f.y, f.rotation)
+                            for f in comp
+                        ]
+                        if _try_commit(tuple(comp), poses_b, max_hpwl_delta=0.5 * len(comp)):
+                            _record_moved([f.ref for f in comp], "bank_aligned")
+                continue
+            fixed_members = [f for f in comp if f.ref in fixed or f.locked]
+            if fixed_members:
+                rail_v = round(fixed_members[0].y if axis == "y" else fixed_members[0].x, 4)
+            else:
+                med_v = sorted(vals)[len(vals) // 2]
+                g25 = _snap_grid(med_v, 0.25)
+                rail_v = g25 if all(abs(v - g25) <= 0.85 for v in vals) else round(med_v, 4)
+            for f in comp:
+                if f.ref in fixed or f.locked or snapped_bank_axis.get(f.ref) == axis:
+                    continue
+                cur_v = f.y if axis == "y" else f.x
+                if abs(cur_v - rail_v) <= 1e-4 or abs(cur_v - rail_v) > 0.85:
+                    continue
+                nx, ny = (f.x, rail_v) if axis == "y" else (rail_v, f.y)
+                if _try_commit((f,), [(nx, ny, f.rotation)], max_hpwl_delta=1.5):
+                    snapped_bank_axis[f.ref] = axis
+                    _record_moved([f.ref], "bank_aligned")
+
+        # Pull stray near-aligned members (within 1.1 mm of a peer within 10 mm) onto peer rail.
+        for a in grp:
+            if a.ref in fixed or a.locked or time.monotonic() >= deadline:
+                continue
+            already = any(
+                b is not a
+                and math.hypot(a.x - b.x, a.y - b.y) <= 10.0
+                and (abs(a.x - b.x) <= 0.05 or abs(a.y - b.y) <= 0.05)
+                for b in grp
+            )
+            if already:
+                continue
+            cands_stray: list[tuple[float, float, float]] = []
+            for b in grp:
+                if b is a:
+                    continue
+                dx, dy = abs(a.x - b.x), abs(a.y - b.y)
+                if math.hypot(dx, dy) > 10.0:
+                    continue
+                if 0.05 < dx <= 1.1:
+                    cands_stray.append((dx, round(b.x, 4), a.y))
+                if 0.05 < dy <= 1.1:
+                    cands_stray.append((dy, a.x, round(b.y, 4)))
+            cands_stray.sort(key=lambda row: (round(row[0], 4), row[1], row[2]))
+            for _d, nx, ny in cands_stray[:6]:
+                if _try_commit((a,), [(nx, ny, a.rotation)], max_hpwl_delta=1.5):
+                    _record_moved([a.ref], "bank_aligned")
+                    break
+
+        # 2b: Local neighbor orientation coherence (within 8.0 mm, co-linear neighbors double-weighted).
+        bucket_votes = [0.0, 0.0]
+        for b in grp:
+            ax_b = 0 if (round(b.rotation) % 180) == 0 else 1
+            bucket_votes[ax_b] += 1.5 if (b.ref in fixed or b.locked) else 1.0
+        for a in grp:
+            if a.ref in fixed or a.locked or a.ref in axis_exempt_refs or time.monotonic() >= deadline:
+                continue
+            cur_ax = 0 if (round(a.rotation) % 180) == 0 else 1
+            votes = [0.0, 0.0]
+            for b in grp:
+                if b is a:
+                    continue
+                dx, dy = abs(a.x - b.x), abs(a.y - b.y)
+                if dx * dx + dy * dy > 64.0:
+                    continue
+                ax_b = 0 if (round(b.rotation) % 180) == 0 else 1
+                w = 2.0 if min(dx, dy) <= 0.45 else 1.0
+                if b.ref in fixed or b.locked:
+                    w *= 1.5
+                votes[ax_b] += w
+            if votes[0] == 0.0 and votes[1] == 0.0:
+                votes = list(bucket_votes)
+            target_ax = 0 if votes[0] >= votes[1] else 1
+            if target_ax == cur_ax or votes[target_ax] <= votes[cur_ax] + 1e-6:
+                continue
+            cx, cy = _body_center_world(a)
+            rot_opts: list[tuple[float, float, float, float]] = []
+            saved_a = (a.x, a.y, a.rotation)
+            for rot_deg in (target_ax * 90.0, (target_ax * 90.0 + 180.0) % 360.0):
+                _set_body_center_pose(a, cx, cy, rot_deg)
+                rot_opts.append((_local_hpwl((a,)), a.x, a.y, a.rotation))
+            a.x, a.y, a.rotation = saved_a
+            rot_opts.sort(key=lambda row: (round(row[0], 4), row[3]))
+            for _h, rx, ry, rdeg in rot_opts:
+                if _try_commit((a,), [(rx, ry, rdeg)], max_hpwl_delta=1.5):
+                    _record_moved([a.ref], "axis_aligned")
+                    break
+
+        # 2c: Uniform pitch equalization for >= 3-member crisp horizontal/vertical banks.
+        for axis in ("y", "x"):
+            by_rail: list[list[Footprint]] = []
+            for fp in sorted(grp, key=lambda f: (f.y if axis == "y" else f.x, f.x if axis == "y" else f.y, f.ref)):
+                val = fp.y if axis == "y" else fp.x
+                placed_in = False
+                for rgrp in by_rail:
+                    rval = rgrp[0].y if axis == "y" else rgrp[0].x
+                    if abs(val - rval) <= 0.05:
+                        rgrp.append(fp)
+                        placed_in = True
+                        break
+                if not placed_in:
+                    by_rail.append([fp])
+            for rgrp in by_rail:
+                if len(rgrp) < 3 or time.monotonic() >= deadline:
+                    continue
+                rgrp.sort(key=lambda f: (f.x if axis == "y" else f.y, f.ref))
+                # Split into contiguous runs with consecutive gap <= 8.0 mm.
+                runs: list[list[Footprint]] = [[rgrp[0]]]
+                for fp in rgrp[1:]:
+                    prev_c = runs[-1][-1].x if axis == "y" else runs[-1][-1].y
+                    cur_c = fp.x if axis == "y" else fp.y
+                    if cur_c - prev_c <= 8.0:
+                        runs[-1].append(fp)
+                    else:
+                        runs.append([fp])
+                for run in runs:
+                    if len(run) < 3:
+                        continue
+                    coords = [f.x if axis == "y" else f.y for f in run]
+                    gaps = [coords[k + 1] - coords[k] for k in range(len(coords) - 1)]
+                    if max(gaps) - min(gaps) <= 0.12:
+                        continue
+                    avg_p = (coords[-1] - coords[0]) / (len(run) - 1)
+                    pitch = _snap_grid(avg_p, 0.25)
+                    if pitch < 0.5:
+                        pitch = _snap_grid(avg_p, 0.10)
+                    if pitch < 0.4:
+                        continue
+                    for idx_m in range(1, len(run) - 1):
+                        f = run[idx_m]
+                        if f.ref in fixed or f.locked:
+                            continue
+                        target_c = round(coords[0] + idx_m * pitch, 4)
+                        cur_c = f.x if axis == "y" else f.y
+                        if abs(target_c - cur_c) <= 0.04 or abs(target_c - cur_c) > 1.25:
+                            continue
+                        nx, ny = (target_c, f.y) if axis == "y" else (f.x, target_c)
+                        if _try_commit((f,), [(nx, ny, f.rotation)], max_hpwl_delta=1.5):
+                            _record_moved([f.ref], "pitch_equalized")
+
+    # ------------------------------------------------------------------ Stage 3: IC Datum Alignment & Grid Snap
+    # 3a: Align movable ICs onto shared horizontal/vertical datum rails (within 1.75 mm).
+    ic_skip_prefixes = {"J", "P", "H", "MH", "TP", "CN", "CON", "FID", "F", "C", "R", "L", "FB", "D", "LED", "LD"}
+    for side in ("F", "B"):
+        side_ics = [
+            fp for fp in result.footprints
+            if fp.side == side and len(fp.pads) >= 4 and fp.prefix not in ic_skip_prefixes
+        ]
+        if len(side_ics) < 2:
+            continue
+        side_ics.sort(key=lambda f: (0 if (f.ref in fixed or f.locked) else 1, -len(f.pads), f.ref))
+        for a in side_ics:
+            if a.ref in fixed or a.locked or time.monotonic() >= deadline:
+                continue
+            already_ic = any(
+                b is not a and (abs(a.x - b.x) <= 0.05 or abs(a.y - b.y) <= 0.05)
+                for b in side_ics
+            )
+            if already_ic:
+                continue
+            ic_cands: list[tuple[int, float, float, float]] = []
+            for b in side_ics:
+                if b is a:
+                    continue
+                prio_b = 0 if (b.ref in fixed or b.locked) else 1
+                dx, dy = abs(a.x - b.x), abs(a.y - b.y)
+                if 0.04 < dx <= 1.75:
+                    ic_cands.append((prio_b, dx, round(b.x, 4), a.y))
+                if 0.04 < dy <= 1.75:
+                    ic_cands.append((prio_b, dy, a.x, round(b.y, 4)))
+            ic_cands.sort(key=lambda row: (row[0], round(row[1], 4), row[2], row[3]))
+            for _pr, _d, nx, ny in ic_cands[:6]:
+                if _try_commit((a,), [(nx, ny, a.rotation)], max_hpwl_delta=2.0, check_fronts=True):
+                    _record_moved([a.ref], "ic_aligned")
+                    break
+
+    # 3b-i: Atomic shared-rail quantization (preserves exact multi-part rails onto 0.25 mm / 0.10 mm grid).
+    locked_axes: set[tuple[str, str]] = set()
+    for side in ("F", "B"):
+        side_fps = sorted((fp for fp in result.footprints if fp.side == side), key=lambda f: f.ref)
+        for axis in ("x", "y"):
+            rails: list[list[Footprint]] = []
+            for fp in sorted(side_fps, key=lambda f: (f.x if axis == "x" else f.y, f.ref)):
+                v = fp.x if axis == "x" else fp.y
+                if rails and abs(v - (rails[-1][0].x if axis == "x" else rails[-1][0].y)) <= 0.045:
+                    rails[-1].append(fp)
+                else:
+                    rails.append([fp])
+            for rail in rails:
+                if len(rail) < 2 or time.monotonic() >= deadline:
+                    continue
+                if any(f.ref in fixed or f.locked for f in rail):
+                    for f in rail:
+                        locked_axes.add((f.ref, axis))
+                    continue
+                vals = [f.x if axis == "x" else f.y for f in rail]
+                med_v = sorted(vals)[len(vals) // 2]
+                snapped_rail = False
+                for step in (0.25, 0.10):
+                    tgt = _snap_grid(med_v, step)
+                    if all(abs((f.x if axis == "x" else f.y) - tgt) <= 1e-4 for f in rail):
+                        snapped_rail = True
+                        break
+                    poses_r = [
+                        (tgt, f.y, f.rotation) if axis == "x" else (f.x, tgt, f.rotation)
+                        for f in rail
+                    ]
+                    if _try_commit(tuple(rail), poses_r, max_hpwl_delta=0.6 * len(rail)):
+                        _record_moved([f.ref for f in rail], "grid_snapped")
+                        snapped_rail = True
+                        break
+                if snapped_rail:
+                    for f in rail:
+                        locked_axes.add((f.ref, axis))
+
+    # 3b-ii: Individual clean manufacturing grid snap (0.25 mm, fallback 0.10 mm) for remaining movable axes.
+    movable_order = sorted(
+        (fp for fp in result.footprints if fp.ref not in fixed and not fp.locked),
+        key=lambda f: (-len(f.pads), f.ref),
+    )
+    for fp in movable_order:
+        if time.monotonic() >= deadline:
+            break
+        lock_x = (fp.ref, "x") in locked_axes
+        lock_y = (fp.ref, "y") in locked_axes
+        if lock_x and lock_y:
+            continue
+        for step in (0.25, 0.10):
+            nx = fp.x if lock_x else _snap_grid(fp.x, step)
+            ny = fp.y if lock_y else _snap_grid(fp.y, step)
+            if abs(nx - fp.x) <= 1e-4 and abs(ny - fp.y) <= 1e-4:
+                break
+            if _try_commit((fp,), [(nx, ny, fp.rotation)], max_hpwl_delta=0.6):
+                _record_moved([fp.ref], "grid_snapped")
+                break
+
+    # Final board-wide safety check: never accept any legality, polarity, or crossing regression.
+    if report["moved"]:
+        if (any(not f.fixed for f in legality.check(result, fixed=fixed))
+                or audit_pad_polarity(result, intent)["backwards_count"] > init_pol_total
+                or metrics.crossings(result)["count"] > init_crossings):
+            return board, {
+                "snugged": [], "bank_aligned": [], "axis_aligned": [],
+                "pitch_equalized": [], "ic_aligned": [], "grid_snapped": [],
+                "moved": [], "reverted": True,
+            }
+        return result, report
+    return board, report

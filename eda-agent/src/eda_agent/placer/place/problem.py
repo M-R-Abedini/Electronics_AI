@@ -1530,11 +1530,42 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
         side_str = hzv.get("side") or "F"
         sc_h = 0 if side_str == "F" else (1 if side_str == "B" else 2)
         pb.height_zones.append((min(xs_h), min(ys_h), max(xs_h), max(ys_h), sc_h, float(hzv.get("max_height_mm", 0.0))))
-    # Build passive regularity groups matching metrics.regularity (same lib_id & side, >= 2 members).
-    group_counts: dict[tuple[str, str], int] = {}
-    for fp in board.footprints:
+    # Build unified physical package-size regularity groups (mixing R/C/L/FB and small signal D
+    # of matching body size on the same side, plus a dedicated indicator LED bar group).
+    def _reg_group_key(fp: Footprint, side_str: str) -> tuple[str, str] | None:
+        lib_val = f"{fp.lib_id} {fp.value}".lower()
+        if fp.prefix in ("D", "LED", "LD") and len(fp.pads) <= 4 and ("led" in lib_val or fp.prefix in ("LED", "LD")):
+            return ("led_bar", side_str)
+        has_th = any(p.kind == "thru_hole" for p in fp.pads)
+        lx0, ly0, lx1, ly1 = local_box(fp)
+        long_mm = max(lx1 - lx0, ly1 - ly0)
         if fp.prefix in PASSIVE_PREFIXES and len(fp.pads) <= 3:
-            key = (fp.lib_id, sides[fp.ref])
+            if has_th:
+                bucket = "tht_s" if long_mm <= 7.0 else ("tht_m" if long_mm <= 13.0 else "tht_l")
+            elif long_mm <= 1.85:
+                bucket = "smd_micro"
+            elif long_mm <= 3.15:
+                bucket = "smd_0603"
+            elif long_mm <= 4.30:
+                bucket = "smd_0805"
+            elif long_mm <= 6.20:
+                bucket = "smd_1206"
+            else:
+                bucket = "smd_large"
+            return (bucket, side_str)
+        if fp.prefix == "D" and len(fp.pads) <= 3:
+            if any(tok in lib_val for tok in ("tvs", "smb", "smc", "sma", "smf", "to-", "d2pak", "dpak", "bridge")):
+                return None
+            if has_th and long_mm <= 13.0:
+                return ("tht_s" if long_mm <= 7.0 else "tht_m", side_str)
+            if not has_th and long_mm <= 4.30:
+                return ("smd_0603" if long_mm <= 3.15 else "smd_0805", side_str)
+        return None
+
+    fp_reg_keys = [_reg_group_key(fp, sides[fp.ref]) for fp in board.footprints]
+    group_counts: dict[tuple[str, str], int] = {}
+    for key in fp_reg_keys:
+        if key is not None:
             group_counts[key] = group_counts.get(key, 0) + 1
     group_ids: dict[tuple[str, str], int] = {}
     next_gid = 1
@@ -1542,13 +1573,28 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
         if cnt >= 2:
             group_ids[key] = next_gid
             next_gid += 1
-    pb.reg_groups = [
-        group_ids.get((fp.lib_id, sides[fp.ref]), 0)
-        if (fp.prefix in PASSIVE_PREFIXES and len(fp.pads) <= 3)
-        else 0
-        for fp in board.footprints
-    ]
-    pb.w_reg = 2.2 if any(pb.reg_groups) else 0.0
+    pb.reg_groups = [group_ids.get(key, 0) if key is not None else 0 for key in fp_reg_keys]
+    pb.w_reg = 3.0 if any(pb.reg_groups) else 0.0
+    # High-current power backbone affinities: pull movable power switches, shunts, and fuses
+    # tightly toward their heavy power terminals so high-current outer copper trunks stay short.
+    from ..route.hv_mains import infer_high_current_nets
+
+    hc_nets = infer_high_current_nets(board, intent)
+    for nname, hc_info in sorted(hc_nets.items()):
+        heavy_refs = [fp.ref for fp, _pad, _pt in hc_info["heavy_pads"] if fp.ref in ref_to_idx]
+        if len(heavy_refs) < 2:
+            continue
+        amps = float(hc_info.get("current_a") or 6.0)
+        hc_w = min(14.0, max(6.0, 0.85 * amps))
+        for ra, rb in itertools.combinations(heavy_refs, 2):
+            ia, ib = ref_to_idx[ra], ref_to_idx[rb]
+            if pb.parts[ia][5] and pb.parts[ib][5]:
+                continue
+            pa_list = part_pins.get((ra, nname), [])
+            pb_list = part_pins.get((rb, nname), [])
+            if pa_list and pb_list:
+                pb.affinities.append(([pa_list[0][1], pb_list[0][1]], hc_w))
+
     _inject_power_w_repulsions(board, pb, intent, ref_to_idx)
     _populate_split_plane_domains(board, pb, part_pins, ref_to_idx)
     _populate_precision_terms(

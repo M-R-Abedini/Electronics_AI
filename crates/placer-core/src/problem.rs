@@ -744,42 +744,57 @@ impl Problem {
             _ => return 0.0,
         };
         const ALIGN_TOL: f64 = 0.045;
-        const FUNNEL_MAX: f64 = 0.95;
+        const FUNNEL_MAX: f64 = 1.60;
         const INV_SPAN: f64 = 1.0 / (FUNNEL_MAX - ALIGN_TOL);
-        const RAD2: f64 = 25.0; // ALIGN_RADIUS_MM = 5.0 (exact parity with Python metrics.regularity)
+        const RAD2: f64 = 100.0; // 10.0 mm bank alignment radius (covers 0805/1206/THT banks)
+        const COH_RAD2: f64 = 64.0; // 8.0 mm local neighbor orientation coherence radius
+        const COLINEAR_TOL: f64 = 0.45;
+        const W_LOCAL_AXIS: f64 = 0.35;
         let mut pen = 0.0;
         for &a in members {
             let ax = self.parts[a].x;
             let ay = self.parts[a].y;
+            let a_axis = self.parts[a].r & 1;
             let mut best = 1.0_f64;
+            let mut coh_diff = 0.0_f64;
+            let mut coh_total = 0.0_f64;
             for &b in members {
                 if a == b {
                     continue;
                 }
                 let dx = (self.parts[b].x - ax).abs();
                 let dy = (self.parts[b].y - ay).abs();
-                if dx * dx + dy * dy <= RAD2 {
+                let d2 = dx * dx + dy * dy;
+                if d2 <= RAD2 {
                     let da = dx.min(dy);
                     if da <= ALIGN_TOL {
                         best = 0.0;
-                        break;
-                    }
-                    if da < FUNNEL_MAX {
+                    } else if da < FUNNEL_MAX {
                         let s = (da - ALIGN_TOL) * INV_SPAN;
                         if s < best {
                             best = s;
                         }
                     }
+                    if d2 <= COH_RAD2 {
+                        let w = if da <= COLINEAR_TOL { 2.0 } else { 1.0 };
+                        coh_total += w;
+                        if (self.parts[b].r & 1) != a_axis {
+                            coh_diff += w;
+                        }
+                    }
                 }
             }
             pen += best;
+            if coh_total > 0.0 {
+                pen += W_LOCAL_AXIS * (coh_diff / coh_total);
+            }
         }
         pen
     }
 
     #[inline]
     fn axis_penalty(&self) -> f64 {
-        0.45 * self.reg_axis_counts[0].min(self.reg_axis_counts[1]) as f64
+        0.85 * self.reg_axis_counts[0].min(self.reg_axis_counts[1]) as f64
     }
 
     fn recompute_regularity(&mut self) {

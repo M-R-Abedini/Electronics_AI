@@ -979,10 +979,19 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 cls_v = str(((net_classes_intent.get(fn) or {}).get("class") or {}).get("value") or "").upper()
                 if cls_v not in ("SENSITIVE_ANALOG", "CLOCK"):
                     congested_fast.add(fn)
-        if congested_fast:
+        # Trigger B: bounded final-mile straggler closure when 1..4 nets remain unrouted
+        # with zero router DRC errors (re-tries with pin fanout + extended passes enabled
+        # while preserving all HV, layer-rule, clearance, min-width, and strict-DRC constraints).
+        cur_unrouted_count = int(finished.get("unrouted_final") or 0)
+        straggler_closure = (not congested_fast) and (1 <= cur_unrouted_count <= 4) and bool(cur_unrouted_nets)
+        if congested_fast or straggler_closure:
             closed_loop_info["attempted"] = True
-            closed_loop_info["trigger"] = "fast_net_congestion_fallback"
-            closed_loop_info["relaxed_nets"] = sorted(congested_fast)
+            if congested_fast:
+                closed_loop_info["trigger"] = "fast_net_congestion_fallback"
+                closed_loop_info["relaxed_nets"] = sorted(congested_fast)
+            else:
+                closed_loop_info["trigger"] = "straggler_closure"
+                closed_loop_info["straggler_nets"] = sorted(cur_unrouted_nets)
             cl_dir = work / "closed_loop_repair"
             cl_dir.mkdir(parents=True, exist_ok=True)
             cl_text = (work / "board.dsn").read_text(encoding="utf-8")
@@ -1019,7 +1028,18 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
             cl_timeout = min(60, max(20, cfg.timeout_s // 3))
             reroute_budget_s += cl_timeout + 30
             cl_ses = cl_dir / "route.ses"
-            cl_routed = route(cl_dsn, cl_ses, cl_dir / "freerouting", replace(cfg, timeout_s=cl_timeout))
+            cl_cfg = (
+                replace(
+                    cfg,
+                    timeout_s=cl_timeout,
+                    automatic_neckdown=False,
+                    fanout=True,
+                    max_passes=max(cfg.max_passes, 150),
+                )
+                if straggler_closure
+                else replace(cfg, timeout_s=cl_timeout)
+            )
+            cl_routed = route(cl_dsn, cl_ses, cl_dir / "freerouting", cl_cfg)
             if cl_routed.session is not None:
                 cl_board = cl_dir / out_board.name
                 # Same base as pass 1: ``prepared.kicad_pcb`` has its pours removed and plane layers
@@ -1032,14 +1052,46 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                         shutil.copyfile(side, cl_board.with_suffix(suffix))
                 cl_drc = drc.run(cl_board, cl_dir / "drc.json")
                 cl_attr = drc.attribute(cl_drc, reference, exclusions=ref_exclusions)
-                # Hold pass 2 to the saved-board gates before it may replace pass 1.
-                cl_saved = read_board(cl_board)
-                cl_zone_issues = quality.zone_changes(ir, cl_saved)
-                cl_layer_violations = net_layer_rule_violations(cl_saved, intent)
                 cur_dangling = sum(
                     1 for v in result.get("violations", [])
                     if v.get("type") in ("track_dangling", "via_dangling")
                 )
+                cl_dangling_viols = [
+                    v for v in cl_drc.get("violations", [])
+                    if v.get("type") in ("track_dangling", "via_dangling")
+                ]
+                if (prune_dangling
+                        and cl_attr.counts()["router_caused"] == 0
+                        and len(cl_dangling_viols) > cur_dangling):
+                    cl_d_uuids: list[str] = []
+                    cl_d_pts: list[dict] = []
+                    for v in cl_dangling_viols:
+                        kind = "via" if v.get("type") == "via_dangling" else "track"
+                        for item in v.get("items", ()):
+                            if item.get("uuid"):
+                                cl_d_uuids.append(str(item["uuid"]))
+                            pos = item.get("pos") or {}
+                            if "x" in pos and "y" in pos:
+                                cl_d_pts.append({"x": float(pos["x"]), "y": float(pos["y"]), "kind": kind})
+                    if cl_d_uuids or cl_d_pts:
+                        cl_dp_spec = cl_dir / "dangling_prune_spec.json"
+                        cl_dp_out = cl_dir / "dangling_prune_out.json"
+                        cl_dp_spec.write_text(
+                            json.dumps({"uuids": sorted(set(cl_d_uuids)), "points": cl_d_pts}),
+                            encoding="utf-8",
+                        )
+                        run_helper("prune_dangling_by_drc", cl_board, cl_dp_spec, cl_board, cl_dp_out)
+                        cl_dp_res = _load(cl_dp_out)
+                        if int(cl_dp_res.get("pruned_tracks", 0)) + int(cl_dp_res.get("pruned_vias", 0)) > 0:
+                            cl_drc = drc.run(cl_board, cl_dir / "drc_pruned.json")
+                            cl_attr = drc.attribute(cl_drc, reference, exclusions=ref_exclusions)
+                            for k in ("unrouted_tracks_only", "unrouted_final", "routing", "pads"):
+                                if k in cl_dp_res:
+                                    cl_fin[k] = cl_dp_res[k]
+                # Hold pass 2 to the saved-board gates before it may replace pass 1.
+                cl_saved = read_board(cl_board)
+                cl_zone_issues = quality.zone_changes(ir, cl_saved)
+                cl_layer_violations = net_layer_rule_violations(cl_saved, intent)
                 cl_dangling = sum(
                     1 for v in cl_drc.get("violations", [])
                     if v.get("type") in ("track_dangling", "via_dangling")

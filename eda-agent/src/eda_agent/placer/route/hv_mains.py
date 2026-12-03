@@ -943,6 +943,83 @@ def _route_power_trunk_branch(
     return None
 
 
+def _tie_parallel_heavy_pads(
+    board: Board,
+    net_name: str,
+    canon_layer: str,
+    fp: Footprint,
+    clr_mm: float,
+    fixed: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Tie parallel same-net pads on a single power footprint (e.g. 4-pin fuse blades or D2PAK source pins)."""
+    is_sw = _is_power_switch(fp)
+    matching = [
+        (p, pt)
+        for p, pt in fp.pads_world()
+        if p.net == net_name and p.kind != "np_thru_hole"
+        and _pad_on_layer(fp, p, canon_layer)
+        and not (is_sw and _is_gate_pad(board, fp, p))
+    ]
+    if len(matching) < 2:
+        return []
+    # Keep distinct physical centers
+    pts: list[tuple[float, float]] = []
+    min_pad_dim = 10.0
+    all_pth = True
+    for p, pt in matching:
+        if any(math.hypot(pt[0] - q[0], pt[1] - q[1]) < 0.05 for q in pts):
+            continue
+        pts.append(pt)
+        min_pad_dim = min(min_pad_dim, float(p.size[0]), float(p.size[1]))
+        if p.kind != "thru_hole":
+            all_pth = False
+    if len(pts) < 2:
+        return []
+    tie_w = round(min(1.6 if all_pth else 0.75, max(0.5, min_pad_dim * 0.85)) * 20.0) / 20.0
+    # Foreign obstacles on this footprint/layer within 12 mm
+    foreign: list[tuple[float, float, float]] = []
+    cx = sum(q[0] for q in pts) / len(pts)
+    cy = sum(q[1] for q in pts) / len(pts)
+    for ofp in board.footprints:
+        for opad, (ox, oy) in ofp.pads_world():
+            if opad.net == net_name or not _pad_on_layer(ofp, opad, canon_layer):
+                continue
+            if not opad.net and opad.kind == "smd":
+                continue
+            if math.hypot(ox - cx, oy - cy) > 14.0:
+                continue
+            r = 0.5 * max(float(opad.size[0]), float(opad.size[1]))
+            if opad.kind == "np_thru_hole" and opad.drill:
+                r = 0.5 * max(float(opad.drill[0]), float(opad.drill[1]))
+            foreign.append((ox, oy, r))
+    hw = 0.5 * tie_w
+    tracks: list[dict[str, Any]] = []
+    for a, b in _mst_edges(pts):
+        if math.hypot(b[0] - a[0], b[1] - a[1]) > 10.0:
+            continue
+        ok = True
+        for ox, oy, r in foreign:
+            if _seg_pt_dist(a[0], a[1], b[0], b[1], ox, oy) < hw + r + clr_mm:
+                ok = False
+                break
+        if ok:
+            for item in fixed:
+                if (item.get("net") or "") == net_name:
+                    continue
+                if "points" in item and item.get("layer") == canon_layer:
+                    ihw = 0.5 * float(item.get("width") or 0.2)
+                    ipts = item["points"]
+                    for k in range(len(ipts) - 1):
+                        if _seg_seg_dist(a[0], a[1], b[0], b[1], ipts[k][0], ipts[k][1], ipts[k + 1][0], ipts[k + 1][1]) < hw + ihw + clr_mm:
+                            ok = False
+                            break
+                if not ok:
+                    break
+        if ok:
+            tracks.append({"net": net_name, "layer": canon_layer, "width": tie_w, "points": [a, b]})
+    return tracks
+
+
 def plan_high_current_trunks(
     board: Board,
     intent: dict | None = None,
@@ -952,8 +1029,8 @@ def plan_high_current_trunks(
     """Pre-route IPC-2152 outer-layer heavy copper trunks for high-current (>= 3 A) power paths.
 
     Routes strictly between heavy power pads (fuse, power switch drain/source, shunt, wire terminals)
-    with tapered pad-entry neckdown only where pin pitch demands it, leaving small microamp sense
-    taps on the same net free for standard-width routing by Freerouting.
+    with tapered pad-entry neckdown only where pin pitch demands it, straps parallel same-net fuse/MOSFET
+    pads together, and adds dual-side parallel outer straps on all-PTH high-current branches when clear.
     """
     ordered = [cl.canonical for cl in sorted(board.copper_layers, key=lambda c: c.index)]
     if len(ordered) < 2:
@@ -1034,6 +1111,47 @@ def plan_high_current_trunks(
                 break
 
         if routed_tracks and chosen_layer:
+            # Tie parallel same-net heavy pads (e.g. 4-pin fuse blades) on chosen_layer
+            tie_tracks: list[dict[str, Any]] = []
+            for fp, _pad, _pt in heavy_pads:
+                ties = _tie_parallel_heavy_pads(board, nname, chosen_layer, fp, clr_mm, acc_fixed + routed_tracks + tie_tracks)
+                tie_tracks.extend(ties)
+            routed_tracks.extend(tie_tracks)
+
+            # On >=4-layer boards with all-PTH high-current branches (>= 8 A), also try a parallel
+            # opposite-outer-layer strap to double ampacity and minimize I^2*R drop.
+            opp_layer = outer_layers[1] if chosen_layer == outer_layers[0] else outer_layers[0]
+            if len(ordered) >= 4 and not smd_layers and float(info["current_a"]) >= 8.0:
+                opp_tracks: list[dict[str, Any]] = []
+                opp_fixed = list(acc_fixed) + list(routed_tracks)
+                opp_ok = True
+                opp_w = round(chosen_width * 0.85 * 10.0) / 10.0
+                for src_xy, dst_xy in edges:
+                    sfp, spad = pt_to_info[src_xy]
+                    dfp, dpad = pt_to_info[dst_xy]
+                    s_l = _plan_tapered_launch(board, nname, opp_layer, sfp, spad, src_xy, dst_xy, opp_w, clr_mm, opp_fixed)
+                    if s_l is None:
+                        opp_ok = False
+                        break
+                    s_pt, s_st = s_l
+                    d_l = _plan_tapered_launch(board, nname, opp_layer, dfp, dpad, dst_xy, s_pt, opp_w, clr_mm, opp_fixed + s_st)
+                    if d_l is None:
+                        opp_ok = False
+                        break
+                    d_pt, d_st = d_l
+                    tr = _route_power_trunk_branch(
+                        board, nname, opp_layer, opp_w, s_pt, d_pt, clr_mm=clr_mm, fixed=opp_fixed + s_st + d_st
+                    )
+                    if tr is None:
+                        opp_ok = False
+                        break
+                    opp_tracks.extend(s_st + tr + d_st)
+                    opp_fixed.extend(s_st + tr + d_st)
+                if opp_ok and opp_tracks:
+                    for fp, _pad, _pt in heavy_pads:
+                        opp_tracks.extend(_tie_parallel_heavy_pads(board, nname, opp_layer, fp, clr_mm, opp_fixed + opp_tracks))
+                    routed_tracks.extend(opp_tracks)
+
             copper.extend(routed_tracks)
             acc_fixed.extend(routed_tracks)
             layer_usage[chosen_layer] = layer_usage.get(chosen_layer, 0) + 1
