@@ -1955,6 +1955,11 @@ def polish_orderliness(
             if new_bf > base_blocked_fronts:
                 return _revert()
             base_blocked_fronts = new_bf
+        if (
+            any(f.ref in ic_refs_po for f in moved_fps)
+            and audit_pad_polarity(result, intent)["backwards_count"] > init_pol_total
+        ):
+            return _revert()
         commit(nc, nmap)
         reg_tracker.commit(moved_fps)
         for f in moved_fps:
@@ -2337,7 +2342,7 @@ def polish_orderliness(
                         (tgt, f.y, f.rotation) if axis == "x" else (f.x, tgt, f.rotation)
                         for f in rail
                     ]
-                    if _try_commit(tuple(rail), poses_r, max_hpwl_delta=0.6 * len(rail)):
+                    if _try_commit(tuple(rail), poses_r, max_hpwl_delta=0.6 * len(rail), check_fronts=False):
                         _record_moved([f.ref for f in rail], "grid_snapped")
                         snapped_rail = True
                         break
@@ -2362,7 +2367,7 @@ def polish_orderliness(
             ny = fp.y if lock_y else _snap_grid(fp.y, step)
             if abs(nx - fp.x) <= 1e-4 and abs(ny - fp.y) <= 1e-4:
                 break
-            if _try_commit((fp,), [(nx, ny, fp.rotation)], max_hpwl_delta=0.6):
+            if _try_commit((fp,), [(nx, ny, fp.rotation)], max_hpwl_delta=0.6, check_fronts=False):
                 _record_moved([fp.ref], "grid_snapped")
                 break
 
