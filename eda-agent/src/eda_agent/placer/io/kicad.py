@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 
 from ..ir import (
@@ -171,20 +172,70 @@ def read_severities(project: Path) -> dict[str, str]:
             if k in PLACER_DRC_CHECKS and v != PLACER_DRC_CHECKS[k] and v in ("ignore", "warning")}
 
 
-def _upgrade_legacy_copy(src: Path, tmp_dir: Path) -> Path:
-    """Upgrade a legacy KiCad board (e.g. KiCad 5 version 20171130) inside a temp copy (P8-safe)."""
+NIL_UUID = "00000000-0000-0000-0000-000000000000"
+_NIL_UUID_TOKEN = f'(uuid "{NIL_UUID}")'
+
+
+def repair_nil_uuids(pcb_path: Path, salt: str) -> int:
+    """Give every item saved with the nil UUID its own deterministic UUID; returns how many.
+
+    KiCad 5 zones carry ``(tstamp 0)``, so a KiCad 10 save writes them all with the nil UUID.
+    KiCad's DRC then confuses items that share an ID: on glasgow_fpga the 1.7 mm edge keepout ring
+    was checked as if it were the full-board +3V3 plane, every routed via became
+    ``items_not_allowed`` and sanitize deleted all of them. Placer zone bookkeeping keyed by UUID
+    collapses such zones too. The replacement IDs depend only on the source file (``salt``) and the
+    save order, so every read and write of one legacy board agrees on them.
+    """
+    text = pcb_path.read_text(encoding="utf-8")
+    count = text.count(_NIL_UUID_TOKEN)
+    if not count:
+        return 0
+    parts = text.split(_NIL_UUID_TOKEN)
+    out = [parts[0]]
+    for i, part in enumerate(parts[1:]):
+        out.append(f'(uuid "{uuid.uuid5(uuid.NAMESPACE_URL, f"eai-legacy-uuid:{salt}:{i}")}")')
+        out.append(part)
+    pcb_path.write_text("".join(out), encoding="utf-8")
+    return count
+
+
+def _upgrade_legacy_copy(src: Path, tmp_dir: Path, report: dict | None = None) -> Path:
+    """Upgrade a legacy KiCad board (e.g. KiCad 5 version 20171130) inside a temp copy (P8-safe).
+
+    KiCad's own load and save (not ``kicad-cli pcb upgrade``) so the in-board net classes reach the
+    ``.kicad_pro``; then nil UUIDs are made unique (:func:`repair_nil_uuids`).
+    """
+    staged = tmp_dir / "legacy_src"
+    staged.mkdir(parents=True, exist_ok=True)
+    src_copy = staged / src.name
+    shutil.copyfile(src, src_copy)
     dst = tmp_dir / src.name
-    shutil.copyfile(src, dst)
     for suffix in SIDECARS:
         sidecar = src.with_suffix(suffix)
         if sidecar.is_file():
+            shutil.copyfile(sidecar, src_copy.with_suffix(suffix))
             shutil.copyfile(sidecar, dst.with_suffix(suffix))
-    done = subprocess.run(
-        [str(kicad().cli), "pcb", "upgrade", "--force", str(dst)],
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, check=False,
-    )
-    if done.returncode != 0:
-        raise KiCadAdapterError(f"kicad-cli pcb upgrade failed: {(done.stderr or done.stdout).strip()[-1000:]}")
+    out_json = tmp_dir / "upgrade_legacy.json"
+    try:
+        run_helper("upgrade_legacy", src_copy, dst, out_json)
+        info = json.loads(out_json.read_text(encoding="utf-8"))
+        info["method"] = "pcbnew_save"
+    except KiCadAdapterError as exc:
+        # Some legacy files only open through kicad-cli's importer; that path writes no project,
+        # so the board's own net classes are lost (reported, not hidden).
+        shutil.copyfile(src_copy, dst)
+        done = subprocess.run(
+            [str(kicad().cli), "pcb", "upgrade", "--force", str(dst)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, check=False,
+        )
+        if done.returncode != 0:
+            raise KiCadAdapterError(
+                f"kicad-cli pcb upgrade failed: {(done.stderr or done.stdout).strip()[-1000:]}") from exc
+        info = {"method": "kicad_cli_upgrade", "netclasses_migrated": False,
+                "pcbnew_error": str(exc)[-300:]}
+    info["nil_uuids_repaired"] = repair_nil_uuids(dst, sha256_file(src))
+    if report is not None:
+        report.update(info)
     return dst
 
 
@@ -337,11 +388,19 @@ def read_board(path: str | Path, *, include_fill: bool = False) -> Board:
         tmp_dir = Path(tmp)
         out = tmp_dir / "dump.json"
         load_path = path
+        legacy_info: dict = {}
+        if _legacy_file(path):
+            # Read what write_board will write: the same upgraded copy, so net classes and the
+            # repaired zone UUIDs agree between the basis board and every board saved from it.
+            load_path = _upgrade_legacy_copy(path, tmp_dir, legacy_info)
+            upgraded = True
         try:
             run_helper("dump", load_path, out, "1" if include_fill else "0")
         except KiCadAdapterError:
+            if upgraded:
+                raise
             # Legacy KiCad 4/5 boards fail direct KiCad 10 LoadBoard; upgrade a temp copy (never src, P8).
-            load_path = _upgrade_legacy_copy(path, tmp_dir)
+            load_path = _upgrade_legacy_copy(path, tmp_dir, legacy_info)
             run_helper("dump", load_path, out, "1" if include_fill else "0")
             upgraded = True
         data = json.loads(out.read_text(encoding="utf-8"))
@@ -351,6 +410,8 @@ def read_board(path: str | Path, *, include_fill: bool = False) -> Board:
     data["source"].update({"path": str(path), "sha256": sha256_file(path)})
     if upgraded:
         data["source"]["upgraded_from_legacy"] = True
+        if legacy_info:
+            data["source"]["legacy_upgrade"] = legacy_info
     board = board_from_dump(data, stackup, path.stem)
     board.copper_graphics = copper_graphics
     board.drc_severities = read_severities(path.with_suffix(".kicad_pro"))
@@ -404,9 +465,12 @@ def write_board(src: str | Path, board: Board, dst: str | Path, *, strip_routing
                 silk_arg = str(silk_cfg_path)
         elif clean_silkscreen:
             silk_arg = "1"
-        load_path = _upgrade_legacy_copy(src, Path(tmp)) if _legacy_file(src) else src
+        legacy_info: dict = {}
+        load_path = _upgrade_legacy_copy(src, Path(tmp), legacy_info) if _legacy_file(src) else src
         run_helper("place", load_path, placement, dst, mode, result_path, silk_arg)
         result = json.loads(result_path.read_text(encoding="utf-8"))
+        if legacy_info:
+            result["legacy_upgrade"] = legacy_info
     if (strip_routing or strip_zones or unfill_zones or keep_locked_routing) and not preserve_outside_routing:
         stripped_gr = _strip_unlocked_copper_graphics(dst)
         if stripped_gr:

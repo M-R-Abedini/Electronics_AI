@@ -4,8 +4,11 @@
 
 Design invariants:
 - Placement runs sequentially (or bounded workers) for accurate wall-clock ``place_s``.
-- Routing (S6a + Freerouting + Rust Closer + KiCad DRC) runs across ``--route-workers`` parallel
-  processes with fixed ``seed=0`` and ``router_timeout_s=120`` (apples-to-apples deterministic).
+- Routing (S6a + Freerouting + Rust Closer + KiCad DRC) runs with fixed ``seed=0``. A run stopped by
+  the wall-clock ``--router-timeout-s`` depends on CPU speed and load (identical placements measured
+  9 pp apart), so ablations should use ``--max-passes N`` (deterministic pass budget, timeout kept only
+  as a safety cap) and the default ``--route-workers 1``. Every board records ``router_passes``,
+  ``router_stop`` and ``deterministic``; the report says how many runs were time-limited.
 - Records full per-board metrics, variant comparisons, movable-IC edge crowding, and rule-by-rule
   ``lint_raw`` breakdowns for both Human Expert and EAI runs.
 - Sealed U3 holdout requires explicit ``--suite u3 --allow-u3`` and verifies SHA-256 integrity.
@@ -37,6 +40,7 @@ from eda_agent.placer.io.kicad import KiCadAdapterError, read_board, write_board
 from eda_agent.placer.place.pipeline import solve
 from eda_agent.placer.route import s6a as s6a_mod
 from eda_agent.placer.route.check import RouteCheckError, route_check
+from eda_agent.placer.route.freerouting import RouterConfig
 
 W_PLACE_V2 = {
     "critical_loops": 14,
@@ -175,6 +179,9 @@ def _route_worker(job: dict[str, Any]) -> dict[str, Any]:
     placed_pcb = Path(job["placed_pcb"])
     work_dir = Path(job["work_dir"])
     router_timeout_s = int(job["router_timeout_s"])
+    max_passes = int(job.get("max_passes") or 0)
+    # neck_width_um is a placeholder: route_check always replaces it with the board minimum width
+    router_cfg = RouterConfig(neck_width_um=0.0, max_passes=max_passes) if max_passes > 0 else None
     intent = job["intent"]
     fixed = set(job["fixed"])
     do_route = bool(job["do_route"])
@@ -200,6 +207,7 @@ def _route_worker(job: dict[str, Any]) -> dict[str, Any]:
                 out_dir=work_dir / "route",
                 reference_board=src_pcb,
                 router_timeout_s=router_timeout_s,
+                config=router_cfg,
                 intent=intent,
             )
             rb_path = Path(route_rep["artifacts"]["routed_board"])
@@ -225,6 +233,12 @@ def _route_worker(job: dict[str, Any]) -> dict[str, Any]:
     )
     sc["route_wall_s"] = route_wall_s
     sc["s6a_used"] = s6a_used
+    rm = (route_rep or {}).get("metrics") or {}
+    sc["router_passes"] = rm.get("router_passes")
+    sc["router_stop"] = rm.get("router_stop")
+    sc["deterministic"] = rm.get("deterministic")
+    sanit = ((route_rep or {}).get("stages") or {}).get("sanitize") or {}
+    sc["sanitize_via_wipeout"] = bool((sanit.get("via_wipeout") or {}).get("wipeout"))
     if route_err:
         sc["route_error"] = route_err
 
@@ -245,6 +259,7 @@ def _route_worker(job: dict[str, Any]) -> dict[str, Any]:
                 out_dir=work_dir / "expert_route",
                 reference_board=src_pcb,
                 router_timeout_s=router_timeout_s,
+                config=router_cfg,
                 intent=intent,
             )
             erb = Path(er["artifacts"]["routed_board"])
@@ -280,7 +295,11 @@ def main() -> int:
     parser.add_argument("--no-route", dest="route", action="store_false")
     parser.add_argument("--route-expert", action="store_true", default=False)
     parser.add_argument("--router-timeout-s", type=int, default=120)
-    parser.add_argument("--route-workers", type=int, default=2)
+    parser.add_argument("--route-workers", type=int, default=1,
+                        help="Parallel routing processes; >1 makes time-limited runs load-dependent")
+    parser.add_argument("--max-passes", type=int, default=0,
+                        help="Fixed Freerouting pass budget (0 = RouterConfig default); use with a generous "
+                             "--router-timeout-s so runs stop by pass count, not wall clock")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--compare-baseline", default=None, help="Path to baseline_w0.json for stop-rule checks")
     parser.add_argument(
@@ -305,7 +324,9 @@ def main() -> int:
         ref_d = json.loads(Path(args.reuse_identical_from).read_text(encoding="utf-8"))
         for rr in ref_d.get("boards", []):
             psha = rr.get("placement_sha256")
-            if psha and rr.get("eai", {}).get("route_coverage") is not None:
+            same_router = (int(ref_d.get("router_timeout_s") or 0) == args.router_timeout_s
+                           and int(ref_d.get("router_max_passes") or 0) == args.max_passes)
+            if psha and same_router and rr.get("eai", {}).get("route_coverage") is not None:
                 reuse_map[(rr["board_id"], psha)] = rr
 
     print(f"[wave1] tag={args.tag} git={_git_head()} suite={args.suite} boards={len(boards_meta)} timeout={args.router_timeout_s}s workers={args.route_workers}", flush=True)
@@ -383,6 +404,7 @@ def main() -> int:
                 "placed_pcb": str(placed_pcb),
                 "work_dir": str(b_work),
                 "router_timeout_s": args.router_timeout_s,
+                "max_passes": args.max_passes,
                 "intent": intent,
                 "fixed": sorted(fixed),
                 "do_route": args.route,
@@ -479,6 +501,13 @@ def main() -> int:
         "git_head": _git_head(),
         "suite": args.suite,
         "router_timeout_s": args.router_timeout_s,
+        "router_max_passes": args.max_passes,
+        "route_workers": args.route_workers,
+        "routing_determinism": {
+            "routed": sum(1 for r in rows if r["eai"].get("router_stop") is not None),
+            "time_limited": sorted(r["board_id"] for r in rows if r["eai"].get("router_stop") == "timeout"),
+            "sanitize_via_wipeout": sorted(r["board_id"] for r in rows if r["eai"].get("sanitize_via_wipeout")),
+        },
         "sa_flags": sa_flags,
         "summary_u1_u2": {
             "n_boards": len(u12_rows),
@@ -498,7 +527,10 @@ def main() -> int:
     md = [
         f"# Wave 1 Benchmark Run: `{args.tag}` (`git @ {payload['git_head']}`)",
         "",
-        f"- **Suite:** `{args.suite}` ({len(rows)} boards) | **Router timeout:** `{args.router_timeout_s}s` | **SA flags:** `{sa_flags}`",
+        f"- **Suite:** `{args.suite}` ({len(rows)} boards) | **Router timeout:** `{args.router_timeout_s}s` | "
+        f"**Max passes:** `{args.max_passes or 'default'}` | **Route workers:** `{args.route_workers}` | **SA flags:** `{sa_flags}`",
+        f"- **Time-limited (non-deterministic) routes:** `{payload['routing_determinism']['time_limited']}` | "
+        f"**Sanitize via wipeouts:** `{payload['routing_determinism']['sanitize_via_wipeout']}`",
         f"- **U1+U2 Summary:** mean coverage = `{payload['summary_u1_u2']['mean_coverage_pct']}%`, median coverage = `{payload['summary_u1_u2']['median_coverage_pct']}%`, EAI median `lint_raw` = `{payload['summary_u1_u2']['eai_median_lint_raw']}` vs Human median = `{payload['summary_u1_u2']['expert_median_lint_raw']}`",
     ]
     if stop_rule is not None:
@@ -507,8 +539,8 @@ def main() -> int:
         "",
         "## Per-Board Routed Results",
         "",
-        "| Split | Board | Variant | Exits | Coverage | DRC New | `routed_quality_v2` | `lint_raw` | Blk Front | Via Pass | Pol Pass | HPWL (mm) | Place/Route (s) |",
-        "| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Split | Board | Variant | Exits | Coverage | Passes / Stop | DRC New | `routed_quality_v2` | `lint_raw` | Blk Front | Via Pass | Pol Pass | HPWL (mm) | Place/Route (s) |",
+        "| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ])
     for r in rows:
         e = r["eai"]
@@ -518,7 +550,7 @@ def main() -> int:
         pp_s = f"{e['pad_polarity_pass_rate_pct']:.1f}%" if e.get("pad_polarity_pass_rate_pct") is not None else "n/a"
         md.append(
             f"| {r['split']} | `{r['board_id']}` | `{r['selected_variant']}` | {r['clear_exits']}/{r['total_exits']} | "
-            f"{cov_s} | {e.get('drc_new_total')} | {e.get('routed_quality_v2')} | {e.get('lint_raw_score')} | "
+            f"{cov_s} | {e.get('router_passes')} / {e.get('router_stop')} | {e.get('drc_new_total')} | {e.get('routed_quality_v2')} | {e.get('lint_raw_score')} | "
             f"{bf_s} | {vp_s} | {pp_s} | {e.get('hpwl_mm', 0):.0f} | {e.get('place_s')} / {e.get('route_wall_s')} |"
         )
     md.extend([
