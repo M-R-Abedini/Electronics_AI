@@ -23,6 +23,7 @@ from shapely.ops import unary_union
 
 from .. import quality
 from .. import report as run_report
+from ..eval import interfaces as interfaces_mod
 from ..eval import legality
 from ..io.kicad import KiCadAdapterError, read_board, run_helper
 from ..ir import Board, is_ground_net, plane_zone_layers, power_layers
@@ -1293,6 +1294,9 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     verification = quality.routing_status(metrics, gates, final_copper)
     verification.update(artifact=quality.identity(out_board), drc_report=str(final_drc_path), changed_zones=final_issues,
                         changed_poses=pose_errors, generated_rule_areas=generated)
+    # What broke, per interface and per supply domain, on the saved board (coverage alone hides it).
+    interfaces = interfaces_mod.report(final_board, intent, result,
+                                       unconnected_truncated=unrouted > KICAD_DRC_UNCONNECTED_CAP)
     report = run_report.build(
         kind="route_check",
         inputs=inputs,
@@ -1335,6 +1339,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
              "input_pin_violations_seen_by_router": routed.pre_existing_violations},
         timings=timings,
         warnings=warnings,
+        interfaces=interfaces,
         artifacts={"run_dir": str(run_dir), "routed_board": str(out_board), "session": str(ses),
                    "final_drc": str(final_drc_path),
                    "dsn": str(final_dsn), "dsn_initial": str(route_dsn)},

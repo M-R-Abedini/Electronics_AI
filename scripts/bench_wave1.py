@@ -312,6 +312,7 @@ def _route_worker(job: dict[str, Any]) -> dict[str, Any]:
     sc["route_wall_s"] = route_wall_s
     sc["s6a_used"] = s6a_used
     sc["route_chain_stages"] = chain.get("stages")
+    sc["interfaces"] = ((route_rep or {}).get("interfaces") or {}).get("summary")
     sc["route_chain_settings"] = chain.get("settings")
     rm = (route_rep or {}).get("metrics") or {}
     sc["router_passes"] = rm.get("router_passes")
@@ -338,6 +339,7 @@ def _route_worker(job: dict[str, Any]) -> dict[str, Any]:
             )["summary"]
             exp_route_summary["routed_quality_v2"] = _compute_routed_quality_v2(exp_route_summary, drc_decay=0.10)
             exp_route_summary["route_chain_stages"] = echain["stages"]
+            exp_route_summary["interfaces"] = ((er or {}).get("interfaces") or {}).get("summary")
             exp_route_summary["route_chain_settings"] = echain["settings"]
         except (RouteCheckError, KiCadAdapterError, OSError, RuntimeError) as exc:
             exp_route_summary = {"route_error": f"{type(exc).__name__}: {str(exc)[:240]}"}
@@ -751,6 +753,21 @@ def main() -> int:
             f"{_g(r, 'eai', 'hull_over_board')} / {_g(r, 'expert', 'hull_over_board')} | "
             f"{_g(r, 'eai', 'nn_median_mm')} / {_g(r, 'expert', 'nn_median_mm')} | "
             f"{util if util is not None else 'n/a'} |"
+        )
+    md.extend([
+        "",
+        "## Interfaces on the Saved Board (per pair and per supply domain)",
+        "",
+        "| Split | Board | Pairs connected E / X | Open pairs (engine) | Open pairs (expert placement) | Open supply pads (engine) | Open supply pads (expert placement) |",
+        "| :---: | :--- | :---: | :--- | :--- | :--- | :--- |",
+    ])
+    for r in rows:
+        ie = r["eai"].get("interfaces") or {}
+        ix = (r.get("expert_routed") or {}).get("interfaces") or {}
+        md.append(
+            f"| {r['split']} | `{r['board_id']}` | {ie.get('pairs_connected', 'n/a')}/{ie.get('pairs', 'n/a')} / "
+            f"{ix.get('pairs_connected', 'n/a')}/{ix.get('pairs', 'n/a')} | {', '.join(ie.get('pairs_open') or []) or '-'} | "
+            f"{', '.join(ix.get('pairs_open') or []) or '-'} | {ie.get('domains_open') or '-'} | {ix.get('domains_open') or '-'} |"
         )
     gs = geometry_summary
     md.append("")
