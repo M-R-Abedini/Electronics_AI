@@ -453,8 +453,8 @@ def test_adaptive_ic_escape_aprons_density_scaled() -> None:
     qfn_20 = _make_ic("U2", "DAC_QFN20", 45.0, 20.0, 5, pitch=0.5)
     board = _make_board("apron_test", [qfn_36, qfn_20], outline_pts=_rect_poly(0.0, 0.0, 70.0, 45.0))
     aprons = rooms.compute_ic_escape_aprons(board, set())
-    assert "U1" in aprons and 0.45 <= aprons["U1"] <= 0.65
-    assert "U2" in aprons and 0.40 <= aprons["U2"] <= 0.65
+    assert "U1" in aprons and 0.35 <= aprons["U1"] <= 0.48
+    assert "U2" in aprons and 0.30 <= aprons["U2"] <= 0.45
 
     # Reserved ICs must not get double-inflated
     aprons_res = rooms.compute_ic_escape_aprons(board, set(), reserved_refs={"U1"})

@@ -390,18 +390,16 @@ def _make_room_guard(board: Board, room_plan) -> Callable[[Board, tuple[Footprin
     if not ic_aprons and not room_list:
         return None
 
-    poly_by_name = {rg.spec.name: rg.polygon for rg in room_list}
+    poly_by_name = {rg.spec.name: rg.polygon for rg in room_list if rg.effective_mode == "rigid"}
     bridge_polys = getattr(room_plan, "bridge_polys", None) or {}
     member_to_room = getattr(room_plan, "member_to_room", None) or {}
 
-    # Guard only parts that already sit inside their room/bridge polygon before polish starts.
+    # Guard room containment for rigid isolation rooms only (elastic rooms allow passives to snug freely).
     enforced_polys: dict[str, object] = {}
     for fp in board.footprints:
-        poly = bridge_polys.get(fp.ref)
-        if poly is None:
-            rname = member_to_room.get(fp.ref)
-            poly = poly_by_name.get(rname) if rname else None
-        if poly is not None and not poly.is_empty and poly.contains(Point(fp.x, fp.y)):
+        rname = member_to_room.get(fp.ref)
+        poly = poly_by_name.get(rname) if rname else None
+        if poly is not None and fp.ref not in bridge_polys and not poly.is_empty and poly.contains(Point(fp.x, fp.y)):
             enforced_polys[fp.ref] = poly
 
     # Track active fine-pitch IC aprons; skip any pair that was already inside the apron initially

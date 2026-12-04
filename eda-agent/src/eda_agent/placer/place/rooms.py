@@ -207,14 +207,14 @@ def compute_ic_escape_aprons(
             continue
         high_pin = len(fp.pads) >= 36
         if util < 0.35:
-            halo = 0.60 if high_pin else 0.50
+            halo = 0.42 if high_pin else 0.36
         elif util < 0.55:
-            halo = 0.50 if high_pin else 0.42
+            halo = 0.38 if high_pin else 0.32
         else:
-            halo = 0.32 if high_pin else 0.25
+            halo = 0.28 if high_pin else 0.22
         # Tighter pitch (0.40-0.50 mm) benefits from slightly more escape breathing room
         if pitch <= 0.52 and util < 0.55:
-            halo = min(0.65, halo + 0.08)
+            halo = min(0.45, halo + 0.04)
         bx = fp.box()
         perim = 2.0 * max(0.5, (bx[2] - bx[0]) + (bx[3] - bx[1]))
         raw_aprons[fp.ref] = (halo, sk, perim)
@@ -1305,8 +1305,18 @@ def compile_room_terms(
     room_plan: RoomPlan,
     pb,
     ref_to_idx: dict[str, int],
+    *,
+    intent: dict | None = None,
 ) -> tuple[list[tuple[int, list[list[tuple[float, float]]], list[int], bool, float]], list[bool], list[tuple[int, int, float, float]]]:
-    """Compile ``room_plan`` into Rust ``DomainTerm`` rows, ``domain_hard`` flags, and inter-room repulsions."""
+    """Compile ``room_plan`` into Rust ``DomainTerm`` rows, ``domain_hard`` flags, and inter-room repulsions.
+
+    - Rigid isolation rooms (HV, RF, confirmed user rooms, ROOM_* rule areas) lock ALL members inside
+      their polygon with ``hard=True`` (``w=45.0``).
+    - Elastic functional flow rooms guide macro ICs / converters / multi-pin devices (``>= 6`` pads)
+      with calibrated elastic weight ``w=6.0`` while leaving 2-pin passives/decaps free to hug their
+      target IC pins with zero cross-wall fighting. Symmetric unanchored twin rooms share the union
+      of their polygons so SA can swap branches to untwist wide buses.
+    """
     d_terms: list[tuple[int, list[list[tuple[float, float]]], list[int], bool, float]] = []
     d_hard: list[bool] = []
     repulsions: list[tuple[int, int, float, float]] = []
@@ -1314,33 +1324,66 @@ def compile_room_terms(
         return d_terms, d_hard, repulsions
 
     existing_parts_with_domain = {t[0] for t in pb.domain_terms}
-    rg_by_name = {rg.spec.name: rg for rg in room_plan.rooms}
+    parts_meta = (intent or {}).get("parts") or {}
+    _pwr_roles = frozenset({"converter_ic", "converter_inductor", "converter_diode", "power_switch"})
+
+    # Detect symmetric unanchored elastic twin rooms of the same domain (e.g. twin port buffers U5/U6)
+    # so both share their combined union polygon while still seeding into distinct sub-quadrants.
+    twin_rings: dict[str, list[list[tuple[float, float]]]] = {}
+    n_rooms = len(room_plan.rooms)
+    for i in range(n_rooms):
+        ra = room_plan.rooms[i]
+        if ra.effective_mode != "elastic" or ra.spec.fixed_anchors or ra.spec.name in twin_rings:
+            continue
+        for j in range(i + 1, n_rooms):
+            rb = room_plan.rooms[j]
+            if rb.effective_mode != "elastic" or rb.spec.fixed_anchors or rb.spec.name in twin_rings:
+                continue
+            if ra.spec.domain != rb.spec.domain:
+                continue
+            if ra.polygon.distance(rb.polygon) > 0.5:
+                continue
+            na, nb = max(1, len(ra.spec.members)), max(1, len(rb.spec.members))
+            if min(na, nb) / max(na, nb) >= 0.70:
+                u_rings = _poly_rings(unary_union([ra.polygon, rb.polygon]))
+                if u_rings:
+                    twin_rings[ra.spec.name] = u_rings
+                    twin_rings[rb.spec.name] = u_rings
+                    break
 
     for rg in room_plan.rooms:
         is_hard = rg.effective_mode == "rigid"
-        w = 45.0 if is_hard else 16.0
-        if not rg.rings:
+        w = 45.0 if is_hard else 6.0
+        eff_rings = rg.rings if is_hard else twin_rings.get(rg.spec.name, rg.rings)
+        if not eff_rings:
             continue
         for ref in rg.spec.members:
             idx = ref_to_idx.get(ref)
             if idx is None or pb.parts[idx][5] or idx in existing_parts_with_domain:
                 continue
+            fp = pb.board.fp(ref)
+            if not is_hard:
+                role = ((parts_meta.get(ref, {}).get("role") or {}).get("value")) or ""
+                is_macro = len(fp.pads) >= 6 or (rg.spec.domain == "power_switching" and role in _pwr_roles)
+                if not is_macro:
+                    continue
             if ref in room_plan.bridge_polys:
                 b_rings = _poly_rings(room_plan.bridge_polys[ref])
                 if b_rings:
-                    d_terms.append((idx, b_rings, [], True, 18.0))
+                    d_terms.append((idx, b_rings, [], True, 14.0 if is_hard else 6.0))
                     d_hard.append(False)
                     continue
-            d_terms.append((idx, rg.rings, [], True, w))
+            d_terms.append((idx, eff_rings, [], True, w))
             d_hard.append(is_hard)
 
-    # Add IC-to-IC repulsions between incompatible domains
+    # Add IC-to-IC repulsions only between strongly incompatible domains (HV or RF-vs-switching >= 2.0 mm);
+    # never repel signal-coupled analog/digital ICs (e.g. MCU-to-DAC or USB-to-FPGA parallel buses).
     for i in range(len(room_plan.rooms)):
         ra = room_plan.rooms[i]
         for j in range(i + 1, len(room_plan.rooms)):
             rb = room_plan.rooms[j]
             iso = _pair_isolation_mm(ra.spec.domain, rb.spec.domain, ra.spec.name, rb.spec.name, room_plan.inter_isolation)
-            if iso <= 0.0:
+            if iso < 2.0:
                 continue
             ics_a = [ref_to_idx[r] for r in ra.spec.members if r in ref_to_idx and len(pb.board.fp(r).pads) >= 8]
             ics_b = [ref_to_idx[r] for r in rb.spec.members if r in ref_to_idx and len(pb.board.fp(r).pads) >= 8]
@@ -1349,5 +1392,4 @@ def compile_room_terms(
                     if not (pb.parts[ia][5] and pb.parts[ib][5]):
                         repulsions.append((ia, ib, round(iso + 4.0, 2), 6.0))
 
-    _ = rg_by_name
     return d_terms, d_hard, repulsions

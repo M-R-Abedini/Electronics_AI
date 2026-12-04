@@ -1648,7 +1648,7 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
     if room_plan is not None and getattr(room_plan, "rooms", None):
         from . import rooms as rooms_mod
 
-        r_dterms, r_dhard, r_reps = rooms_mod.compile_room_terms(room_plan, pb, ref_to_idx)
+        r_dterms, r_dhard, r_reps = rooms_mod.compile_room_terms(room_plan, pb, ref_to_idx, intent=intent)
         pb.domain_terms.extend(r_dterms)
         pb.domain_hard.extend(r_dhard)
         if r_reps:
