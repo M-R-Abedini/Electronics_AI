@@ -236,6 +236,25 @@ def canonical(intent: dict) -> dict:
             doc["bus_groups"],
             key=lambda c: natural_key(c["value"]["name"]),
         )
+    if "rooms" in doc:
+        for item in doc["rooms"]:
+            rv = item["value"]
+            if "members" in rv and rv["members"] is not None:
+                rv["members"] = _sorted_unique(rv["members"])
+        doc["rooms"] = sorted(
+            doc["rooms"],
+            key=lambda c: natural_key(c["value"]["name"]),
+        )
+    if "rooms_inter_isolation" in doc:
+        for item in doc["rooms_inter_isolation"]:
+            rv = item["value"]
+            ra, rb = rv["room_a"], rv["room_b"]
+            if natural_key(rb) < natural_key(ra):
+                rv["room_a"], rv["room_b"] = rb, ra
+        doc["rooms_inter_isolation"] = sorted(
+            doc["rooms_inter_isolation"],
+            key=lambda c: (natural_key(c["value"]["room_a"]), natural_key(c["value"]["room_b"])),
+        )
     return doc
 
 

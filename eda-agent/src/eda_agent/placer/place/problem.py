@@ -361,6 +361,7 @@ class PlaceProblem:
     part_heights: list[float] = field(default_factory=list)
     height_zones: list[tuple[float, float, float, float, int, float]] = field(default_factory=list)
     domain_terms: list[tuple[int, list[list[tuple[float, float]]], list[int], bool, float]] = field(default_factory=list)
+    domain_hard: list[bool] = field(default_factory=list)
     local_block_links: int = 0
     sheet_cohesion_links: int = 0
 
@@ -1068,7 +1069,8 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
           inflations: dict[str, float] | None = None,
           fixed_override: dict[str, str] | None = None,
           precision_terms: bool | None = None,
-          sa_flags: dict | None = None) -> PlaceProblem:
+          sa_flags: dict | None = None,
+          room_plan=None) -> PlaceProblem:
     from .mechanical import access_geometry
 
     fixed = dict(fixed_override) if fixed_override is not None else fixed_parts(board, intent)
@@ -1118,6 +1120,12 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
     lmap = copper_layer_map(board)
     if (floorplan if reserve is None else reserve) and intent:
         pb.exits = escape.select_reservations(escape.envelopes(board, intent, boxes))
+    if room_plan is not None and getattr(room_plan, "ic_aprons", None):
+        merged_ap = dict(inflations or {})
+        for r_ap, v_ap in room_plan.ic_aprons.items():
+            if r_ap not in pb.exits and r_ap not in fixed:
+                merged_ap[r_ap] = max(merged_ap.get(r_ap, 0.0), float(v_ap))
+        inflations = merged_ap
     for i, fp in enumerate(board.footprints):
         is_fixed = fp.ref in fixed
         flip = sides[fp.ref] != fp.side
@@ -1636,6 +1644,23 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
 
     _inject_power_w_repulsions(board, pb, intent, ref_to_idx)
     _populate_split_plane_domains(board, pb, part_pins, ref_to_idx)
+    pb.domain_hard = [False] * len(pb.domain_terms)
+    if room_plan is not None and getattr(room_plan, "rooms", None):
+        from . import rooms as rooms_mod
+
+        r_dterms, r_dhard, r_reps = rooms_mod.compile_room_terms(room_plan, pb, ref_to_idx, intent=intent)
+        pb.domain_terms.extend(r_dterms)
+        pb.domain_hard.extend(r_dhard)
+        if r_reps:
+            existing_rep: dict[tuple[int, int], float] = {}
+            for a_r, b_r, d_r, _w_r in pb.repulsions:
+                pk = (min(a_r, b_r), max(a_r, b_r))
+                existing_rep[pk] = max(existing_rep.get(pk, 0.0), float(d_r))
+            for ia_r, ib_r, d_r, w_r in r_reps:
+                pk = (min(ia_r, ib_r), max(ia_r, ib_r))
+                if existing_rep.get(pk, 0.0) < d_r:
+                    pb.repulsions.append((ia_r, ib_r, d_r, w_r))
+                    existing_rep[pk] = d_r
     _populate_precision_terms(
         board, pb, intent, part_pins, ref_to_idx, pin_of, parts, include_auto=use_precision, sa_flags=sa_flags,
     )
@@ -1804,6 +1829,8 @@ def rust_problem(pb: PlaceProblem, *, w_hpwl: float = 1.0, w_cross: float = 2.0,
         kwargs["height_zones"] = pb.height_zones
     if pb.domain_terms:
         kwargs["domain_terms"] = pb.domain_terms
+        if pb.domain_hard and any(pb.domain_hard):
+            kwargs["domain_hard"] = pb.domain_hard
     return PlacementProblem(*args, **kwargs)
 
 

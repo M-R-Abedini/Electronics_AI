@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from shapely import STRtree
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Point
 
 from ..eval import legality, metrics
 from ..geometry import box_union, rotated_box, transform
@@ -381,9 +381,86 @@ def _set_body_center_pose(fp, cx: float, cy: float, rot: float) -> None:
     fp.rotation = rot % 360
 
 
+def _make_room_guard(board: Board, room_plan) -> Callable[[Board, tuple[Footprint, ...]], bool] | None:
+    """Build a fast post-SA guard preserving room containment and fine-pitch IC escape aprons."""
+    if room_plan is None:
+        return None
+    ic_aprons = dict(getattr(room_plan, "ic_aprons", None) or {})
+    room_list = list(getattr(room_plan, "rooms", None) or ())
+    if not ic_aprons and not room_list:
+        return None
+
+    poly_by_name = {rg.spec.name: rg.polygon for rg in room_list if rg.effective_mode == "rigid"}
+    bridge_polys = getattr(room_plan, "bridge_polys", None) or {}
+    member_to_room = getattr(room_plan, "member_to_room", None) or {}
+
+    # Guard room containment for rigid isolation rooms only (elastic rooms allow passives to snug freely).
+    enforced_polys: dict[str, object] = {}
+    for fp in board.footprints:
+        rname = member_to_room.get(fp.ref)
+        poly = poly_by_name.get(rname) if rname else None
+        if poly is not None and fp.ref not in bridge_polys and not poly.is_empty and poly.contains(Point(fp.x, fp.y)):
+            enforced_polys[fp.ref] = poly
+
+    # Track active fine-pitch IC aprons; skip any pair that was already inside the apron initially
+    # so polish is never deadlocked by pre-existing close fixed neighbors.
+    apron_entries: list[tuple[str, float]] = [
+        (ref, float(ap)) for ref, ap in sorted(ic_aprons.items())
+        if float(ap) > 0.05 and any(f.ref == ref for f in board.footprints)
+    ]
+    pre_inside: set[tuple[str, str]] = set()
+    if apron_entries:
+        by_ref_init = {fp.ref: fp for fp in board.footprints}
+        for ic_ref, ap in apron_entries:
+            ic_fp = by_ref_init[ic_ref]
+            ix0, iy0, ix1, iy1 = ic_fp.box()
+            m = max(0.0, ap - 0.03)
+            for other in board.footprints:
+                if other.ref == ic_ref or other.side != ic_fp.side:
+                    continue
+                fx0, fy0, fx1, fy1 = other.box()
+                if fx0 < ix1 + m and fx1 > ix0 - m and fy0 < iy1 + m and fy1 > iy0 - m:
+                    pre_inside.add((ic_ref, other.ref))
+
+    if not enforced_polys and not apron_entries:
+        return None
+
+    def _guard(cur_board: Board, moved_fps: tuple[Footprint, ...]) -> bool:
+        for fp in moved_fps:
+            poly = enforced_polys.get(fp.ref)
+            if poly is not None and not poly.contains(Point(fp.x, fp.y)):
+                return False
+        if apron_entries:
+            by_ref = {f.ref: f for f in cur_board.footprints}
+            for fp in moved_fps:
+                fx0, fy0, fx1, fy1 = fp.box()
+                for ic_ref, ap in apron_entries:
+                    ic_fp = by_ref.get(ic_ref)
+                    if ic_fp is None or ic_fp.side != fp.side:
+                        continue
+                    m = max(0.0, ap - 0.03)
+                    if fp.ref == ic_ref:
+                        for other in cur_board.footprints:
+                            if other.ref == ic_ref or other.side != fp.side or (ic_ref, other.ref) in pre_inside:
+                                continue
+                            ox0, oy0, ox1, oy1 = other.box()
+                            if ox0 < fx1 + m and ox1 > fx0 - m and oy0 < fy1 + m and oy1 > fy0 - m:
+                                return False
+                    else:
+                        if (ic_ref, fp.ref) in pre_inside:
+                            continue
+                        ix0, iy0, ix1, iy1 = ic_fp.box()
+                        if fx0 < ix1 + m and fx1 > ix0 - m and fy0 < iy1 + m and fy1 > iy0 - m:
+                            return False
+        return True
+
+    return _guard
+
+
 def _poses_for_targets(result: Board, fp, target_refs: list[str], req_net: str | None, numbers: set[str],
                        clearance: float, fixed: set[str] = frozenset(),
-                       outline_bounds: Box | None = None) -> list[tuple[float, float, int]]:
+                       outline_bounds: Box | None = None,
+                       ic_aprons: dict[str, float] | None = None) -> list[tuple[float, float, int]]:
     ox, oy, orot = fp.x, fp.y, fp.rotation
     lx0, ly0, rx0, ry0 = fp.box(0.0, 0.0, orot)
     fp_area = (rx0 - lx0) * (ry0 - ly0)
@@ -418,6 +495,7 @@ def _poses_for_targets(result: Board, fp, target_refs: list[str], req_net: str |
         if not eligible:
             continue
         left, top, right, bottom = shape.bounds
+        eff_clr = max(clearance, float((ic_aprons or {}).get(ic_ref, 0.0)))
         ic_cands: dict[tuple[float, float, int], float] = {}
         for pad in fp.pads:
             if not pad.net:
@@ -428,7 +506,7 @@ def _poses_for_targets(result: Board, fp, target_refs: list[str], req_net: str |
                 for pin, (tx, ty) in eligible:
                     if pad.net != pin.net:
                         continue
-                    for gap in (clearance, clearance + 0.4, clearance + 0.8, clearance + 1.2):
+                    for gap in (eff_clr, eff_clr + 0.4, eff_clr + 0.8, eff_clr + 1.2):
                         for shift in (0.0, -0.8, 0.8, -1.6, 1.6, -2.4, 2.4):
                             for x, y in ((left - rx - gap, ty - py + shift),
                                          (right - lx + gap, ty - py + shift),
@@ -555,7 +633,8 @@ def _touches_same_side_neighbor(board: Board, fp) -> bool:
 
 
 def refine(board: Board, intent: dict, fixed: set[str], *, max_trials: int = 240,
-           preserve_escapes: Callable[[Board], bool] | None = None) -> tuple[Board, dict]:
+           preserve_escapes: Callable[[Board], bool] | None = None,
+           room_plan=None) -> tuple[Board, dict]:
     """Try relocating tail capacitors (resolved and candidate-target) near supply pins cleanly."""
     distances, cand_dists, before, before_all = _measure(board, intent)
     report = {"before": before, "after": before, "before_all": before_all, "after_all": before_all,
@@ -565,6 +644,8 @@ def refine(board: Board, intent: dict, fixed: set[str], *, max_trials: int = 240
     result = board.copy()
     dom_regions = domains.ref_regions(result, fixed)
     clr_guard = domains.make_clearance_guard(result)
+    room_guard = _make_room_guard(result, room_plan)
+    ic_aprons = getattr(room_plan, "ic_aprons", None) if room_plan is not None else None
     side_obs = _side_obstacles_by_side(result, fixed)
     obs_locals = _local_obs_boxes(board)
     tracker = CrossingTracker(result)
@@ -618,7 +699,8 @@ def refine(board: Board, intent: dict, fixed: set[str], *, max_trials: int = 240
         ocx, ocy = _body_center_world(fp)
         query_one, commit_one = tracker.prepare((fp,))
         accepted = False
-        for pose in _poses_for_targets(result, fp, target_refs, req_net, numbers, clearance, fixed, outline_bounds):
+        for pose in _poses_for_targets(result, fp, target_refs, req_net, numbers, clearance, fixed, outline_bounds,
+                                       ic_aprons=ic_aprons):
             if trials >= max_trials:
                 break
             trials += 1
@@ -637,6 +719,7 @@ def refine(board: Board, intent: dict, fixed: set[str], *, max_trials: int = 240
                 if (_touches_same_side_neighbor(result, fp)
                         or not domains.footprints_in_domains((fp,), dom_regions)
                         or (clr_guard is not None and not clr_guard(result, (fp,)))
+                        or (room_guard is not None and not room_guard(result, (fp,)))
                         or not _local_legal(result, (fp,), fixed, outline_bounds)
                         or (preserve_escapes is not None and not preserve_escapes(result))):
                     continue
@@ -666,6 +749,7 @@ def refine(board: Board, intent: dict, fixed: set[str], *, max_trials: int = 240
                     if (_touches_same_side_neighbor(result, fp) or _touches_same_side_neighbor(result, other)
                             or not domains.footprints_in_domains((fp, other), dom_regions)
                             or (clr_guard is not None and not clr_guard(result, (fp, other)))
+                            or (room_guard is not None and not room_guard(result, (fp, other)))
                             or not _local_legal(result, (fp, other), fixed, outline_bounds)
                             or (preserve_escapes is not None and not preserve_escapes(result))):
                         continue
@@ -916,7 +1000,8 @@ def align_passives(board: Board, intent: dict | None, fixed: set[str], *,
                    preserve_escapes: Callable[..., bool] | None = None,
                    max_trials: int = 48, extend: bool = False,
                    seed_moved: set[str] | None = None,
-                   time_budget_s: float = 25.0) -> tuple[Board, dict]:
+                   time_budget_s: float = 25.0,
+                   room_plan=None) -> tuple[Board, dict]:
     """Align passives locally (``extend=False``) or run full rotation/swap/stacking refinement."""
     before = metrics.regularity(board)
     report = {"before": before, "after": before, "trials": 0, "moved": []}
@@ -927,6 +1012,7 @@ def align_passives(board: Board, intent: dict | None, fixed: set[str], *,
     result = board.copy()
     dom_regions = domains.ref_regions(result, fixed)
     clr_guard = domains.make_clearance_guard(result)
+    room_guard = _make_room_guard(result, room_plan)
     side_obs = _side_obstacles_by_side(result, fixed)
     obs_locals = _local_obs_boxes(board)
     groups: dict[tuple[str, str], list] = defaultdict(list)
@@ -1103,6 +1189,8 @@ def align_passives(board: Board, intent: dict | None, fixed: set[str], *,
             if not domains.footprints_in_domains(moved_fps, dom_regions):
                 return False, cur_res, cur_all
             if clr_guard is not None and not clr_guard(result, moved_fps):
+                return False, cur_res, cur_all
+            if room_guard is not None and not room_guard(result, moved_fps):
                 return False, cur_res, cur_all
             if not _local_legal(result, moved_fps, fixed, outline_bounds):
                 return False, cur_res, cur_all
@@ -1565,6 +1653,7 @@ def align_passives(board: Board, intent: dict | None, fixed: set[str], *,
         if (_touches_same_side_neighbor(result, fp)
                 or not domains.footprints_in_domains((fp,), dom_regions)
                 or (clr_guard is not None and not clr_guard(result, (fp,)))
+                or (room_guard is not None and not room_guard(result, (fp,)))
                 or any(not f.fixed for f in legality.check(result, fixed=fixed))
                 or (preserve_escapes is not None and not preserve_escapes(result))):
             fp.x, fp.y = ox, oy
@@ -1637,6 +1726,7 @@ def polish_orderliness(
     *,
     preserve_escapes: Callable[..., bool] | None = None,
     time_budget_s: float = 12.0,
+    room_plan=None,
 ) -> tuple[Board, dict]:
     """Guarded deterministic 3-stage post-SA orderliness polish pass.
 
@@ -1664,6 +1754,7 @@ def polish_orderliness(
     by_ref = {fp.ref: fp for fp in result.footprints}
     dom_regions = domains.ref_regions(result, fixed)
     clr_guard = domains.make_clearance_guard(result)
+    room_guard = _make_room_guard(result, room_plan)
     side_obs = _side_obstacles_by_side(result, fixed)
     obs_locals = _local_obs_boxes(board)
     outline = legality.board_polygon(result)
@@ -1886,6 +1977,8 @@ def polish_orderliness(
         if not domains.footprints_in_domains(moved_fps, dom_regions):
             return _revert()
         if clr_guard is not None and not clr_guard(result, moved_fps):
+            return _revert()
+        if room_guard is not None and not room_guard(result, moved_fps):
             return _revert()
         if not _local_legal(result, moved_fps, fixed, outline_bounds):
             return _revert()
