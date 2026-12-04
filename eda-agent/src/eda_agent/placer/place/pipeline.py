@@ -27,9 +27,8 @@ from ..eval import congestion, legality
 from ..eval.metrics import critical_loops_intent, crossings, hpwl, regularity, rudy
 from ..eval.score import DECAP_BAD_MM, DECAP_GOOD_MM, evaluate
 from ..intent import model
-from ..io.kicad import read_board, write_board
+from ..io.kicad import read_board
 from ..render import Panel, gallery
-from ..route.check import RouteCheckError, route_check
 from ..toolchain import RUNTIME_DIR
 from . import (
     analytical,
@@ -43,6 +42,7 @@ from . import (
     rigid,
     rooms,
 )
+from . import route_chain as route_chain_mod
 
 SA_MOVES_PER_PART = 2500  # declared: adaptive annealing budget scales cleanly across small and >=300-part boards
 SA_MIN_MOVES = 200_000
@@ -1638,13 +1638,9 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
     )
     def write_trial(candidate, target):
         stats: dict = {}
-        cfg = silk_mod.build_config(candidate, intent, policy=silkscreen_policy,
-                                    fab_profile=fab_profile, dru_rules=dru_rules)
-        path = write_board(src, candidate, target, strip_routing=not eco_preserve, strip_zones=cold is not None,
-                           unfill_zones=not eco_preserve, preserve_outside_routing=eco_preserve,
-                           # keep_placement routes around locked pre-route copper instead of deleting it
-                           keep_locked_routing=keep_placement,
-                           clean_silkscreen=silkscreen_policy != "off", silkscreen_config=cfg, result_out=stats)
+        path = route_chain_mod.write_placed(src, candidate, target, intent=intent, silkscreen_policy=silkscreen_policy,
+                                            fab_profile=fab_profile, dru_rules=dru_rules, eco_preserve=eco_preserve,
+                                            cold=cold is not None, keep_placement=keep_placement, result_out=stats)
         return path, stats
 
     out_board, write_stats = write_trial(placed, run_dir / f"{board.name}.placed.kicad_pcb")
@@ -1691,75 +1687,17 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
             "unfilled_zones": write_stats.get("unfilled_zones"),
         }
     def run_route_trial(artifact, layout, cfg, root):
-        import json
-
-        from ..io.kicad import KiCadAdapterError, lock_routing_copy, run_helper
-        from ..route import s6a as s6a_mod
-
-        trial_silk = {}
-        stage = None
-        route_input = artifact
-
-        def finish_legend(routed_pcb):
-            if not routed_pcb.is_file():
-                return
-            with routed_pcb.open("rb") as artifact_file:
-                if not artifact_file.read(32).lstrip().startswith(b"(kicad_pcb"):
-                    return
-            pr_cfg = root / "post_route_silk_cfg.json"
-            pr_out = root / "post_route_silk_out.json"
-            pr_cfg.write_text(json.dumps(cfg), encoding="utf-8")
-            run_helper("clean_silkscreen", routed_pcb, pr_cfg, routed_pcb, pr_out)
-            result = json.loads(pr_out.read_text(encoding="utf-8"))
-            if isinstance(result, dict) and not result.get("skipped"):
-                texts = result.pop("post_texts", [])
-                trial_silk.update(result, post_route_via_fixup=True, density=cfg["density"],
-                                  audit=silk_mod.audit_texts(texts, fab_profile=fab_profile, rules=layout.rules,
-                                                             board=layout, dru_rules=dru_rules))
-
-        root.mkdir(parents=True, exist_ok=True)
-        from ..route import s6b as s6b_mod
-
-        try:
-            # One chain on files: S6b planes -> S6a copper on the S6b board -> route_check on the S6a board.
-            if not eco_preserve and eff_strategy["stackup_policy"] == "propose":
-                route_input, staged = s6b_mod.stage_planes(route_input, root / "s6b", intent)
-                s6b_state.update(staged)
-            if eco_preserve:
-                route_input = lock_routing_copy(artifact, root / f"{board.name}.eco_locked.kicad_pcb")
-            elif s6a:
-                stage = s6a_mod.apply_to_board(
-                    route_input,
-                    intent,
-                    root / "s6a",
-                    escape_signals=eff_strategy["s6a_escape_signals"],
-                    microvia=eff_strategy["s6a_microvia"],
-                    power_first=eff_strategy["s6a_power_first"],
-                    mains_highways=eff_strategy["s6a_mains_highways"],
-                )
-                if stage["applied"] and stage["s6a_board"]:
-                    route_input = Path(stage["s6a_board"])
-            result = route_check(route_input, out_dir=root / "route", reference_board=src,
-                                 router_timeout_s=router_timeout_s, intent=intent,
-                                 restrict_hv_power_outer=(eff_strategy["hv_outer_only"] != "off"),
-                                 fast_net_layer_lock=eff_strategy["fast_net_layer_lock"],
-                                 closed_loop_repair=eff_strategy["closed_loop_repair"],
-                                 **({"postprocess": finish_legend} if reviewer and silkscreen_policy != "off" else {}))
-            routed_path = Path(result["artifacts"]["routed_board"])
-            if reviewer is None and silkscreen_policy != "off":
-                finish_legend(routed_path)
-            saved = read_board(routed_path, **({"include_fill": True} if reviewer else {}))
-            summary = None
-            if stage is not None:
-                summary = {k: v for k, v in stage.items() if k not in ("live_taps", "report")}
-                if stage["applied"] and stage["live_taps"]:
-                    summary["tap_fill_after_ses"] = s6a_mod.verify_taps_after_route(routed_path, stage["live_taps"])
-            return result, saved, summary, trial_silk, None
-        except s6b_mod.S6bError as exc:
-            s6b_state["error"] = str(exc)
-            return None, None, None, {}, f"S6b: {exc}"
-        except (RouteCheckError, KiCadAdapterError) as exc:
-            return None, None, None, {}, str(exc)
+        # The same chain the benchmarks run (route_chain): S6b -> S6a -> route_check -> legend.
+        chain = route_chain_mod.route_chain(
+            artifact, src=src, intent=intent, strategy=eff_strategy, out_root=root, board_name=board.name,
+            router_timeout_s=router_timeout_s, s6a=s6a, eco_preserve=eco_preserve,
+            legend=({"cfg": cfg, "layout": layout, "fab_profile": fab_profile, "dru_rules": dru_rules}
+                    if silkscreen_policy != "off" else None),
+            legend_in_route=reviewer is not None, include_fill=reviewer is not None,
+        )
+        s6b_state.update(chain["s6b_state"])
+        info["route_chain"] = {"stages": chain["stages"], "settings": chain["settings"]}
+        return chain["result"], chain["saved"], chain["s6a_summary"], chain["silk"], chain["error"]
 
     s6b_state: dict = {}
     routed = routed_board = s6a_summary = route_problem = None

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from eda_agent.placer.place import pipeline
+from eda_agent.placer.place import pipeline, route_chain
 from eda_agent.placer.route import s6a
 
 
@@ -159,7 +159,9 @@ def test_place_board_routes_s6a_board_and_falls_back_cleanly(tmp_path: Path, mon
         dst.write_text("placed", encoding="utf-8")
         return dst
 
-    monkeypatch.setattr(pipeline, "write_board", fake_write)
+    # place_board writes and routes through the shared route_chain module (same chain as the benchmarks)
+    monkeypatch.setattr(route_chain, "write_board", fake_write)
+    monkeypatch.setattr(route_chain, "read_board", lambda _p, **_kw: board.copy())
     monkeypatch.setattr(pipeline, "gallery", lambda _p, out, **_kw: (out.write_text("html", encoding="utf-8"), out)[1])
 
     routed_inputs: list[Path] = []
@@ -185,7 +187,7 @@ def test_place_board_routes_s6a_board_and_falls_back_cleanly(tmp_path: Path, mon
             },
         }
 
-    monkeypatch.setattr(pipeline, "route_check", fake_route_check)
+    monkeypatch.setattr(route_chain, "route_check", fake_route_check)
 
     # Case 1: S6a applies cleanly -> route_check gets s6a_board
     s6a_out = tmp_path / "run1" / "s6a" / "mini.placed.kicad_pcb"

@@ -42,10 +42,15 @@ from eda_agent.placer.eval.layout_geometry import (
 from eda_agent.placer.eval.metrics import board_utilization
 from eda_agent.placer.eval.senior_scorecard import evaluate_senior_scorecard
 from eda_agent.placer.intent import infer
-from eda_agent.placer.io.kicad import KiCadAdapterError, read_board, write_board
-from eda_agent.placer.place.pipeline import _floorplan_metrics, solve
-from eda_agent.placer.route import s6a as s6a_mod
-from eda_agent.placer.route.check import RouteCheckError, route_check
+from eda_agent.placer.io.kicad import KiCadAdapterError, read_board
+from eda_agent.placer.place import route_chain
+from eda_agent.placer.place.pipeline import (
+    _floorplan_metrics,
+    normalize_strategy,
+    solve,
+)
+from eda_agent.placer.route import dru as dru_mod
+from eda_agent.placer.route.check import RouteCheckError
 from eda_agent.placer.route.freerouting import RouterConfig
 
 W_PLACE_V2 = {
@@ -222,6 +227,37 @@ def _selector_view(board, intent: dict) -> dict[str, Any]:
                                   "ic_fronts_blocked", "decap_median_mm")}
 
 
+# The product's defaults (place_board), so the benchmark measures the pipeline users run.
+BENCH_SILKSCREEN_POLICY = "assembly_only"
+BENCH_FAB_PROFILE = "ipc_standard"
+
+
+def _dru_rules(src_pcb: Path):
+    return dru_mod.extract_effective_rules(src_pcb.with_suffix(".kicad_dru"))
+
+
+def _write_for_route(src_pcb: Path, board, target: Path, intent: dict) -> Path:
+    """Write a placement for routing with the product's writer (route_chain.write_placed)."""
+    return route_chain.write_placed(src_pcb, board, target, intent=intent, silkscreen_policy=BENCH_SILKSCREEN_POLICY,
+                                    fab_profile=BENCH_FAB_PROFILE, dru_rules=_dru_rules(src_pcb))
+
+
+def _run_chain(route_in: Path, src_pcb: Path, intent: dict, out_root: Path, router_timeout_s: int, router_cfg) -> dict:
+    """The product's route chain (S6b -> S6a -> route_check -> legend) with its default strategy."""
+    from eda_agent.placer import silkscreen as silk_mod
+
+    layout = read_board(route_in)
+    dru = _dru_rules(src_pcb)
+    cfg = silk_mod.build_config(layout, intent, policy=BENCH_SILKSCREEN_POLICY, fab_profile=BENCH_FAB_PROFILE,
+                                dru_rules=dru)
+    return route_chain.route_chain(
+        route_in, src=src_pcb, intent=intent, strategy=normalize_strategy(None), out_root=out_root,
+        board_name=src_pcb.stem, router_timeout_s=router_timeout_s, router_config=router_cfg, s6a=True,
+        legend={"cfg": cfg, "layout": layout, "fab_profile": BENCH_FAB_PROFILE, "dru_rules": dru},
+        legend_in_route=True, include_fill=True,
+    )
+
+
 def _route_worker(job: dict[str, Any]) -> dict[str, Any]:
     """Run S6a + route_check + senior_scorecard in an isolated worker process."""
     bid = job["board_id"]
@@ -244,27 +280,19 @@ def _route_worker(job: dict[str, Any]) -> dict[str, Any]:
     s6a_used = False
     t_r0 = time.monotonic()
 
+    chain: dict = {}
     if do_route and strict_violations == 0:
-        route_in = placed_pcb
         try:
-            if len(intent.get("diff_pairs") or ()) <= 6:
-                s6a_res = s6a_mod.apply_to_board(placed_pcb, intent, work_dir / "s6a")
-                if s6a_res.get("applied") and s6a_res.get("s6a_board"):
-                    route_in = Path(s6a_res["s6a_board"])
-                    s6a_used = True
-            route_rep = route_check(
-                route_in,
-                out_dir=work_dir / "route",
-                reference_board=src_pcb,
-                router_timeout_s=router_timeout_s,
-                config=router_cfg,
-                intent=intent,
-            )
-            rb_path = Path(route_rep["artifacts"]["routed_board"])
-            if rb_path.is_file():
-                routed_board = read_board(rb_path, include_fill=True)
+            chain = _run_chain(placed_pcb, src_pcb, intent, work_dir, router_timeout_s, router_cfg)
+            route_rep, routed_board = chain["result"], chain["saved"]
+            s6a_used = any(s["stage"] == "s6a" and s["status"] == "ran" for s in chain["stages"])
+            if chain["error"]:
+                route_err = chain["error"][:240]
         except (RouteCheckError, KiCadAdapterError, OSError, RuntimeError) as exc:
             route_err = f"{type(exc).__name__}: {str(exc)[:240]}"
+    elif do_route:
+        chain = {"stages": [{"stage": "route_chain", "status": "skipped",
+                             "reason": f"placement has {strict_violations} strict violations"}]}
     route_wall_s = round(time.monotonic() - t_r0, 1)
 
     sc = evaluate_senior_scorecard(
@@ -283,6 +311,8 @@ def _route_worker(job: dict[str, Any]) -> dict[str, Any]:
     )
     sc["route_wall_s"] = route_wall_s
     sc["s6a_used"] = s6a_used
+    sc["route_chain_stages"] = chain.get("stages")
+    sc["route_chain_settings"] = chain.get("settings")
     rm = (route_rep or {}).get("metrics") or {}
     sc["router_passes"] = rm.get("router_passes")
     sc["router_stop"] = rm.get("router_stop")
@@ -297,27 +327,18 @@ def _route_worker(job: dict[str, Any]) -> dict[str, Any]:
     if job.get("route_expert") and job.get("split") != "GF":
         exp_stripped = work_dir / f"{src_pcb.stem}.expert_stripped.kicad_pcb"
         orig_board = read_board(src_pcb)
-        write_board(src_pcb, orig_board, exp_stripped, strip_routing=True, unfill_zones=True, keep_locked_routing=True)
-        exp_in = exp_stripped
+        _write_for_route(src_pcb, orig_board, exp_stripped, intent)
         try:
-            if len(intent.get("diff_pairs") or ()) <= 6:
-                es6 = s6a_mod.apply_to_board(exp_stripped, intent, work_dir / "expert_s6a")
-                if es6.get("applied") and es6.get("s6a_board"):
-                    exp_in = Path(es6["s6a_board"])
-            er = route_check(
-                exp_in,
-                out_dir=work_dir / "expert_route",
-                reference_board=src_pcb,
-                router_timeout_s=router_timeout_s,
-                config=router_cfg,
-                intent=intent,
-            )
-            erb = Path(er["artifacts"]["routed_board"])
-            erb_ir = read_board(erb, include_fill=True) if erb.is_file() else None
+            echain = _run_chain(exp_stripped, src_pcb, intent, work_dir / "expert", router_timeout_s, router_cfg)
+            if echain["error"]:
+                raise RuntimeError(echain["error"])
+            er, erb_ir = echain["result"], echain["saved"]
             exp_route_summary = evaluate_senior_scorecard(
                 orig_board, intent=intent, copper_board=erb_ir, route_report=er, fixed=fixed,
             )["summary"]
             exp_route_summary["routed_quality_v2"] = _compute_routed_quality_v2(exp_route_summary, drc_decay=0.10)
+            exp_route_summary["route_chain_stages"] = echain["stages"]
+            exp_route_summary["route_chain_settings"] = echain["settings"]
         except (RouteCheckError, KiCadAdapterError, OSError, RuntimeError) as exc:
             exp_route_summary = {"route_error": f"{type(exc).__name__}: {str(exc)[:240]}"}
 
@@ -344,14 +365,15 @@ def main() -> int:
     parser.add_argument("--route", action="store_true", default=True)
     parser.add_argument("--no-route", dest="route", action="store_false")
     parser.add_argument("--route-expert", action="store_true", default=False)
-    parser.add_argument("--router-timeout-s", type=int, default=120)
+    parser.add_argument("--router-timeout-s", type=int, default=600,
+                        help="Safety cap only; the pass budget (--max-passes) decides when routing stops")
     parser.add_argument("--route-workers", type=int, default=1,
                         help="Parallel routing processes; >1 makes time-limited runs load-dependent")
     parser.add_argument("--only", default=None,
                         help="Comma-separated board_ids to keep (timing checks / smoke runs)")
     parser.add_argument("--include-greenfield", action="store_true",
                         help="Add the fixed greenfield_40p board (outline from kicad_generate_pcb) as split GF")
-    parser.add_argument("--max-passes", type=int, default=0,
+    parser.add_argument("--max-passes", type=int, default=5,
                         help="Fixed Freerouting pass budget (0 = RouterConfig default); use with a generous "
                              "--router-timeout-s so runs stop by pass count, not wall clock")
     parser.add_argument("--out-dir", required=True)
@@ -385,7 +407,8 @@ def main() -> int:
         for rr in ref_d.get("boards", []):
             psha = rr.get("placement_sha256")
             same_router = (int(ref_d.get("router_timeout_s") or 0) == args.router_timeout_s
-                           and int(ref_d.get("router_max_passes") or 0) == args.max_passes)
+                           and int(ref_d.get("router_max_passes") or 0) == args.max_passes
+                           and ref_d.get("route_chain_version") == route_chain.ROUTE_CHAIN_VERSION)
             if psha and same_router and rr.get("eai", {}).get("route_coverage") is not None:
                 reuse_map[(rr["board_id"], psha)] = rr
 
@@ -414,7 +437,7 @@ def main() -> int:
         psha = _placement_sha256(placed)
 
         placed_pcb = b_work / f"{src_pcb.stem}.{args.tag}.placed.kicad_pcb"
-        write_board(src_pcb, placed, placed_pcb, strip_routing=True, unfill_zones=True, keep_locked_routing=True)
+        _write_for_route(src_pcb, placed, placed_pcb, intent)
 
         exp_sc = evaluate_senior_scorecard(board, intent=intent, copper_board=board, fixed=fixed)["summary"]
         exp_lint = _lint_rule_breakdown(board, intent)
@@ -622,6 +645,7 @@ def main() -> int:
         "router_timeout_s": args.router_timeout_s,
         "router_max_passes": args.max_passes,
         "route_workers": args.route_workers,
+        "route_chain_version": route_chain.ROUTE_CHAIN_VERSION,
         "routing_determinism": {
             "routed": sum(1 for r in rows if r["eai"].get("router_stop") is not None),
             "time_limited": sorted(r["board_id"] for r in rows if r["eai"].get("router_stop") == "timeout"),
