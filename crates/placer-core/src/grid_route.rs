@@ -526,6 +526,19 @@ pub enum TiledObstacle {
         layer_mask: u32,
         net_id: i32,
     },
+    /// Oriented rectangular pad (e.g., 45/315 deg rotated QFN/QFP pads, world mm).
+    /// Uses KiCad screen-CCW angle convention (`+Y` down): world-to-local is
+    /// `(dx * cos_a - dy * sin_a, dx * sin_a + dy * cos_a)`.
+    OrientedRect {
+        cx: f32,
+        cy: f32,
+        hx: f32,
+        hy: f32,
+        cos_a: f32,
+        sin_a: f32,
+        layer_mask: u32,
+        net_id: i32,
+    },
     /// Routed copper segment / wall with rounded endcaps of radius `half_w` (world mm).
     Segment {
         x0: f32,
@@ -579,6 +592,7 @@ impl TiledObstacle {
         match *self {
             Self::Circle { layer_mask, .. }
             | Self::Rect { layer_mask, .. }
+            | Self::OrientedRect { layer_mask, .. }
             | Self::Segment { layer_mask, .. } => layer_mask,
         }
     }
@@ -588,6 +602,7 @@ impl TiledObstacle {
         match *self {
             Self::Circle { net_id, .. }
             | Self::Rect { net_id, .. }
+            | Self::OrientedRect { net_id, .. }
             | Self::Segment { net_id, .. } => net_id,
         }
     }
@@ -597,6 +612,19 @@ impl TiledObstacle {
         match *self {
             Self::Circle { x, y, r, .. } => (x - r, y - r, x + r, y + r),
             Self::Rect { x0, y0, x1, y1, .. } => (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)),
+            Self::OrientedRect {
+                cx,
+                cy,
+                hx,
+                hy,
+                cos_a,
+                sin_a,
+                ..
+            } => {
+                let bx = hx * cos_a.abs() + hy * sin_a.abs();
+                let by = hx * sin_a.abs() + hy * cos_a.abs();
+                (cx - bx, cy - by, cx + bx, cy + by)
+            }
             Self::Segment {
                 x0,
                 y0,
@@ -620,6 +648,21 @@ impl TiledObstacle {
             Self::Circle { x, y, r, .. } => (px - x).hypot(py - y) - r,
             Self::Rect { x0, y0, x1, y1, .. } => {
                 signed_dist_point_to_rect(px, py, x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+            }
+            Self::OrientedRect {
+                cx,
+                cy,
+                hx,
+                hy,
+                cos_a,
+                sin_a,
+                ..
+            } => {
+                let dx = px - cx;
+                let dy = py - cy;
+                let lx = dx * cos_a - dy * sin_a;
+                let ly = dx * sin_a + dy * cos_a;
+                signed_dist_point_to_rect(lx, ly, -hx, -hy, hx, hy)
             }
             Self::Segment {
                 x0,
@@ -755,6 +798,30 @@ impl TiledObstacleField {
             y0,
             x1,
             y1,
+            layer_mask,
+            net_id,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_oriented_rect(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        hx: f32,
+        hy: f32,
+        angle_deg: f32,
+        layer_mask: u32,
+        net_id: i32,
+    ) {
+        let rad = angle_deg.to_radians();
+        self.add_obstacle(TiledObstacle::OrientedRect {
+            cx,
+            cy,
+            hx: hx.abs(),
+            hy: hy.abs(),
+            cos_a: rad.cos(),
+            sin_a: rad.sin(),
             layer_mask,
             net_id,
         });
@@ -1460,13 +1527,33 @@ pub fn tiled_astar(
     goals: &[(usize, usize, usize)],
     query: &TiledRouteQuery,
 ) -> Option<TiledRouteResult> {
+    let (res, exhausted) = tiled_astar_once(field, starts, goals, query);
+    if res.is_some() || !query.bidirectional || !exhausted {
+        return res;
+    }
+    // Bidirectional weighted frontiers can miss meeting within budget on congested/labyrinth boards
+    // while both heaps stay open; fall back to single-front reverse-from-goal search.
+    let mut fb = query.clone();
+    fb.bidirectional = false;
+    fb.reverse_from_goal = true;
+    tiled_astar_once(field, starts, goals, &fb).0
+}
+
+fn tiled_astar_once(
+    field: &TiledObstacleField,
+    starts: &[(usize, usize, usize)],
+    goals: &[(usize, usize, usize)],
+    query: &TiledRouteQuery,
+) -> (Option<TiledRouteResult>, bool) {
     let (nx, ny, nl) = (field.nx, field.ny, field.nl);
     if nx == 0 || ny == 0 || nl == 0 || starts.is_empty() || goals.is_empty() {
-        return None;
+        return (None, false);
     }
-    let cells = nx.checked_mul(ny)?.checked_mul(nl)?;
-    if cells.checked_mul(9)? >= u32::MAX as usize {
-        return None;
+    let Some(cells) = nx.checked_mul(ny).and_then(|v| v.checked_mul(nl)) else {
+        return (None, false);
+    };
+    if cells.checked_mul(9).is_none_or(|v| v >= u32::MAX as usize) {
+        return (None, false);
     }
     let cell = |x: usize, y: usize, l: usize| (l * ny + y) * nx + x;
     let start_xy: Vec<(i32, i32)> = starts.iter().map(|&(x, y, _)| (x as i32, y as i32)).collect();
@@ -1886,7 +1973,9 @@ pub fn tiled_astar(
         }
     }
 
-    let (meet_fwd, meet_bwd) = best_meet?;
+    let Some((meet_fwd, meet_bwd)) = best_meet else {
+        return (None, expansions >= query.max_expansions);
+    };
 
     // Reconstruct forward half (start -> meeting point)
     let mut raw_cells: Vec<(usize, usize, usize)> = Vec::new();
@@ -1937,13 +2026,16 @@ pub fn tiled_astar(
         path.push((px, py, pl, final_w));
     }
 
-    Some(TiledRouteResult {
-        path,
-        narrowed_cells,
-        vias,
-        expansions,
-        cost: best_cost,
-    })
+    (
+        Some(TiledRouteResult {
+            path,
+            narrowed_cells,
+            vias,
+            expansions,
+            cost: best_cost,
+        }),
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -2287,5 +2379,40 @@ mod tests {
             .expect("edge-mounted pad inside edge-clearance band must escape inward cleanly");
         assert_eq!(res.path.first().map(|p| (p.0, p.1, p.2)), Some((3, 50, 0)));
         assert_eq!(res.path.last().map(|p| (p.0, p.1, p.2)), Some((160, 50, 0)));
+    }
+
+    #[test]
+    fn tiled_obstacle_oriented_rect_45deg_preserves_diagonal_channel() {
+        // Two 315-deg rotated QFN-style pads (0.80 x 0.28 mm) spaced 0.50 mm apart along their
+        // diagonal normal: their axis-aligned bounding boxes OVERLAP (fusing into a wall!),
+        // whereas OrientedRect preserves the true 0.22 mm gap so a 0.10 mm trace passes cleanly.
+        let mut field = TiledObstacleField::new(0.0, 0.0, 0.05, 120, 120, 1, 1.0);
+        let step = 0.50_f32 / std::f32::consts::SQRT_2; // 0.3536 mm along (1, 1) normal to 315 deg
+        // Pad A at (3.0 - step, 3.0 - step), Pad B at (3.0 + step, 3.0 + step), both at 315 deg
+        // (wait: at 315 deg, local +x is (+0.707, +0.707), local +y is (-0.707, +0.707), so spacing along local +y is (-step, +step)).
+        field.add_oriented_rect(3.0 - step * 0.65, 3.0 + step * 0.65, 0.40, 0.14, 315.0, 0b1, 10);
+        field.add_oriented_rect(3.0 + step * 0.65, 3.0 - step * 0.65, 0.40, 0.14, 315.0, 0b1, 11);
+
+        // Midpoint (3.0, 3.0) sits cleanly in the diagonal gap: distance to each pad = 0.65*0.50 - 0.14 = 0.185 mm!
+        let d_mid = field.min_copper_clearance_on_layer(3.0, 3.0, 0, 99, 1.0);
+        assert!(
+            (d_mid - 0.185).abs() < 0.01,
+            "expected ~0.185 mm clearance in 315-deg diagonal gap, got {d_mid}"
+        );
+
+        let q = TiledRouteQuery {
+            net_id: 99,
+            nominal_width_mm: 0.10,
+            min_track_width_mm: 0.09,
+            clearance_mm: 0.10,
+            allow_via: false,
+            free_exit_mm: 0.20,
+            bidirectional: true,
+            ..TiledRouteQuery::default()
+        };
+        // Route right through the diagonal channel along (1, 1) from (1.5, 1.5) to (4.5, 4.5)
+        let res = tiled_astar(&field, &[(30, 30, 0)], &[(90, 90, 0)], &q)
+            .expect("route must pass cleanly between 315-deg rotated pads");
+        assert!(res.path.len() >= 10);
     }
 }

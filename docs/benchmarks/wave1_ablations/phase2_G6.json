@@ -1,0 +1,114 @@
+{
+  "phase": "Phase 2",
+  "tiled_vs_legacy_u1": [
+    {
+      "board": "adum3165_usb_isolator",
+      "grid_cells": [
+        1001,
+        731,
+        2
+      ],
+      "nets_tested": 8,
+      "legacy_routed": 8,
+      "tiled_routed": 8,
+      "tiled_narrowed_cells": 0,
+      "legacy_ms": 3368.44,
+      "tiled_ms": 400.43,
+      "speedup_x": 8.41,
+      "s6a_copper_items": 143,
+      "s6a_saved_net_layer_rule_violations": 0
+    },
+    {
+      "board": "antmicro_usbc_pd",
+      "grid_cells": [
+        439,
+        1051,
+        2
+      ],
+      "nets_tested": 8,
+      "legacy_routed": 8,
+      "tiled_routed": 8,
+      "tiled_narrowed_cells": 34,
+      "legacy_ms": 2173.52,
+      "tiled_ms": 192.54,
+      "speedup_x": 11.29,
+      "s6a_copper_items": 261,
+      "s6a_saved_net_layer_rule_violations": 0
+    },
+    {
+      "board": "ch32v305_uac2_dac",
+      "grid_cells": [
+        1417,
+        461,
+        2
+      ],
+      "nets_tested": 8,
+      "legacy_routed": 8,
+      "tiled_routed": 8,
+      "tiled_narrowed_cells": 2,
+      "legacy_ms": 2672.11,
+      "tiled_ms": 21.09,
+      "speedup_x": 126.7,
+      "s6a_copper_items": 91,
+      "s6a_saved_net_layer_rule_violations": 0
+    },
+    {
+      "board": "electroniccats_catsniffer",
+      "grid_cells": [
+        1621,
+        401,
+        2
+      ],
+      "nets_tested": 8,
+      "legacy_routed": 8,
+      "tiled_routed": 8,
+      "tiled_narrowed_cells": 17,
+      "legacy_ms": 4267.41,
+      "tiled_ms": 407.67,
+      "speedup_x": 10.47,
+      "s6a_copper_items": 325,
+      "s6a_saved_net_layer_rule_violations": 0
+    }
+  ],
+  "mean_speedup_x": 39.22,
+  "all_s6a_nlr_zero": true,
+  "kicad11_live_freerouting_roundtrip": {
+    "board": "ADUMx165_USB_Isolator.kicad_pcb",
+    "swig_used": false,
+    "production_dsn_conditioned": true,
+    "strip_s": 1.99,
+    "dsn_export_s": 0.91,
+    "dsn_bytes": 303766,
+    "freerouting_s": 103.52,
+    "freerouting_passes": 1,
+    "freerouting_stop": "timeout",
+    "ses_ipc_import_s": 1.34,
+    "created_tracks": 76,
+    "created_vias": 12,
+    "via_specs_written": {
+      "0.45/0.2mm": 12
+    },
+    "drc_baseline_errors": 5,
+    "drc_raw_errors": 492,
+    "drc_router_caused": 215,
+    "drc_new_non_routing": 260,
+    "drc_router_types": [
+      "clearance",
+      "copper_edge_clearance",
+      "drill_out_of_range",
+      "track_width",
+      "via_diameter"
+    ],
+    "drc_error_types": [
+      "clearance",
+      "copper_edge_clearance",
+      "drill_out_of_range",
+      "hole_clearance",
+      "npth_inside_courtyard",
+      "track_width",
+      "unresolved_variable",
+      "via_diameter"
+    ],
+    "unconnected_items": 61
+  }
+}

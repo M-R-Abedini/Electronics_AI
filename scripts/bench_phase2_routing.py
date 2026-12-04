@@ -23,7 +23,7 @@ import numpy as np
 import placer_core
 from eda_agent.placer.intent.infer import draft
 from eda_agent.placer.io import backend, kicad, kicad11_ipc
-from eda_agent.placer.route import bus_match, freerouting, pairs, s6a
+from eda_agent.placer.route import bus_match, drc, dsn, freerouting, pairs, s6a
 from eda_agent.placer.route.copper import pad_layers, pad_polygon
 from scipy import ndimage
 
@@ -135,8 +135,16 @@ def bench_tiled_vs_legacy_on_board(board_path: Path, name: str) -> dict[str, Any
             if pad.shape == "circle":
                 router.add_circle(px, py, 0.5 * max(pad.size[0], pad.size[1]), lmask, nid)
             else:
-                bx0, by0, bx1, by1 = pad_polygon(fp, pad, 0.0).bounds
-                router.add_rect(bx0, by0, bx1, by1, lmask, nid)
+                ang_deg = (fp.rotation + pad.rotation) % 360.0
+                rem = ang_deg % 90.0
+                if min(rem, 90.0 - rem) > 1e-3 and hasattr(router, "add_oriented_rect"):
+                    router.add_oriented_rect(
+                        float(px), float(py), float(0.5 * pad.size[0]), float(0.5 * pad.size[1]),
+                        float(ang_deg), lmask, nid,
+                    )
+                else:
+                    bx0, by0, bx1, by1 = pad_polygon(fp, pad, 0.0).bounds
+                    router.add_rect(bx0, by0, bx1, by1, lmask, nid)
             if pad.drill and pad.drill[0] > 0:
                 router.add_drill_hole(px, py, 0.5 * max(pad.drill), nid)
 
@@ -207,7 +215,17 @@ def bench_live_kicad11_freerouting_roundtrip(board_path: Path) -> dict[str, Any]
             if side.is_file():
                 shutil.copy2(side, work_board.with_suffix(ext))
 
-        # 1. Strip routing via IPC write_board
+        # 0. Baseline isolated KiCad 10.99 DRC on original board for honest attribution
+        drc_env = backend.build_isolated_kicad_env(cli11.parent.parent, tmp / "drc_sandbox")
+        base_drc_json = tmp / "drc_baseline.json"
+        subprocess.run(
+            [str(cli11), "pcb", "drc", "--format", "json", "--output", str(base_drc_json), str(work_board)],
+            capture_output=True, text=True, timeout=60, env=drc_env, check=False,
+        )
+        base_drc = json.loads(base_drc_json.read_text(encoding="utf-8")) if base_drc_json.is_file() else {}
+        base_errors = [v for v in base_drc.get("violations", []) if v.get("severity") == "error"]
+
+        # 1. Strip routing via IPC write_board (now includes unlocked copper gr_poly parity!)
         t0 = time.perf_counter()
         ir_b = bk.read_board(work_board)
         stripped = tmp / "stripped.kicad_pcb"
@@ -218,18 +236,45 @@ def bench_live_kicad11_freerouting_roundtrip(board_path: Path) -> dict[str, Any]
                 shutil.copy2(side, stripped.with_suffix(ext))
         t_strip = time.perf_counter() - t0
 
-        # 2. Export DSN natively via RunBoardJobExportSpecctraDsn
+        # 2. Export DSN natively + apply production DSN conditioning (planes, hole clearances, VIPPO, via restrictions)
         t1 = time.perf_counter()
         dsn_path = tmp / "board.dsn"
         planes_json = tmp / "planes.json"
         planes_json.write_text("{}", encoding="utf-8")
         bk.export_dsn(stripped, planes_json, tmp / "prep.kicad_pcb", dsn_path, tmp / "prep.json")
+        ir_s = ir_b
+        dsn_text = dsn_path.read_text(encoding="utf-8")
+        nc = next((c for c in ir_s.netclasses if c.name == "Default"), ir_s.netclasses[0] if ir_s.netclasses else None)
+        eff_clr = max(float(getattr(nc, "clearance", 0.15) or 0.15), float(ir_s.rules.get("min_clearance") or 0.15))
+        eff_via_d = max(float(getattr(nc, "via_diameter", 0.50) or 0.50), float(ir_s.rules.get("min_via_diameter") or 0.45))
+        eff_via_dr = max(float(getattr(nc, "via_drill", 0.25) or 0.25), float(ir_s.rules.get("min_via_drill") or 0.20))
+        hole_clr_mm = float(ir_s.rules.get("hole_clearance") or 0.25)
+        hole_to_hole_mm = float(ir_s.rules.get("hole_to_hole") or 0.25)
+        edge_clr_mm = float(ir_s.rules.get("copper_edge_clearance") or 0.30)
+        dsn_text, _ = dsn.enforce_via_hole_clearances(
+            dsn_text,
+            hole_clearance_mm=hole_clr_mm,
+            hole_to_hole_mm=hole_to_hole_mm,
+            via_diameter_mm=eff_via_d,
+            via_drill_mm=eff_via_dr,
+            copper_clearance_mm=eff_clr,
+        )
+        dsn_text, _ = dsn.enable_vippo_attach(dsn_text, layer_count=len(ir_s.copper_layers), board=ir_s)
+        dsn_text, _ = dsn.restrict_structure_vias(dsn_text, layer_count=len(ir_s.copper_layers))
+        dsn_path.write_text(dsn_text, encoding="utf-8", newline="\n")
         t_dsn = time.perf_counter() - t1
 
-        # 3. Route with real Freerouting CLI (short 60s budget)
+        # 3. Route with real Freerouting CLI (production clearances, 60s budget)
         ses_path = tmp / "board.ses"
         log_path = tmp / "freerouting.log"
-        cfg = freerouting.RouterConfig(neck_width_um=150.0, max_passes=25, timeout_s=60)
+        min_tw_um = round(max(0.10, float(ir_s.rules.get("min_track_width") or 0.15)) * 1000.0, 3)
+        cfg = freerouting.RouterConfig(
+            neck_width_um=min_tw_um,
+            copper_to_edge_clearance_um=round(edge_clr_mm * 1000.0, 3),
+            hole_clearance_um=round(hole_clr_mm * 1000.0, 3),
+            max_passes=25,
+            timeout_s=60,
+        )
         fr_res = freerouting.route(dsn_path, ses_path, log_path, cfg)
 
         # 4. Import REAL Freerouting .ses via SWIG-free ses_ipc_import + RefillZones
@@ -239,9 +284,8 @@ def bench_live_kicad11_freerouting_roundtrip(board_path: Path) -> dict[str, Any]
         imp = json.loads(imp_raw)
         t_import = time.perf_counter() - t2
 
-        # 5. Run isolated KiCad 10.99 CLI DRC on routed board
+        # 5. Run isolated KiCad 10.99 CLI DRC on routed board + baseline attribution
         drc_json = tmp / "drc.json"
-        drc_env = backend.build_isolated_kicad_env(cli11.parent.parent, tmp / "drc_sandbox")
         subprocess.run(
             [str(cli11), "pcb", "drc", "--format", "json", "--output", str(drc_json), str(routed_pcb)],
             capture_output=True, text=True, timeout=60, env=drc_env, check=False,
@@ -249,10 +293,13 @@ def bench_live_kicad11_freerouting_roundtrip(board_path: Path) -> dict[str, Any]
         drc_data = json.loads(drc_json.read_text(encoding="utf-8")) if drc_json.is_file() else {}
         drc_errors = [v for v in drc_data.get("violations", []) if v.get("severity") == "error"]
         unconnected = drc_data.get("unconnected_items", [])
+        exclusions = drc.load_exclusions(work_board)
+        attr = drc.attribute(drc_data, base_drc, exclusions=exclusions)
 
         return {
             "board": board_path.name,
             "swig_used": False,
+            "production_dsn_conditioned": True,
             "strip_s": round(t_strip, 2),
             "dsn_export_s": round(t_dsn, 2),
             "dsn_bytes": dsn_path.stat().st_size if dsn_path.is_file() else 0,
@@ -263,7 +310,11 @@ def bench_live_kicad11_freerouting_roundtrip(board_path: Path) -> dict[str, Any]
             "created_tracks": imp.get("created_tracks", 0),
             "created_vias": imp.get("created_vias", 0),
             "via_specs_written": imp.get("via_specs_written", {}),
-            "drc_errors": len(drc_errors),
+            "drc_baseline_errors": len(base_errors),
+            "drc_raw_errors": len(drc_errors),
+            "drc_router_caused": len(attr.router),
+            "drc_new_non_routing": len(attr.new_other),
+            "drc_router_types": sorted({v.get("type", "") for v in attr.router}),
             "drc_error_types": sorted({v.get("type", "") for v in drc_errors}),
             "unconnected_items": len(unconnected),
         }

@@ -133,13 +133,14 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
                floorplan: bool = False, reserve: bool = False, rigid_blocks: bool = False,
                budget_divisor: int = 1, w_reg: float | None = None, w_cross_override: float | None = None,
                soft_overlap_phase: bool = True, precision_terms: bool = True,
+               sa_flags: dict | None = None,
                _allow_domain_split: bool = True) -> tuple:
     """S1 to S5 on the IR with one global stage; returns (placed board, stage report)."""
     t0 = time.monotonic()
     timings: dict[str, float] = {}
     pb = problem.build(
         board, side_policy=side_policy, intent=intent, floorplan=floorplan,
-        reserve=reserve, precision_terms=precision_terms,
+        reserve=reserve, precision_terms=precision_terms, sa_flags=sa_flags,
     )
     if _allow_domain_split:
         doms = domains.decompose_isolated_domains(board, set(pb.fixed))
@@ -158,7 +159,7 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
                     intent=sub_intent, floorplan=floorplan, reserve=reserve,
                     rigid_blocks=rigid_blocks, budget_divisor=max(1, budget_divisor),
                     w_reg=w_reg, w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase,
-                    precision_terms=precision_terms,
+                    precision_terms=precision_terms, sa_flags=sa_flags,
                     _allow_domain_split=False,
                 )
                 for ref in dom_movable:
@@ -683,7 +684,8 @@ def _resolve_silk_graphic_overlaps(placed, pb, solver_pb, core, retained, macros
 def _solve(board, *, side_policy: str, mode: str, seed: int, intent: dict | None, floorplan: bool,
            reserve: bool = False, rigid_blocks: bool = False, budget_divisor: int = 1,
            w_reg: float | None = None, w_cross_override: float | None = None,
-           soft_overlap_phase: bool = True, precision_terms: bool = True) -> tuple:
+           soft_overlap_phase: bool = True, precision_terms: bool = True,
+           sa_flags: dict | None = None) -> tuple:
     """S1 to S5.  ``best`` (default) runs both global stages and keeps the legal result of lower cost.
 
     DG-F1 evidence: the analytical start won on ecc83 and pic_programmer, the
@@ -695,13 +697,13 @@ def _solve(board, *, side_policy: str, mode: str, seed: int, intent: dict | None
                           floorplan=floorplan, reserve=reserve, rigid_blocks=rigid_blocks,
                           budget_divisor=budget_divisor, w_reg=w_reg,
                           w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase,
-                          precision_terms=precision_terms)
+                          precision_terms=precision_terms, sa_flags=sa_flags)
     t0 = time.monotonic()
     results = [(m, *_solve_one(board, side_policy=side_policy, mode=m, seed=seed, intent=intent,
                                floorplan=floorplan, reserve=reserve, rigid_blocks=rigid_blocks,
                                budget_divisor=budget_divisor, w_reg=w_reg,
                                w_cross_override=w_cross_override, soft_overlap_phase=soft_overlap_phase,
-                               precision_terms=precision_terms))
+                               precision_terms=precision_terms, sa_flags=sa_flags))
                for m in MODES]
 
     def rank(item):
@@ -745,7 +747,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
           intent: dict | None = None, floorplan: bool = False, parallel: bool = True,
           restarts: int | None = None, w_reg: float | None = None,
           w_cross_override: float | None = None, soft_overlap_phase: bool = True,
-          precision_terms: bool = True) -> tuple:
+          precision_terms: bool = True, sa_flags: dict | None = None) -> tuple:
     """Place the board, comparing independent floorplan candidates when requested."""
     t0 = time.monotonic()
     original = board
@@ -785,6 +787,8 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
         budget["soft_overlap_phase"] = False
     if not precision_terms:
         budget["precision_terms"] = False
+    if sa_flags is not None:
+        budget["sa_flags"] = dict(sa_flags)
 
     def blocked_exits(escape_audit):
         return {(r["ref"], r["pin"], r["net"]) for r in escape_audit.get("blocked", [])}
@@ -877,7 +881,10 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
             other_refinement = None
             if not (name == "rigid" and not other_info.get("rigid_macros")):
                 other, other_audit, other_refinement = refine_decap(other, other_info, other_audit)
-            guard = _compare_floorplans(other, other_info, baseline, baseline_info, intent, base_metrics=base_metrics)
+            guard = _compare_floorplans(
+                other, other_info, baseline, baseline_info, intent,
+                base_metrics=base_metrics, candidate_audit=other_audit, baseline_audit=audit,
+            )
             other_rank = _floorplan_rank(other_info, guard["candidate"], other_audit)
             comparisons[name] = {**guard, "clear_exits": other_audit["clear"],
                                  "strict_violations": other_info["strict_violations"],
@@ -900,6 +907,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
         placed, audit, congestion_refinement = _refine_congestion(
             placed, info, audit, intent=intent, variant=variant,
             reservations_used=reservations_used, seed=seed, measure=measure, t0=t0,
+            sa_flags=sa_flags,
         )
         if congestion_refinement and congestion_refinement["accepted_rounds"] > 0:
             info.setdefault("cost_final_stage", "before_congestion_refinement")
@@ -1004,7 +1012,8 @@ def _legality_key(info: dict) -> tuple:
 
 
 def _refine_congestion(placed, info: dict, audit: dict, *, intent: dict | None, variant: str,
-                       reservations_used: bool, seed: int, measure, t0: float) -> tuple:
+                       reservations_used: bool, seed: int, measure, t0: float,
+                       sa_flags: dict | None = None) -> tuple:
     """F5 guarded Cell Inflation loop (up to 3 rounds) driven by Rust PathFinder overflow or near-saturation."""
     cur_pf = congestion.estimate(placed)
     report: dict = {
@@ -1046,7 +1055,7 @@ def _refine_congestion(placed, info: dict, audit: dict, *, intent: dict | None, 
         inf_pb = problem.build(
             cur_placed, side_policy="expert", intent=intent,
             floorplan=(variant in ("blocks", "combined")), reserve=reservations_used,
-            inflations=infl, fixed_override=fixed_map,
+            inflations=infl, fixed_override=fixed_map, sa_flags=sa_flags,
         )
         inf_core = problem.rust_problem(inf_pb, w_cross=W_CROSS)
         start_poses = inf_pb.poses()
@@ -1206,10 +1215,12 @@ def _floorplan_metrics(board, intent: dict) -> dict:
     ]
     w_sum = sum(w for v, w in weighted_terms if v is not None)
     pro_est = round(sum(v * w for v, w in weighted_terms if v is not None) / w_sum, 2) if w_sum > 0 else 0.0
+    from ..eval import rf_and_escape
     from ..eval.senior_scorecard import audit_blocked_ic_fronts, audit_pad_polarity
 
     pol = audit_pad_polarity(board, intent)
     fr = audit_blocked_ic_fronts(board)
+    vg = rf_and_escape.audit_via_gap_exact(board, intent)
     return {
         "crossings": xings["count"],
         "decap_p90_mm": distance.get("p90_mm"),
@@ -1221,6 +1232,7 @@ def _floorplan_metrics(board, intent: dict) -> dict:
         "esd_max_mm": _esd_max_connector_mm(board, intent),
         "pad_polarity_backwards": pol["backwards_count"],
         "ic_fronts_blocked": fr["blocked_count"],
+        "via_gap_failed": vg["failed"],
     }
 
 
@@ -1230,24 +1242,45 @@ def _floorplan_rank(info: dict, metrics: dict, audit: dict) -> tuple:
     decap_bucket = round(max(0.0, (med or 0.0) - 3.5), 1)
     esd_pen = 1 if (metrics.get("esd_max_mm") or 0.0) > 10.0 else 0
     pro = float(metrics.get("placement_pro_score") or 0.0)
-    # Mild precision tie-adjustment so clear IC fronts & zero backwards polarity win near-tied Pro scores.
+    # Precision & escape adjustment so unobstructed fine-pitch exits, clear IC fronts,
+    # reachable GND via pockets, and zero backwards polarity win over minor cosmetic regularity gaps.
     pol_b = int(metrics.get("pad_polarity_backwards") or 0)
     fr_b = int(metrics.get("ic_fronts_blocked") or 0)
-    adj_pro = pro - min(4.0, 0.35 * pol_b) - min(6.0, 0.20 * fr_b)
-    # Primary ranker: legality -> ESD safety -> decap median gate -> precision-adjusted Pro Score -> escape clarity -> crossings.
+    vg_f = int(metrics.get("via_gap_failed") or 0)
+    tot_exits = int(audit.get("total") or 0)
+    clr_exits = int(audit.get("clear") or 0)
+    blk_exit_rate = max(0, tot_exits - clr_exits) / tot_exits if tot_exits > 0 else 0.0
+    adj_pro = (
+        pro
+        - min(4.0, 0.35 * pol_b)
+        - min(6.0, 0.20 * fr_b)
+        - min(5.0, 0.75 * vg_f)
+        - min(12.0, 12.0 * blk_exit_rate)
+    )
+    # Primary ranker: legality -> ESD safety -> decap median gate -> precision+escape-adjusted Pro Score -> clear exits -> crossings.
     return (
         *_legality_key(info),
         esd_pen,
         decap_bucket,
         -round(adj_pro, 2),
-        -audit["clear"],
+        -clr_exits,
         metrics["crossings"],
         tail if tail is not None else math.inf,
     )
 
 
-def _compare_floorplans(candidate, candidate_info, baseline, baseline_info, intent: dict, *, base_metrics=None) -> dict:
-    """Prefer the baseline when an equally legal trial worsens measured objectives without a Pro Score gain."""
+def _compare_floorplans(
+    candidate,
+    candidate_info,
+    baseline,
+    baseline_info,
+    intent: dict,
+    *,
+    base_metrics=None,
+    candidate_audit: dict | None = None,
+    baseline_audit: dict | None = None,
+) -> dict:
+    """Prefer the baseline when an equally legal trial worsens measured objectives without a Pro/Escape gain."""
     trial = _floorplan_metrics(candidate, intent)
     base = base_metrics if base_metrics is not None else _floorplan_metrics(baseline, intent)
     big_xing_win = (
@@ -1267,8 +1300,24 @@ def _compare_floorplans(candidate, candidate_info, baseline, baseline_info, inte
         and (trial.get("decap_median_mm") or 0.0) <= max((base.get("decap_median_mm") or 0.0) + 0.25, 2.2)
         and (trial.get("all_decap_p90_mm") or 0.0) <= max((base.get("all_decap_p90_mm") or 0.0) + 1.2, 3.6)
     )
-    p90_tol = 1.2 if pro_win else (0.15 if big_xing_win else 0.0)
-    xing_tol = max(3, int(base["crossings"] * 0.25)) if big_decap_win and base.get("crossings") else (2 if pro_win else 0)
+    base_clr = int((baseline_audit or {}).get("clear") or 0)
+    cand_clr = int((candidate_audit or {}).get("clear") or 0)
+    tot_ex = int((candidate_audit or {}).get("total") or (baseline_audit or {}).get("total") or 0)
+    base_fr = int(base.get("ic_fronts_blocked") or 0)
+    cand_fr = int(trial.get("ic_fronts_blocked") or 0)
+    exit_jump = tot_ex > 0 and (cand_clr - base_clr) >= max(4, int(0.25 * tot_ex))
+    front_cut = base_fr >= 4 and (base_fr - cand_fr) >= max(4, int(0.50 * base_fr))
+    big_escape_win = (
+        (exit_jump or front_cut)
+        and (trial.get("decap_median_mm") or 0.0) <= max((base.get("decap_median_mm") or 0.0) + 0.35, 2.5)
+        and (trial.get("all_decap_p90_mm") or 0.0) <= max((base.get("all_decap_p90_mm") or 0.0) + 1.2, 3.6)
+    )
+    p90_tol = 1.2 if (pro_win or big_escape_win) else (0.15 if big_xing_win else 0.0)
+    xing_tol = (
+        max(3, int(base["crossings"] * 0.25))
+        if big_decap_win and base.get("crossings")
+        else (max(2, int((base.get("crossings") or 0) * 0.15)) if big_escape_win else (2 if pro_win else 0))
+    )
     regressions = []
     for key in ("crossings", "decap_p90_mm", "all_decap_p90_mm"):
         bval = base.get(key)
@@ -1593,7 +1642,14 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
         if routed_silk:
             info["silkscreen"] = routed_silk
     fixed = set(info["fixed"])
-    evaluation = evaluate(placed, routed["metrics"] if routed else None, fixed, intent, copper_board=routed_board)
+    evaluation = evaluate(
+        placed,
+        routed["metrics"] if routed else None,
+        fixed,
+        intent,
+        copper_board=routed_board,
+        route_drc=(routed.get("stages", {}).get("drc") if routed else None),
+    )
     reference_for_score = reference
     if cold is not None or cluster_refs is not None:
         reference_for_score = board.copy()
@@ -1671,7 +1727,11 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
         stages={"place": info, "s6a": s6a_summary,
                 "s6b": ({k: v for k, v in s6b_state.items() if k != "authorized_zones"} or None),
                 "route_check": {"run_report": str(route_root / "route" / "run_report.json")} if routed else None},
-        metrics={**evaluation["metrics"], "pro_score": evaluation["pro_score"], "fanout_escape": info["floorplan"]["escape"],
+        metrics={**evaluation["metrics"], "pro_score": evaluation["pro_score"],
+                 "pro_score_v2": evaluation["pro_score_v2"],
+                 "routed_quality_v2": evaluation["routed_quality_v2"],
+                 "acceptance_gates": evaluation["acceptance_gates"],
+                 "fanout_escape": info["floorplan"]["escape"],
                  "route": routed["metrics"] if routed else None},
         gates=gates,
         failures=(routed["failures"] if routed else []) + [

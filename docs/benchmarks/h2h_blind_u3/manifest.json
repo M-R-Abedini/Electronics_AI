@@ -1,0 +1,40 @@
+{
+  "split": "h2h_blind_u3",
+  "sealed": true,
+  "policy": "Run ONLY at the end of Wave 1 and end of Wave 2; never inspect placements or tune hyperparameters on U3.",
+  "boards": [
+    {
+      "board_id": "granit_audio",
+      "domain": "4L_dense_mixed_signal_audio_mcu_converter_dual_crystal",
+      "layers": 4,
+      "has_switching_converter": true,
+      "files": {
+        "pcb": "D:\\project\\example\\granit\\granit.kicad_pcb"
+      },
+      "pcb_sha256": "d85bfbee87237865b96a728fedf73ea3cca69af01950e3881e23bd27d52f196a",
+      "ok": true
+    },
+    {
+      "board_id": "olimex_esp32_poe_m2",
+      "domain": "4L_dense_ethernet_poe_dual_converter_rf_mcu",
+      "layers": 4,
+      "has_switching_converter": true,
+      "files": {
+        "pcb": "D:\\project\\example\\ESP32-POE-master\\ESP32-POE-master\\HARDWARE\\ESP32-PoE-hardware-revision-M2\\ESP32-PoE_Rev_M2.kicad_pcb"
+      },
+      "pcb_sha256": "7c9f634768ff4e8aee67b8f2f83d0495ab00e2f50209c5dd133a9f39e8bce9fa",
+      "ok": true
+    },
+    {
+      "board_id": "libresolar_mppt_2420_lc",
+      "domain": "2L_high_power_20A_mppt_switching_buck_converter",
+      "layers": 2,
+      "has_switching_converter": true,
+      "files": {
+        "pcb": "D:\\project\\example\\mppt-2420-lc\\MPPT_charger_20A.kicad_pcb"
+      },
+      "pcb_sha256": "0ce214ea33c56f232627222a363d2202e894525c8faf276071362cbc3c206866",
+      "ok": true
+    }
+  ]
+}

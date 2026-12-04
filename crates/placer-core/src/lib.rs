@@ -81,7 +81,7 @@ struct PlacementProblem {
 #[pymethods]
 impl PlacementProblem {
     #[new]
-    #[pyo3(signature = (parts, pins, nets, outers, holes, gap, w_hpwl, w_cross, affinities=None, sub_rects=None, cavity_eligible=None, clusters=None, repulsions=None, outline_locals=None, both_sides=None, side_obstacles=None, obstacle_locals=None, opp_locals=None, reg_groups=None, w_reg=0.0, reg_axis_exempt=None, polarity_terms=None, chain_terms=None, matched_pairs=None, front_zones=None, front_blockers=None, via_gap_terms=None, part_heights=None, height_zones=None, domain_terms=None))]
+    #[pyo3(signature = (parts, pins, nets, outers, holes, gap, w_hpwl, w_cross, affinities=None, sub_rects=None, cavity_eligible=None, clusters=None, repulsions=None, outline_locals=None, both_sides=None, side_obstacles=None, obstacle_locals=None, opp_locals=None, reg_groups=None, w_reg=0.0, reg_axis_exempt=None, polarity_terms=None, chain_terms=None, matched_pairs=None, front_zones=None, front_blockers=None, via_gap_terms=None, part_heights=None, height_zones=None, domain_terms=None, front_ic_mutual_scale=1.0, via_gap_3site=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         parts: Vec<PartRow>,
@@ -114,6 +114,8 @@ impl PlacementProblem {
         part_heights: Option<Vec<f64>>,
         height_zones: Option<Vec<HeightZoneRow>>,
         domain_terms: Option<Vec<DomainRow>>,
+        front_ic_mutual_scale: f64,
+        via_gap_3site: bool,
     ) -> PyResult<Self> {
         let n = parts.len();
         if let Some(bad) = pins.iter().find(|p| p.0 >= n) {
@@ -307,8 +309,14 @@ impl PlacementProblem {
                     .collect(),
                 blockers,
             );
+            if (front_ic_mutual_scale - 1.0).abs() > 1e-12 {
+                inner.set_front_ic_mutual_scale(front_ic_mutual_scale);
+            }
         }
         if let Some(vgs) = via_gap_terms {
+            if via_gap_3site {
+                inner.set_via_gap_3site(true);
+            }
             inner.set_via_gap_terms(vgs);
         }
         if let Some(hzs) = height_zones {
@@ -543,6 +551,21 @@ impl TiledGridRouter {
 
     fn add_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, layer_mask: u32, net_id: i32) {
         self.field.add_rect(x0, y0, x1, y1, layer_mask, net_id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_oriented_rect(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        hx: f32,
+        hy: f32,
+        angle_deg: f32,
+        layer_mask: u32,
+        net_id: i32,
+    ) {
+        self.field
+            .add_oriented_rect(cx, cy, hx, hy, angle_deg, layer_mask, net_id);
     }
 
     #[allow(clippy::too_many_arguments)]
