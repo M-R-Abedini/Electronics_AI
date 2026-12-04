@@ -246,11 +246,19 @@ def _build_tiled_router(
                 if pad.shape.lower() == "circle":
                     router.add_circle(float(px), float(py), float(0.5 * max(pad.size)), mask, nid)
                 else:
-                    ang = math.radians((fp.rotation + pad.rotation) % 360.0)
-                    ca, sa = abs(math.cos(ang)), abs(math.sin(ang))
-                    hx = 0.5 * (pad.size[0] * ca + pad.size[1] * sa)
-                    hy = 0.5 * (pad.size[0] * sa + pad.size[1] * ca)
-                    router.add_rect(float(px - hx), float(py - hy), float(px + hx), float(py + hy), mask, nid)
+                    ang_deg = (fp.rotation + pad.rotation) % 360.0
+                    rem = ang_deg % 90.0
+                    if min(rem, 90.0 - rem) > 1e-3 and hasattr(router, "add_oriented_rect"):
+                        router.add_oriented_rect(
+                            float(px), float(py), float(0.5 * pad.size[0]), float(0.5 * pad.size[1]),
+                            float(ang_deg), mask, nid,
+                        )
+                    else:
+                        ang = math.radians(ang_deg)
+                        ca, sa = abs(math.cos(ang)), abs(math.sin(ang))
+                        hx = 0.5 * (pad.size[0] * ca + pad.size[1] * sa)
+                        hy = 0.5 * (pad.size[0] * sa + pad.size[1] * ca)
+                        router.add_rect(float(px - hx), float(py - hy), float(px + hx), float(py + hy), mask, nid)
             drill_d = _pad_drill_max(pad.drill)
             if drill_d > 0.0:
                 router.add_drill_hole(float(px), float(py), float(0.5 * drill_d), nid)

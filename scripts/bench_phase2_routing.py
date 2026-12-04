@@ -135,8 +135,16 @@ def bench_tiled_vs_legacy_on_board(board_path: Path, name: str) -> dict[str, Any
             if pad.shape == "circle":
                 router.add_circle(px, py, 0.5 * max(pad.size[0], pad.size[1]), lmask, nid)
             else:
-                bx0, by0, bx1, by1 = pad_polygon(fp, pad, 0.0).bounds
-                router.add_rect(bx0, by0, bx1, by1, lmask, nid)
+                ang_deg = (fp.rotation + pad.rotation) % 360.0
+                rem = ang_deg % 90.0
+                if min(rem, 90.0 - rem) > 1e-3 and hasattr(router, "add_oriented_rect"):
+                    router.add_oriented_rect(
+                        float(px), float(py), float(0.5 * pad.size[0]), float(0.5 * pad.size[1]),
+                        float(ang_deg), lmask, nid,
+                    )
+                else:
+                    bx0, by0, bx1, by1 = pad_polygon(fp, pad, 0.0).bounds
+                    router.add_rect(bx0, by0, bx1, by1, lmask, nid)
             if pad.drill and pad.drill[0] > 0:
                 router.add_drill_hole(px, py, 0.5 * max(pad.drill), nid)
 
@@ -234,7 +242,7 @@ def bench_live_kicad11_freerouting_roundtrip(board_path: Path) -> dict[str, Any]
         planes_json = tmp / "planes.json"
         planes_json.write_text("{}", encoding="utf-8")
         bk.export_dsn(stripped, planes_json, tmp / "prep.kicad_pcb", dsn_path, tmp / "prep.json")
-        ir_s = kicad.read_board(stripped)
+        ir_s = ir_b
         dsn_text = dsn_path.read_text(encoding="utf-8")
         nc = next((c for c in ir_s.netclasses if c.name == "Default"), ir_s.netclasses[0] if ir_s.netclasses else None)
         eff_clr = max(float(getattr(nc, "clearance", 0.15) or 0.15), float(ir_s.rules.get("min_clearance") or 0.15))
@@ -304,9 +312,9 @@ def bench_live_kicad11_freerouting_roundtrip(board_path: Path) -> dict[str, Any]
             "via_specs_written": imp.get("via_specs_written", {}),
             "drc_baseline_errors": len(base_errors),
             "drc_raw_errors": len(drc_errors),
-            "drc_router_caused": len(attr.router_caused),
+            "drc_router_caused": len(attr.router),
             "drc_new_non_routing": len(attr.new_other),
-            "drc_router_types": sorted({v.get("type", "") for v in attr.router_caused}),
+            "drc_router_types": sorted({v.get("type", "") for v in attr.router}),
             "drc_error_types": sorted({v.get("type", "") for v in drc_errors}),
             "unconnected_items": len(unconnected),
         }

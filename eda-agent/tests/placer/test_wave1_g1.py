@@ -21,11 +21,18 @@ def test_kicad11_ipc_strip_routing_strips_unlocked_copper_gr_poly(tmp_path: Path
         ')\n',
         encoding="utf-8",
     )
-    stripped = kicad_io._strip_unlocked_copper_graphics(sample_pcb)
+    stripped = kicad11_ipc._strip_unlocked_copper_graphics(sample_pcb)
     assert stripped == 1
     out_txt = sample_pcb.read_text(encoding="utf-8")
     assert '"u1"' not in out_txt
     assert '"u2"' in out_txt
     assert '"u3"' in out_txt
-    src = Path(kicad11_ipc.__file__).read_text(encoding="utf-8")
-    assert "_strip_unlocked_copper_graphics" in src
+    # Also verify kicad.py parity on a fresh copy
+    sample_pcb2 = tmp_path / "sample2.kicad_pcb"
+    sample_pcb2.write_text(
+        '(kicad_pcb (version 20241229)\n'
+        '  (gr_poly (pts (xy 10 10) (xy 12 10) (xy 12 12) (xy 10 12)) (layer "F.Cu") (net "+5V") (uuid "u1"))\n'
+        ')\n',
+        encoding="utf-8",
+    )
+    assert kicad_io._strip_unlocked_copper_graphics(sample_pcb2) == 1

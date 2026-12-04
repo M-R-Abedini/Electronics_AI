@@ -554,6 +554,21 @@ impl TiledGridRouter {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn add_oriented_rect(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        hx: f32,
+        hy: f32,
+        angle_deg: f32,
+        layer_mask: u32,
+        net_id: i32,
+    ) {
+        self.field
+            .add_oriented_rect(cx, cy, hx, hy, angle_deg, layer_mask, net_id);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn add_segment(
         &mut self,
         x0: f32,

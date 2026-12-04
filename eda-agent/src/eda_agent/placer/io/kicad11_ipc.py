@@ -26,6 +26,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,83 @@ from pathlib import Path
 from typing import Any, Self
 
 NM_PER_MM = 1_000_000.0
+_TOP_COPPER_GR_KINDS = frozenset({"gr_poly", "gr_rect", "gr_circle", "gr_line", "gr_arc"})
+_LAYER_RE = re.compile(r'\(layer\s+"([^"]+)"\)')
+_NET_REF_RE = re.compile(r'\(net\s+(?:([1-9]\d*)|"([^"]+)")\)')
+_LOCKED_RE = re.compile(r"\(locked(?:\s+yes)?\)")
+
+
+def _strip_unlocked_copper_graphics(pcb_path: Path) -> int:
+    """Pure-stdlib strip of unlocked net-attached board-level copper graphics (standalone worker safe)."""
+    text = pcb_path.read_text(encoding="utf-8", errors="replace")
+    n = len(text)
+    i = 0
+    depth = 0
+    in_str = False
+    remove_spans: list[tuple[int, int]] = []
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            if depth == 2:
+                j = i + 1
+                while j < n and text[j].isspace():
+                    j += 1
+                k = j
+                while k < n and not text[k].isspace() and text[k] not in "()":
+                    k += 1
+                if text[j:k] in _TOP_COPPER_GR_KINDS:
+                    start = i
+                    sub_depth = 1
+                    p = k
+                    sub_str = False
+                    while p < n and sub_depth > 0:
+                        c2 = text[p]
+                        if sub_str:
+                            if c2 == "\\" and p + 1 < n:
+                                p += 2
+                                continue
+                            if c2 == '"':
+                                sub_str = False
+                        elif c2 == '"':
+                            sub_str = True
+                        elif c2 == "(":
+                            sub_depth += 1
+                        elif c2 == ")":
+                            sub_depth -= 1
+                        p += 1
+                    blk = text[start:p]
+                    lm = _LAYER_RE.search(blk)
+                    if lm and lm.group(1).endswith(".Cu") and not _LOCKED_RE.search(blk) and _NET_REF_RE.search(blk):
+                        remove_spans.append((start, p))
+                    depth -= 1
+                    i = p
+                    continue
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        i += 1
+    if not remove_spans:
+        return 0
+    parts: list[str] = []
+    cursor = 0
+    for s, e in remove_spans:
+        parts.append(text[cursor:s])
+        cursor = e
+    parts.append(text[cursor:])
+    pcb_path.write_text("".join(parts), encoding="utf-8")
+    return len(remove_spans)
 
 
 def _has_ipc_deps() -> bool:
@@ -712,9 +790,7 @@ class KiCad11Session:
         save_res = self.save_board(out_board)
         stripped_gr = 0
         if strip_routing and out_board.is_file():
-            from . import kicad as kicad_io
-
-            stripped_gr = kicad_io._strip_unlocked_copper_graphics(out_board)
+            stripped_gr = _strip_unlocked_copper_graphics(out_board)
         return {
             "updated_footprints": len(updated_fps),
             "stripped_routing_items": len(strip_ids),
