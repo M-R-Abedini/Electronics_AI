@@ -728,29 +728,12 @@ def _solve(board, *, side_policy: str, mode: str, seed: int, intent: dict | None
                                precision_terms=precision_terms, sa_flags=sa_flags, room_plan=room_plan))
                for m in MODES]
 
-    metrics_by_mode = {m: _floorplan_metrics(cb, intent) for m, cb, _i in results} if intent else {}
-    ref_m = metrics_by_mode.get(MODES[0])
-
     def rank(item):
-        m_name, _cand_board, info = item
+        _m, cand_board, info = item
         if intent:
-            fm = metrics_by_mode[m_name]
-            # Use PathFinder congestion + HPWL + Pro Score so mode="best" never discards a clean
-            # low-congestion analytical solution in favor of a congested sa_only run.
-            pf_ov = float(fm.get("pf_overflow") or 0.0)
-            pf_rc = float(fm.get("pf_rcost") or 0.0)
-            hp_mm = float(fm.get("hpwl_mm") or 0.0)
-            rel_bonus = 0.0
-            if ref_m is not None:
-                ref_rc = float(ref_m.get("pf_rcost") or 0.0)
-                ref_hp = float(ref_m.get("hpwl_mm") or 0.0)
-                if ref_rc > 10.0 and pf_rc > 0.0:
-                    rel_bonus += max(-12.0, min(14.0, 45.0 * (ref_rc - pf_rc) / ref_rc))
-                if ref_hp > 30.0 and hp_mm > 0.0:
-                    rel_bonus += max(-8.0, min(10.0, 35.0 * (ref_hp - hp_mm) / ref_hp))
-            score = float(fm["placement_pro_score"]) + rel_bonus - min(10.0, 3.0 * pf_ov)
+            fm = _floorplan_metrics(cand_board, intent)
             return (*_legality_key(info), bool(rigid_blocks and not info.get("rigid_macros")),
-                    -round(score, 2), info["cost_final"]["total"])
+                    -round(fm["placement_pro_score"], 2), info["cost_final"]["total"])
         return (*_legality_key(info), bool(rigid_blocks and not info.get("rigid_macros")), info["cost_final"]["total"])
 
     mode, placed, info = min(results, key=rank)
