@@ -120,6 +120,30 @@ def _suggest_action(finding: dict) -> dict | None:
     refs = list(finding.get("refs") or [])
     if not refs:
         refs = [p["ref"] for p in pts if p.get("ref")]
+    if kind == "pad_polarity_backwards":
+        ref = finding.get("ref") or (refs[0] if refs else None)
+        rec_rot = finding.get("recommended_rotation_deg")
+        if ref and rec_rot in (0, 90, 180, 270):
+            return {
+                "tool": "placer__refine",
+                "change": {"ref": ref, "rotation_deg": int(rec_rot), "confidence": 0.90},
+            }
+    if kind == "via_gap_failed":
+        ref = finding.get("ref") or (refs[0] if refs else None)
+        blocked_by = [b for b in (finding.get("blocked_by") or []) if isinstance(b, str) and b != ref]
+        if ref and blocked_by:
+            return {
+                "tool": "placer__refine",
+                "change": {"ref": ref, "away_from_ref": blocked_by[0], "step_mm": 0.6, "confidence": 0.80},
+            }
+    if kind == "ic_front_blocked":
+        ic_ref = finding.get("ic") or (refs[0] if refs else None)
+        blockers = [b for b in (finding.get("blockers") or []) if isinstance(b, str) and b != ic_ref]
+        if ic_ref and blockers:
+            return {
+                "tool": "placer__refine",
+                "change": {"ref": blockers[0], "away_from_ref": ic_ref, "step_mm": 0.9, "confidence": 0.78},
+            }
     if kind in ("decap_distance", "lint_decap_loop") and len(refs) >= 2:
         return {
             "tool": "placer__refine",
@@ -144,6 +168,71 @@ def _suggest_action(finding: dict) -> dict | None:
         if uniq:
             return {"tool": "placer__place_cluster", "refs": uniq, "preserve_routing": "outside_cluster"}
     return None
+
+
+def build_critique_pipeline(findings: list[dict], footprints: dict | None = None) -> dict:
+    """Build an ordered, conflict-free 3-stage symbolic refinement pipeline (Law P1: zero raw coordinates).
+
+    Stages execute in strict precedence order so earlier zero-displacement rotations never conflict
+    with later nudges targeting the same footprint:
+      1. ``zero_displacement``: 180 deg in-place rotation for ``pad_polarity_backwards``
+      2. ``micro_nudge``: 0.6 mm ``away_from_ref`` for ``via_gap_failed`` (unclaimed refs only)
+      3. ``corridor_clear``: 0.9 mm ``away_from_ref`` for ``ic_front_blocked`` (unclaimed refs only)
+    """
+    stage_specs = (
+        (1, "zero_displacement", "pad_polarity_backwards"),
+        (2, "micro_nudge", "via_gap_failed"),
+        (3, "corridor_clear", "ic_front_blocked"),
+    )
+    claimed_owner: dict[str, str] = {}
+    stages_out: list[dict] = []
+    ordered_actions: list[dict] = []
+    deferred_conflicts: list[dict] = []
+
+    for stage_num, stage_name, target_kind in stage_specs:
+        actions: list[dict] = []
+        for row in findings:
+            if row.get("kind") != target_kind:
+                continue
+            cand_row = row
+            if target_kind == "pad_polarity_backwards" and row.get("recommended_rotation_deg") is None and footprints:
+                fp = footprints.get(row.get("ref") or "")
+                if fp is not None:
+                    cand_row = {**row, "recommended_rotation_deg": int((round(fp.rotation / 90.0) * 90 + 180) % 360)}
+            act = _suggest_action(cand_row)
+            if act is None:
+                continue
+            change = act.get("change") or {}
+            ref = change.get("ref")
+            if not ref:
+                continue
+            if ref in claimed_owner:
+                deferred_conflicts.append({
+                    "ref": ref,
+                    "kind": target_kind,
+                    "stage": stage_num,
+                    "stage_name": stage_name,
+                    "owner_stage": claimed_owner[ref],
+                    "reason": "deferred_to_earlier_stage",
+                })
+                continue
+            claimed_owner[ref] = stage_name
+            item = {"stage": stage_num, "stage_name": stage_name, "kind": target_kind, **act}
+            actions.append(item)
+            ordered_actions.append(item)
+        stages_out.append({
+            "stage": stage_num,
+            "name": stage_name,
+            "kind": target_kind,
+            "actions": actions,
+        })
+
+    return {
+        "stages": stages_out,
+        "ordered_actions": ordered_actions,
+        "deferred_conflicts": deferred_conflicts,
+        "total_actions": len(ordered_actions),
+    }
 
 
 def diagnose(
@@ -178,6 +267,7 @@ def diagnose(
             finding.update(limit_mm=distances[0], measured_mm=distances[1])
         findings.append(finding)
 
+    intent: dict = {}
     blocked = report.get("metrics", {}).get("fanout_escape", {}).get("blocked", [])
     if report.get("kind") in {"place_board", "place_cluster", "place_refinement"}:
         saved = report.get("inputs", {}).get("intent") or {}
@@ -341,12 +431,84 @@ def diagnose(
             "source": source,
         })
 
+    # Surface senior-engineer precision findings (pad polarity, GND via gap, blocked IC fronts)
+    # for the conflict-free 3-stage critique_pipeline.
+    from .eval import rf_and_escape as rf_esc_mod
+    from .eval import senior_scorecard as sc_mod
+    from .intent import infer as infer_mod
+
+    precision_intent = intent if intent else infer_mod.draft(board)
+    pol_audit = sc_mod.audit_pad_polarity(board, precision_intent)
+    for prow in pol_audit.get("backwards") or []:
+        fp = footprints.get(prow["ref"])
+        if fp is None:
+            continue
+        rec_rot = int((round(fp.rotation / 90.0) * 90 + 180) % 360)
+        findings.append({
+            "kind": "pad_polarity_backwards",
+            "severity": "warning",
+            "ref": fp.ref,
+            "refs": [fp.ref, prow["target_ic"]],
+            "target_ic": prow["target_ic"],
+            "net": prow["net"],
+            "current_rotation_deg": int(round(fp.rotation) % 360),
+            "recommended_rotation_deg": rec_rot,
+            "sig_dist_mm": prow["sig_dist_mm"],
+            "gnd_dist_mm": prow["gnd_dist_mm"],
+            "penalty_mm": prow["penalty_mm"],
+            "description": f"{fp.ref} GND pad faces {prow['target_ic']} closer than signal pad ({prow['net']}); rotate 180 deg",
+            "points": [{"x_mm": fp.x, "y_mm": fp.y, "layer": f"{fp.side}.Cu", "ref": fp.ref, "pad": None, "net": prow["net"]}],
+            "source": source,
+        })
+    vg_audit = rf_esc_mod.audit_via_gap_exact(board, precision_intent)
+    for vrow in vg_audit.get("failures") or []:
+        fp = footprints.get(vrow["ref"])
+        pos = vrow.get("pos_mm") or ([fp.x, fp.y] if fp is not None else None)
+        pts = ([{"x_mm": float(pos[0]), "y_mm": float(pos[1]), "layer": f"{fp.side}.Cu" if fp else "F.Cu",
+                 "ref": vrow["ref"], "pad": None, "net": vrow.get("net")}] if pos else [])
+        findings.append({
+            "kind": "via_gap_failed",
+            "severity": "warning",
+            "ref": vrow["ref"],
+            "refs": [vrow["ref"], *(vrow.get("blocked_by") or [])],
+            "net": vrow.get("net"),
+            "sig_net": vrow.get("sig_net"),
+            "blocked_by": list(vrow.get("blocked_by") or []),
+            "via_radius_mm": vrow.get("via_radius_mm"),
+            "limit_mm": vrow.get("limit_mm"),
+            "description": f"{vrow['ref']} GND pad has no legal via site within {vrow.get('limit_mm')} mm",
+            "points": pts,
+            "source": source,
+        })
+    fr_audit = sc_mod.audit_blocked_ic_fronts(board)
+    for frow in fr_audit.get("blocked") or []:
+        ic_fp = footprints.get(frow["ic"])
+        pts = []
+        if ic_fp is not None:
+            pad = next((p for p in ic_fp.pads if p.number == frow["pin"]), None)
+            px, py = ic_fp.pad_world(pad) if pad is not None else (ic_fp.x, ic_fp.y)
+            pts.append({"x_mm": px, "y_mm": py, "layer": f"{ic_fp.side}.Cu",
+                        "ref": ic_fp.ref, "pad": frow["pin"], "net": frow.get("net")})
+        findings.append({
+            "kind": "ic_front_blocked",
+            "severity": "warning",
+            "ic": frow["ic"],
+            "pin": frow["pin"],
+            "net": frow.get("net"),
+            "blockers": list(frow.get("blockers") or []),
+            "refs": [frow["ic"], *(frow.get("blockers") or [])],
+            "description": f"{frow['ic']} pin {frow['pin']} ({frow.get('net')}) 0/+45/-45 deg fanout fronts blocked by {', '.join(frow.get('blockers') or [])}",
+            "points": pts,
+            "source": source,
+        })
+
     counts = Counter(row["kind"] for row in findings)
     open_link_deltas = [{"net": row["net"], "before": row["baseline_count"], "after": row["measured_count"]}
                         for row in findings if row["kind"] == "unconnected_items" and "baseline_count" in row]
     # Show each observed type before using the remaining slots on repeated findings.
     priority = {"shorting_items": 0, "clearance": 1, "copper_edge_clearance": 1, "solder_mask_bridge": 2,
-                "pad_exit_blocked": 2, "unconnected_items": 3, "unrouted": 3, "isolated_copper": 4}
+                "pad_exit_blocked": 2, "unconnected_items": 3, "unrouted": 3, "isolated_copper": 4,
+                "pad_polarity_backwards": 4, "via_gap_failed": 5, "ic_front_blocked": 5}
     silk_kinds = {
         "silk_text_height", "silk_stroke_width", "silk_stroke_ratio_too_thin", "silk_stroke_ratio_too_thick",
         "silk_pad_clearance", "silk_under_component_body", "silk_text_overlap", "silk_text_outside_board",
@@ -395,6 +557,7 @@ def diagnose(
         kicad_version = route_report.get("tools", {}).get("kicad", {}).get("version", "")
         if unlocalized and localized == _KICAD_OPEN_LINK_LIMIT and kicad_version.startswith("10."):
             locations_status = "kicad_drc_limit"
+    critique_pipeline = build_critique_pipeline(ordered_findings, footprints)
     value = {"run": source, "board": str(board_path), "finding_counts": dict(counts),
              "quality": {stage: {key: review[key] for key in ("status", "artifact", "findings_path", "views")
                                  if key in review} for stage, review in checks.items()},
@@ -404,6 +567,7 @@ def diagnose(
              "offset": page_offset,
              "reported_findings": len(page),
              "suggested_actions": suggested_actions,
+             "critique_pipeline": critique_pipeline,
              "utilization": metrics.board_utilization(board),
              "silkscreen": silk_audit,
              "route": {"status": ("settled" if settled else "inconclusive") if stop else "not_run",
