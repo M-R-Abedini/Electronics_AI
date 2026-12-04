@@ -1642,7 +1642,14 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
         if routed_silk:
             info["silkscreen"] = routed_silk
     fixed = set(info["fixed"])
-    evaluation = evaluate(placed, routed["metrics"] if routed else None, fixed, intent, copper_board=routed_board)
+    evaluation = evaluate(
+        placed,
+        routed["metrics"] if routed else None,
+        fixed,
+        intent,
+        copper_board=routed_board,
+        route_drc=(routed.get("stages", {}).get("drc") if routed else None),
+    )
     reference_for_score = reference
     if cold is not None or cluster_refs is not None:
         reference_for_score = board.copy()
@@ -1720,7 +1727,11 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
         stages={"place": info, "s6a": s6a_summary,
                 "s6b": ({k: v for k, v in s6b_state.items() if k != "authorized_zones"} or None),
                 "route_check": {"run_report": str(route_root / "route" / "run_report.json")} if routed else None},
-        metrics={**evaluation["metrics"], "pro_score": evaluation["pro_score"], "fanout_escape": info["floorplan"]["escape"],
+        metrics={**evaluation["metrics"], "pro_score": evaluation["pro_score"],
+                 "pro_score_v2": evaluation["pro_score_v2"],
+                 "routed_quality_v2": evaluation["routed_quality_v2"],
+                 "acceptance_gates": evaluation["acceptance_gates"],
+                 "fanout_escape": info["floorplan"]["escape"],
                  "route": routed["metrics"] if routed else None},
         gates=gates,
         failures=(routed["failures"] if routed else []) + [

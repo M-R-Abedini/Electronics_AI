@@ -296,6 +296,7 @@ def evaluate_senior_scorecard(
     if intent is None:
         intent = infer.draft(board)
     route_metrics = (route_report or {}).get("metrics") if route_report else None
+    route_drc = ((route_report or {}).get("stages") or {}).get("drc") if route_report else None
     ev = score.evaluate(board, route=None, fixed=fixed, intent=intent, copper_board=copper_board)
     polarity = audit_pad_polarity(board, intent)
     via_gaps = audit_gnd_via_gaps(board)
@@ -311,6 +312,21 @@ def evaluate_senior_scorecard(
         score.pro_score_v2(score.components_v2(board, intent, m, route_metrics))
         if route_metrics else None
     )
+    rq2_detail = (
+        score.routed_quality_v2(pro_v2_placement.get("components") or {}, route_metrics, route_drc=route_drc)
+        if route_metrics else None
+    )
+    gates_detail = score.acceptance_gates(
+        board,
+        ev["legality"],
+        lint_rep,
+        route_metrics,
+        route_drc=route_drc,
+        pol=polarity,
+        vg={"checked": via_gaps["checked"], "pass_rate": (via_gaps["checked"] - via_gaps["failed_count"]) / via_gaps["checked"]}
+        if via_gaps.get("checked") else None,
+        fr=fronts,
+    )
     leg_violations = int(ev["legality"].get("violations", 0))
     hpwl_dict = m.get("hpwl") or {}
 
@@ -325,6 +341,7 @@ def evaluate_senior_scorecard(
         "pro_score_v1_routed": pro_routed.get("score") if pro_routed else None,
         "pro_score_v2": pro_v2_placement.get("score"),
         "pro_score_v2_routed": pro_v2_routed.get("score") if pro_v2_routed else None,
+        "routed_quality_v2": rq2_detail.get("score") if rq2_detail else None,
         "pro_score_v2_components": pro_v2_placement.get("components"),
         "hpwl_mm": round(float(hpwl_dict.get("signal_mm", hpwl_dict.get("all_mm", 0.0))), 2),
         "hpwl_all_mm": round(float(hpwl_dict.get("all_mm", 0.0)), 2),
@@ -364,6 +381,8 @@ def evaluate_senior_scorecard(
             "pad_polarity": polarity,
             "via_gaps": via_gaps,
             "ic_fronts": fronts,
+            "routed_quality_v2": rq2_detail,
+            "acceptance_gates": gates_detail,
             "lint": {
                 "score": lint_rep.get("score"),
                 "raw_score": lint_rep.get("raw_score"),
