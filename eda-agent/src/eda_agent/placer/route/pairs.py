@@ -790,6 +790,34 @@ def _pad_exit_dogleg(a: tuple[float, float], b: tuple[float, float]) -> list[tup
     return [a, knee, b]
 
 
+def _drop_backtracks(points: list) -> list:
+    """Remove points where a polyline doubles back on itself along one line.
+
+    A breakout ends on a grid cell and then a short lead goes to the exact leg end; when the cell lies
+    past that end the copper runs out and back over the same line. The overshoot is pure grid rounding,
+    adds no connection, and on fine-pitch pads it is the part that breaks clearance: on the ADuM3165
+    USB pair every breakout at the SSOP pins failed by exactly 0.02 mm because of it. Dropping the
+    turning point keeps the same start, end and route, just without the spike.
+    """
+    pts = [tuple(p) for p in points]
+    changed = True
+    while changed and len(pts) >= 3:
+        changed = False
+        for k in range(1, len(pts) - 1):
+            a, b, c = pts[k - 1], pts[k], pts[k + 1]
+            ab = (b[0] - a[0], b[1] - a[1])
+            bc = (c[0] - b[0], c[1] - b[1])
+            cross = ab[0] * bc[1] - ab[1] * bc[0]
+            dot = ab[0] * bc[0] + ab[1] * bc[1]
+            scale = max(math.hypot(*ab) * math.hypot(*bc), 1e-12)
+            if dot < 0 and abs(cross) / scale < 1e-6:
+                del pts[k]
+                changed = True
+                break
+    out = [pts[0]] + [q for prev, q in itertools.pairwise(pts) if math.dist(prev, q) > 1e-9]
+    return [list(q) for q in out] if points and isinstance(points[0], list) else out
+
+
 def _breakout(win: Window, raw: dict[str, np.ndarray], layers, own_copper: list[dict], start: tuple, end: tuple,
               net: str, rule: PairRule, core, allow_via: bool, *,
               blocked_drills: np.ndarray | None = None) -> tuple[list[dict], list[dict]] | None:
@@ -857,6 +885,9 @@ def _breakout(win: Window, raw: dict[str, np.ndarray], layers, own_copper: list[
                     track["points"] = track["points"] + lead[1:]
             else:
                 tracks.append({"layer": layer, "width": rule.width_for(layer), "net": net, "points": lead})
+    for track in tracks:
+        track["points"] = _drop_backtracks(track["points"])
+    tracks = [track for track in tracks if len(track["points"]) >= 2]
     if not _copper_separated(tracks, vias, own_copper, rule.clearance):
         return None
     return tracks, vias
