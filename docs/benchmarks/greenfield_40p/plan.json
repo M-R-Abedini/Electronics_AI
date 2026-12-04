@@ -1,0 +1,1015 @@
+{
+ "spec": "greenfield_40p: STM32F103 USB board (fixed Phase 0 benchmark fixture)",
+ "summary": "42-part greenfield board used to measure outline sizing and edge scattering. Never tuned on.",
+ "sheets": [
+  {
+   "name": "main"
+  }
+ ],
+ "zones": [],
+ "parts": [
+  {
+   "refdes": "U1",
+   "lib_ref": "MCU",
+   "value": "STM32F103C8T6",
+   "footprint": "Package_QFP:LQFP-48_7x7mm_P0.5mm",
+   "status": "existing"
+  },
+  {
+   "refdes": "U2",
+   "lib_ref": "LDO",
+   "value": "AMS1117-3.3",
+   "footprint": "Package_TO_SOT_SMD:SOT-223-3_TabPin2",
+   "status": "existing"
+  },
+  {
+   "refdes": "U3",
+   "lib_ref": "ESD",
+   "value": "USBLC6-2SC6",
+   "footprint": "Package_TO_SOT_SMD:SOT-23-6",
+   "status": "existing"
+  },
+  {
+   "refdes": "U4",
+   "lib_ref": "EEPROM",
+   "value": "24C02",
+   "footprint": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+   "status": "existing"
+  },
+  {
+   "refdes": "Y1",
+   "lib_ref": "Crystal",
+   "value": "8MHz",
+   "footprint": "Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm",
+   "status": "existing"
+  },
+  {
+   "refdes": "J1",
+   "lib_ref": "USB",
+   "value": "USB_B_Micro",
+   "footprint": "Connector_USB:USB_Micro-B_Molex-105017-0001",
+   "status": "existing"
+  },
+  {
+   "refdes": "J2",
+   "lib_ref": "SWD",
+   "value": "Conn_01x04",
+   "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical",
+   "status": "existing"
+  },
+  {
+   "refdes": "J3",
+   "lib_ref": "GPIO",
+   "value": "Conn_01x08",
+   "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x08_P2.54mm_Vertical",
+   "status": "existing"
+  },
+  {
+   "refdes": "J4",
+   "lib_ref": "I2C",
+   "value": "Conn_01x04",
+   "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x04_P2.54mm_Vertical",
+   "status": "existing"
+  },
+  {
+   "refdes": "F1",
+   "lib_ref": "Fuse",
+   "value": "500mA",
+   "footprint": "Fuse:Fuse_0805_2012Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C1",
+   "lib_ref": "C",
+   "value": "100n",
+   "footprint": "Capacitor_SMD:C_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C2",
+   "lib_ref": "C",
+   "value": "100n",
+   "footprint": "Capacitor_SMD:C_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C3",
+   "lib_ref": "C",
+   "value": "100n",
+   "footprint": "Capacitor_SMD:C_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C4",
+   "lib_ref": "C",
+   "value": "100n",
+   "footprint": "Capacitor_SMD:C_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C5",
+   "lib_ref": "C",
+   "value": "100n",
+   "footprint": "Capacitor_SMD:C_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C6",
+   "lib_ref": "C",
+   "value": "1u",
+   "footprint": "Capacitor_SMD:C_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C9",
+   "lib_ref": "C",
+   "value": "20p",
+   "footprint": "Capacitor_SMD:C_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C10",
+   "lib_ref": "C",
+   "value": "20p",
+   "footprint": "Capacitor_SMD:C_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C11",
+   "lib_ref": "C",
+   "value": "100n",
+   "footprint": "Capacitor_SMD:C_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C12",
+   "lib_ref": "C",
+   "value": "100n",
+   "footprint": "Capacitor_SMD:C_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C14",
+   "lib_ref": "C",
+   "value": "100n",
+   "footprint": "Capacitor_SMD:C_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C15",
+   "lib_ref": "C",
+   "value": "100n",
+   "footprint": "Capacitor_SMD:C_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C7",
+   "lib_ref": "C",
+   "value": "10u",
+   "footprint": "Capacitor_SMD:C_0805_2012Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C8",
+   "lib_ref": "C",
+   "value": "10u",
+   "footprint": "Capacitor_SMD:C_0805_2012Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "C13",
+   "lib_ref": "C",
+   "value": "10u",
+   "footprint": "Capacitor_SMD:C_0805_2012Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "R1",
+   "lib_ref": "R",
+   "value": "10k",
+   "footprint": "Resistor_SMD:R_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "R3",
+   "lib_ref": "R",
+   "value": "1k5",
+   "footprint": "Resistor_SMD:R_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "R4",
+   "lib_ref": "R",
+   "value": "22",
+   "footprint": "Resistor_SMD:R_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "R5",
+   "lib_ref": "R",
+   "value": "22",
+   "footprint": "Resistor_SMD:R_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "R6",
+   "lib_ref": "R",
+   "value": "10k",
+   "footprint": "Resistor_SMD:R_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "R7",
+   "lib_ref": "R",
+   "value": "1k",
+   "footprint": "Resistor_SMD:R_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "R8",
+   "lib_ref": "R",
+   "value": "1k",
+   "footprint": "Resistor_SMD:R_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "R9",
+   "lib_ref": "R",
+   "value": "4k7",
+   "footprint": "Resistor_SMD:R_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "R10",
+   "lib_ref": "R",
+   "value": "4k7",
+   "footprint": "Resistor_SMD:R_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "R11",
+   "lib_ref": "R",
+   "value": "1k",
+   "footprint": "Resistor_SMD:R_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "R12",
+   "lib_ref": "R",
+   "value": "10k",
+   "footprint": "Resistor_SMD:R_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "R13",
+   "lib_ref": "R",
+   "value": "10k",
+   "footprint": "Resistor_SMD:R_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "D1",
+   "lib_ref": "LED",
+   "value": "LED",
+   "footprint": "LED_SMD:LED_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "D2",
+   "lib_ref": "LED",
+   "value": "LED",
+   "footprint": "LED_SMD:LED_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "D3",
+   "lib_ref": "LED",
+   "value": "LED",
+   "footprint": "LED_SMD:LED_0603_1608Metric",
+   "status": "existing"
+  },
+  {
+   "refdes": "TP1",
+   "lib_ref": "TestPoint",
+   "value": "TP",
+   "footprint": "TestPoint:TestPoint_Pad_D1.0mm",
+   "status": "existing"
+  },
+  {
+   "refdes": "TP2",
+   "lib_ref": "TestPoint",
+   "value": "TP",
+   "footprint": "TestPoint:TestPoint_Pad_D1.0mm",
+   "status": "existing"
+  }
+ ],
+ "nets": [
+  {
+   "name": "VBUS",
+   "pins": [
+    {
+     "refdes": "J1",
+     "pin": "1"
+    },
+    {
+     "refdes": "F1",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "VBUS_F",
+   "pins": [
+    {
+     "refdes": "F1",
+     "pin": "2"
+    },
+    {
+     "refdes": "U3",
+     "pin": "5"
+    },
+    {
+     "refdes": "C12",
+     "pin": "1"
+    },
+    {
+     "refdes": "U2",
+     "pin": "3"
+    },
+    {
+     "refdes": "C7",
+     "pin": "1"
+    },
+    {
+     "refdes": "R12",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "GND",
+   "pins": [
+    {
+     "refdes": "J1",
+     "pin": "5"
+    },
+    {
+     "refdes": "J1",
+     "pin": "SH"
+    },
+    {
+     "refdes": "U3",
+     "pin": "2"
+    },
+    {
+     "refdes": "C12",
+     "pin": "2"
+    },
+    {
+     "refdes": "U2",
+     "pin": "1"
+    },
+    {
+     "refdes": "C7",
+     "pin": "2"
+    },
+    {
+     "refdes": "C8",
+     "pin": "2"
+    },
+    {
+     "refdes": "C1",
+     "pin": "2"
+    },
+    {
+     "refdes": "C2",
+     "pin": "2"
+    },
+    {
+     "refdes": "C3",
+     "pin": "2"
+    },
+    {
+     "refdes": "C4",
+     "pin": "2"
+    },
+    {
+     "refdes": "C5",
+     "pin": "2"
+    },
+    {
+     "refdes": "C6",
+     "pin": "2"
+    },
+    {
+     "refdes": "C9",
+     "pin": "2"
+    },
+    {
+     "refdes": "C10",
+     "pin": "2"
+    },
+    {
+     "refdes": "C11",
+     "pin": "2"
+    },
+    {
+     "refdes": "C13",
+     "pin": "2"
+    },
+    {
+     "refdes": "C14",
+     "pin": "2"
+    },
+    {
+     "refdes": "C15",
+     "pin": "2"
+    },
+    {
+     "refdes": "Y1",
+     "pin": "2"
+    },
+    {
+     "refdes": "Y1",
+     "pin": "4"
+    },
+    {
+     "refdes": "U1",
+     "pin": "8"
+    },
+    {
+     "refdes": "U1",
+     "pin": "23"
+    },
+    {
+     "refdes": "U1",
+     "pin": "35"
+    },
+    {
+     "refdes": "U1",
+     "pin": "47"
+    },
+    {
+     "refdes": "R1",
+     "pin": "2"
+    },
+    {
+     "refdes": "J2",
+     "pin": "4"
+    },
+    {
+     "refdes": "J4",
+     "pin": "4"
+    },
+    {
+     "refdes": "U4",
+     "pin": "1"
+    },
+    {
+     "refdes": "U4",
+     "pin": "2"
+    },
+    {
+     "refdes": "U4",
+     "pin": "3"
+    },
+    {
+     "refdes": "U4",
+     "pin": "4"
+    },
+    {
+     "refdes": "U4",
+     "pin": "7"
+    },
+    {
+     "refdes": "D1",
+     "pin": "1"
+    },
+    {
+     "refdes": "D2",
+     "pin": "1"
+    },
+    {
+     "refdes": "D3",
+     "pin": "1"
+    },
+    {
+     "refdes": "R13",
+     "pin": "2"
+    },
+    {
+     "refdes": "TP2",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "+3V3",
+   "pins": [
+    {
+     "refdes": "U2",
+     "pin": "2"
+    },
+    {
+     "refdes": "C8",
+     "pin": "1"
+    },
+    {
+     "refdes": "C13",
+     "pin": "1"
+    },
+    {
+     "refdes": "U1",
+     "pin": "1"
+    },
+    {
+     "refdes": "U1",
+     "pin": "9"
+    },
+    {
+     "refdes": "U1",
+     "pin": "24"
+    },
+    {
+     "refdes": "U1",
+     "pin": "36"
+    },
+    {
+     "refdes": "U1",
+     "pin": "48"
+    },
+    {
+     "refdes": "C1",
+     "pin": "1"
+    },
+    {
+     "refdes": "C2",
+     "pin": "1"
+    },
+    {
+     "refdes": "C3",
+     "pin": "1"
+    },
+    {
+     "refdes": "C4",
+     "pin": "1"
+    },
+    {
+     "refdes": "C5",
+     "pin": "1"
+    },
+    {
+     "refdes": "C6",
+     "pin": "1"
+    },
+    {
+     "refdes": "R3",
+     "pin": "1"
+    },
+    {
+     "refdes": "R6",
+     "pin": "1"
+    },
+    {
+     "refdes": "J2",
+     "pin": "1"
+    },
+    {
+     "refdes": "J4",
+     "pin": "1"
+    },
+    {
+     "refdes": "R9",
+     "pin": "1"
+    },
+    {
+     "refdes": "R10",
+     "pin": "1"
+    },
+    {
+     "refdes": "U4",
+     "pin": "8"
+    },
+    {
+     "refdes": "C14",
+     "pin": "1"
+    },
+    {
+     "refdes": "R11",
+     "pin": "1"
+    },
+    {
+     "refdes": "TP1",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "USB_DM_CONN",
+   "pins": [
+    {
+     "refdes": "J1",
+     "pin": "2"
+    },
+    {
+     "refdes": "U3",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "USB_DP_CONN",
+   "pins": [
+    {
+     "refdes": "J1",
+     "pin": "3"
+    },
+    {
+     "refdes": "U3",
+     "pin": "3"
+    }
+   ]
+  },
+  {
+   "name": "USB_DM_ESD",
+   "pins": [
+    {
+     "refdes": "U3",
+     "pin": "6"
+    },
+    {
+     "refdes": "R4",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "USB_DP_ESD",
+   "pins": [
+    {
+     "refdes": "U3",
+     "pin": "4"
+    },
+    {
+     "refdes": "R5",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "USB_DM",
+   "pins": [
+    {
+     "refdes": "R4",
+     "pin": "2"
+    },
+    {
+     "refdes": "U1",
+     "pin": "32"
+    }
+   ]
+  },
+  {
+   "name": "USB_DP",
+   "pins": [
+    {
+     "refdes": "R5",
+     "pin": "2"
+    },
+    {
+     "refdes": "R3",
+     "pin": "2"
+    },
+    {
+     "refdes": "U1",
+     "pin": "33"
+    }
+   ]
+  },
+  {
+   "name": "OSC_IN",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "5"
+    },
+    {
+     "refdes": "Y1",
+     "pin": "1"
+    },
+    {
+     "refdes": "C9",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "OSC_OUT",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "6"
+    },
+    {
+     "refdes": "Y1",
+     "pin": "3"
+    },
+    {
+     "refdes": "C10",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "NRST",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "7"
+    },
+    {
+     "refdes": "R6",
+     "pin": "2"
+    },
+    {
+     "refdes": "C11",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "BOOT0",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "44"
+    },
+    {
+     "refdes": "R1",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "SWDIO",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "34"
+    },
+    {
+     "refdes": "J2",
+     "pin": "2"
+    }
+   ]
+  },
+  {
+   "name": "SWCLK",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "37"
+    },
+    {
+     "refdes": "J2",
+     "pin": "3"
+    }
+   ]
+  },
+  {
+   "name": "SCL",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "42"
+    },
+    {
+     "refdes": "R9",
+     "pin": "2"
+    },
+    {
+     "refdes": "J4",
+     "pin": "3"
+    },
+    {
+     "refdes": "U4",
+     "pin": "6"
+    }
+   ]
+  },
+  {
+   "name": "SDA",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "43"
+    },
+    {
+     "refdes": "R10",
+     "pin": "2"
+    },
+    {
+     "refdes": "J4",
+     "pin": "2"
+    },
+    {
+     "refdes": "U4",
+     "pin": "5"
+    }
+   ]
+  },
+  {
+   "name": "VBUS_SENSE",
+   "pins": [
+    {
+     "refdes": "R12",
+     "pin": "2"
+    },
+    {
+     "refdes": "R13",
+     "pin": "1"
+    },
+    {
+     "refdes": "C15",
+     "pin": "1"
+    },
+    {
+     "refdes": "U1",
+     "pin": "18"
+    }
+   ]
+  },
+  {
+   "name": "LED1",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "2"
+    },
+    {
+     "refdes": "R7",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "LED1_A",
+   "pins": [
+    {
+     "refdes": "R7",
+     "pin": "2"
+    },
+    {
+     "refdes": "D1",
+     "pin": "2"
+    }
+   ]
+  },
+  {
+   "name": "LED2",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "19"
+    },
+    {
+     "refdes": "R8",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "LED2_A",
+   "pins": [
+    {
+     "refdes": "R8",
+     "pin": "2"
+    },
+    {
+     "refdes": "D2",
+     "pin": "2"
+    }
+   ]
+  },
+  {
+   "name": "PWR_A",
+   "pins": [
+    {
+     "refdes": "R11",
+     "pin": "2"
+    },
+    {
+     "refdes": "D3",
+     "pin": "2"
+    }
+   ]
+  },
+  {
+   "name": "PA0",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "10"
+    },
+    {
+     "refdes": "J3",
+     "pin": "1"
+    }
+   ]
+  },
+  {
+   "name": "PA1",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "11"
+    },
+    {
+     "refdes": "J3",
+     "pin": "2"
+    }
+   ]
+  },
+  {
+   "name": "PA2",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "12"
+    },
+    {
+     "refdes": "J3",
+     "pin": "3"
+    }
+   ]
+  },
+  {
+   "name": "PA3",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "13"
+    },
+    {
+     "refdes": "J3",
+     "pin": "4"
+    }
+   ]
+  },
+  {
+   "name": "PA4",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "14"
+    },
+    {
+     "refdes": "J3",
+     "pin": "5"
+    }
+   ]
+  },
+  {
+   "name": "PA5",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "15"
+    },
+    {
+     "refdes": "J3",
+     "pin": "6"
+    }
+   ]
+  },
+  {
+   "name": "PA6",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "16"
+    },
+    {
+     "refdes": "J3",
+     "pin": "7"
+    }
+   ]
+  },
+  {
+   "name": "PA7",
+   "pins": [
+    {
+     "refdes": "U1",
+     "pin": "17"
+    },
+    {
+     "refdes": "J3",
+     "pin": "8"
+    }
+   ]
+  }
+ ],
+ "bom": [],
+ "design_rules": [],
+ "open_questions": []
+}
