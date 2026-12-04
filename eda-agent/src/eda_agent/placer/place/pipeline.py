@@ -747,7 +747,8 @@ def _solve(board, *, side_policy: str, mode: str, seed: int, intent: dict | None
 
 def _run_floorplan_candidate(args: tuple) -> tuple[str, object, dict]:
     """Worker for parallel P7-deterministic floorplan candidate evaluation (GIL released in Rust)."""
-    name, board, side_policy, mode, seed, intent, use_blocks, reserve, rigid_blocks, budget, r_plan = args
+    name, board, side_policy, mode, seed, intent, use_blocks, reserve, rigid_blocks, budget = args[:10]
+    r_plan = args[10] if len(args) > 10 else None
     extra_kw = {"room_plan": r_plan} if r_plan is not None else {}
     placed, info = _solve(
         board.copy(),
