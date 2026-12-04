@@ -81,7 +81,7 @@ struct PlacementProblem {
 #[pymethods]
 impl PlacementProblem {
     #[new]
-    #[pyo3(signature = (parts, pins, nets, outers, holes, gap, w_hpwl, w_cross, affinities=None, sub_rects=None, cavity_eligible=None, clusters=None, repulsions=None, outline_locals=None, both_sides=None, side_obstacles=None, obstacle_locals=None, opp_locals=None, reg_groups=None, w_reg=0.0, reg_axis_exempt=None, polarity_terms=None, chain_terms=None, matched_pairs=None, front_zones=None, front_blockers=None, via_gap_terms=None, part_heights=None, height_zones=None, domain_terms=None, front_ic_mutual_scale=1.0, via_gap_3site=false))]
+    #[pyo3(signature = (parts, pins, nets, outers, holes, gap, w_hpwl, w_cross, affinities=None, sub_rects=None, cavity_eligible=None, clusters=None, repulsions=None, outline_locals=None, both_sides=None, side_obstacles=None, obstacle_locals=None, opp_locals=None, reg_groups=None, w_reg=0.0, reg_axis_exempt=None, polarity_terms=None, chain_terms=None, matched_pairs=None, front_zones=None, front_blockers=None, via_gap_terms=None, part_heights=None, height_zones=None, domain_terms=None, front_ic_mutual_scale=1.0, via_gap_3site=false, domain_hard=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         parts: Vec<PartRow>,
@@ -116,6 +116,7 @@ impl PlacementProblem {
         domain_terms: Option<Vec<DomainRow>>,
         front_ic_mutual_scale: f64,
         via_gap_3site: bool,
+        domain_hard: Option<Vec<bool>>,
     ) -> PyResult<Self> {
         let n = parts.len();
         if let Some(bad) = pins.iter().find(|p| p.0 >= n) {
@@ -329,14 +330,17 @@ impl PlacementProblem {
             );
         }
         if let Some(dts) = domain_terms {
+            let hard_flags = domain_hard.unwrap_or_default();
             inner.set_domain_terms(
                 dts.into_iter()
-                    .map(|(part, rings, target_pins, include_center, weight)| DomainTerm {
+                    .enumerate()
+                    .map(|(idx, (part, rings, target_pins, include_center, weight))| DomainTerm {
                         part,
                         rings,
                         target_pins,
                         include_center,
                         weight,
+                        hard: hard_flags.get(idx).copied().unwrap_or(false),
                     })
                     .collect(),
             );

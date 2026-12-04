@@ -402,6 +402,7 @@ pub struct DomainTerm {
     pub target_pins: Vec<usize>,
     pub include_center: bool,
     pub weight: f64,
+    pub hard: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1458,10 +1459,38 @@ impl Problem {
                 target_pins: clean_pins,
                 include_center: t.include_center,
                 weight: t.weight,
+                hard: t.hard,
             });
         }
         self.domain_terms = valid;
         self.domain_cost = self.recompute_domains();
+    }
+
+    #[inline]
+    fn violates_hard_domain_at(&self, i: usize, x: f64, y: f64, r: u8) -> bool {
+        if self.part_domains[i].is_empty() {
+            return false;
+        }
+        let body = placed_rect(&self.parts[i].local, x, y, r);
+        let cx = 0.5 * (body.x0 + body.x1);
+        let cy = 0.5 * (body.y0 + body.y1);
+        for &did in &self.part_domains[i] {
+            let t = &self.domain_terms[did];
+            if !t.hard {
+                continue;
+            }
+            if t.include_center && dist_outside_rings(cx, cy, &t.rings) > 1e-6 {
+                return true;
+            }
+            for &pi in &t.target_pins {
+                let pin = &self.pins[pi];
+                let (dx, dy) = rot90(pin.lx, pin.ly, r);
+                if dist_outside_rings(x + dx, y + dy, &t.rings) > 1e-6 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[inline]
@@ -1745,6 +1774,9 @@ impl Problem {
                     return false;
                 }
             }
+            if self.violates_hard_domain_at(i, x, y, r) {
+                return false;
+            }
         }
         let side = self.parts[i].side;
         let opp_local = self.parts[i].opp_local;
@@ -1814,6 +1846,9 @@ impl Problem {
                 if self.hits_opp_side_obstacle(1 - self.parts[i].side, &opp_box) {
                     return None;
                 }
+            }
+            if self.violates_hard_domain_at(i, x, y, r) {
+                return None;
             }
         }
         let side = self.parts[i].side;
@@ -1949,6 +1984,9 @@ impl Problem {
                     if self.hits_opp_side_obstacle(1 - self.parts[i].side, &opp_box) {
                         return false;
                     }
+                }
+                if self.violates_hard_domain_at(i, x, y, r) {
+                    return false;
                 }
             }
             let rect = inner.expand(half_gap);
@@ -2799,6 +2837,7 @@ mod tests {
                 target_pins: vec![0],
                 include_center: true,
                 weight: 20.0,
+                hard: false,
             },
             DomainTerm {
                 part: 1,
@@ -2806,6 +2845,7 @@ mod tests {
                 target_pins: vec![1],
                 include_center: false,
                 weight: 15.0,
+                hard: false,
             },
             DomainTerm {
                 part: 1,
@@ -2813,6 +2853,7 @@ mod tests {
                 target_pins: vec![2],
                 include_center: false,
                 weight: 15.0,
+                hard: false,
             },
         ]);
         // Part 0 is inside AGND notch -> non-zero penalty; part 1 straddles x=5.5 -> pin1 at 4.9 in L, pin2 at 6.1 in A -> 0!
@@ -2958,5 +2999,38 @@ mod tests {
         assert!((p.via_gap_cost() - 0.15 * 6.0).abs() < 1e-9);
         p.undo(u_s0);
         assert!(p.via_gap_cost().abs() < 1e-9);
+    }
+
+    #[test]
+    fn domain_term_hard_boundary_enforced_and_incremental_parity() {
+        let room_a = vec![(1.0, 1.0), (9.0, 1.0), (9.0, 19.0), (1.0, 19.0)];
+        let parts = vec![part(5.0, 10.0), part(15.0, 10.0)];
+        let pins = vec![Pin { part: 0, lx: 0.5, ly: 0.0 }, Pin { part: 1, lx: 0.0, ly: 0.0 }];
+        let mut p = Problem::new(parts, pins, vec![], square(), 0.02, 1.0, 2.0);
+        p.set_domain_terms(vec![DomainTerm {
+            part: 0,
+            rings: vec![room_a],
+            target_pins: vec![0],
+            include_center: true,
+            weight: 80.0,
+            hard: true,
+        }]);
+        assert!(p.can_place_at(0, 5.0, 10.0, 0, None));
+        assert!(p.soft_overlap_at(0, 5.0, 10.0, 0).is_some());
+        // Center outside room_a (x=12) MUST be rejected by hard boundary
+        assert!(!p.can_place_at(0, 12.0, 10.0, 0, None));
+        assert!(p.soft_overlap_at(0, 12.0, 10.0, 0).is_none());
+        assert!(!p.can_place_group(&[(0, 12.0, 10.0, 0)]));
+        // Center inside (x=8.7) but pin 0 at x=9.2 outside room_a MUST be rejected at r=0, allowed at r=2!
+        assert!(!p.can_place_at(0, 8.7, 10.0, 0, None));
+        assert!(p.can_place_at(0, 8.7, 10.0, 2, None));
+        // Incremental cost + undo parity < 1e-9 even when moved across boundary directly via apply_pose
+        let u = p.apply_pose(0, 12.0, 10.0, 0);
+        let mut full = p.clone();
+        full.rebuild();
+        assert!((p.domain_cost() - full.domain_cost()).abs() < 1e-9);
+        assert!((p.cost() - full.cost()).abs() < 1e-9);
+        p.undo(u);
+        assert!(p.domain_cost().abs() < 1e-9);
     }
 }

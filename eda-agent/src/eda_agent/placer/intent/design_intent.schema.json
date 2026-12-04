@@ -110,6 +110,16 @@
       "type": "array",
       "items": {"$ref": "#/$defs/bus_group_claim"}
     },
+    "rooms": {
+      "description": "Symbolic functional floorplan rooms (never raw coordinates; Law P1). Geometry is derived deterministically from board outline, fixed anchors, and area budgets or named KiCad rule areas.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/room_claim"}
+    },
+    "rooms_inter_isolation": {
+      "description": "Optional pairwise minimum isolation corridor overrides (mm) between two named rooms.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/room_isolation_claim"}
+    },
     "questions": {
       "description": "Open questions the draft could not settle. Informational; not part of the canonical hash.",
       "type": "array",
@@ -331,6 +341,30 @@
           "kind": {"enum": ["ddr", "rgmii", "spi", "lvds", "other"]},
           "max_skew_mm": {"type": "number", "minimum": 0.05, "maximum": 10.0},
           "target_z0_ohm": {"type": "number", "minimum": 20, "maximum": 150}
+        }}}}]
+    },
+    "room_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["name", "domain"], "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "domain": {"enum": ["rf", "analog", "power_switching", "hv_mains", "digital", "io", "mixed"]},
+          "members": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+          "sheet": {"type": ["string", "null"]},
+          "edge_affinity": {"enum": ["north", "south", "east", "west", "center", null]},
+          "boundary_mode": {"enum": ["rigid", "elastic"]},
+          "isolation_mm": {"type": "number", "minimum": 0.0, "maximum": 25.0},
+          "max_density": {"type": "number", "minimum": 0.15, "maximum": 0.90},
+          "board_region_ref": {"type": ["string", "null"]}
+        }}}}]
+    },
+    "room_isolation_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["room_a", "room_b", "min_mm"], "additionalProperties": false,
+        "properties": {
+          "room_a": {"type": "string", "minLength": 1},
+          "room_b": {"type": "string", "minLength": 1},
+          "min_mm": {"type": "number", "minimum": 0.0, "maximum": 30.0}
         }}}}]
     }
   }
