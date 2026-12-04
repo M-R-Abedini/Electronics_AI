@@ -27,12 +27,24 @@ _LAYER_COLOURS = {"F.Cu": "#c83434", "B.Cu": "#3434c8"}
 _INNER = ("#c2c200", "#c200c2", "#00c2c2", "#c27000", "#00c270", "#7000c2")
 
 
+_ROOM_COLOURS: dict[str, tuple[str, str]] = {
+    "hv_mains": ("rgba(255,70,70,0.16)", "#ff6b6b"),
+    "rf": ("rgba(190,100,255,0.16)", "#c77dff"),
+    "power_switching": ("rgba(255,170,50,0.16)", "#ffb347"),
+    "analog": ("rgba(70,220,180,0.14)", "#4ee2b8"),
+    "digital": ("rgba(90,165,255,0.14)", "#66b2ff"),
+    "io": ("rgba(230,220,90,0.14)", "#e6dc5a"),
+    "mixed": ("rgba(180,190,200,0.12)", "#b4bec8"),
+}
+
+
 @dataclass
 class Panel:
     title: str
     board: Board
     evaluation: dict | None = None
     route: dict | None = None  # route-check metrics for this placement
+    rooms: list[dict] | None = None  # optional Wave 2 floorplan room overlay summaries
 
 
 def review_images(board_path: Path, *, sides=("top", "bottom")) -> list[tuple[str, bytes]]:
@@ -418,7 +430,8 @@ def _pts(poly) -> str:
     return " ".join(f"{x:.3f},{y:.3f}" for x, y in poly)
 
 
-def svg(board: Board, evaluation: dict | None = None, *, width_px: int = 640) -> str:
+def svg(board: Board, evaluation: dict | None = None, *, width_px: int = 640,
+        rooms: list[dict] | None = None) -> str:
     box = board.outline_box or (0.0, 0.0, 10.0, 10.0)
     for fp in board.footprints:
         b = fp.box()
@@ -435,6 +448,32 @@ def svg(board: Board, evaluation: dict | None = None, *, width_px: int = 640) ->
     for o in board.outline:
         out.append(f'<polygon points="{_pts(o.outer)}" class="outline"/>')
         out += [f'<polygon points="{_pts(hole)}" class="hole"/>' for hole in o.holes]
+    for rm in rooms or ():
+        dom = str(rm.get("domain") or "mixed")
+        fill_c, stroke_c = _ROOM_COLOURS.get(dom, _ROOM_COLOURS["mixed"])
+        r_name = str(rm.get("name") or dom)
+        r_mode = str(rm.get("effective_mode") or "elastic")
+        dash = "" if r_mode == "rigid" else ' stroke-dasharray="0.8 0.5"'
+        label_xy = None
+        for ring in rm.get("rings") or ():
+            if len(ring) < 3:
+                continue
+            out.append(
+                f'<polygon points="{_pts(ring)}" fill="{fill_c}" stroke="{stroke_c}" '
+                f'stroke-width="0.22"{dash} class="room-poly"><title>{html.escape(r_name)} '
+                f'({html.escape(dom)}, {html.escape(r_mode)})</title></polygon>'
+            )
+            if label_xy is None:
+                rx = sum(p[0] for p in ring) / len(ring)
+                ry = min(p[1] for p in ring) + 1.4
+                label_xy = (rx, ry)
+        if label_xy is not None:
+            fs_rm = max(0.85, min(2.2, 0.025 * min(w, h)))
+            out.append(
+                f'<text x="{label_xy[0]:.3f}" y="{label_xy[1]:.3f}" font-size="{fs_rm:.2f}" '
+                f'fill="{stroke_c}" text-anchor="middle" class="room-lbl">'
+                f'{html.escape(r_name[:22])}</text>'
+            )
     for t in sorted(board.routing.get("tracks", []), key=lambda t: t["layer"] != "B.Cu"):
         out.append(f'<polyline points="{_pts(t["points"])}" stroke="{_layer_colour(t["layer"])}" '
                    f'stroke-width="{t["width"]}" class="track"/>')
@@ -499,6 +538,7 @@ svg.board { max-width:100%; height:auto; background:#0d2b16; border-radius:4px; 
 .rat { stroke:#cfcfcf; stroke-width:0.06; opacity:0.6; }
 .silk-txt { fill:#fff4b8; font-family:monospace; opacity:0.9; }
 .fab-txt { fill:#5ce1e6; font-family:monospace; opacity:0.65; }
+.room-lbl { font-family:system-ui, sans-serif; font-weight:600; opacity:0.78; pointer-events:none; }
 .txt-bad { fill:#ff6d42; opacity:1.0; font-weight:bold; }
 table { border-collapse:collapse; margin-top:8px; font-size:13px; }
 td { padding:2px 8px 2px 0; border-bottom:1px solid var(--line); vertical-align:top; }
@@ -551,7 +591,8 @@ def gallery(panels: list[Panel], out: str | Path, title: str = "Placement galler
     cards = []
     for panel in panels:
         table = "".join(f"<tr><td>{html.escape(k)}</td><td>{html.escape(v)}</td></tr>" for k, v in _rows(panel))
-        cards.append(f'<div class="card"><h2>{html.escape(panel.title)}</h2>{svg(panel.board, panel.evaluation)}'
+        cards.append(f'<div class="card"><h2>{html.escape(panel.title)}</h2>'
+                     f'{svg(panel.board, panel.evaluation, rooms=panel.rooms)}'
                      f"<table>{table}</table></div>")
     page = (f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' "
             f"content='width=device-width, initial-scale=1'><title>{html.escape(title)}</title>"

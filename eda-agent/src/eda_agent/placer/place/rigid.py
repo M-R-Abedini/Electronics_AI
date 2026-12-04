@@ -286,11 +286,12 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
             default=0.0,
         )
 
-    domain_terms = [
-        (indexes[part_i], rings, t_pins, inc_center, w)
-        for part_i, rings, t_pins, inc_center, w in pb.domain_terms
-        if part_i not in owner or part_i in macros
-    ]
+    domain_terms = []
+    domain_hard = []
+    for dt_idx, (part_i, rings, t_pins, inc_center, w) in enumerate(pb.domain_terms):
+        if part_i not in owner or part_i in macros:
+            domain_terms.append((indexes[part_i], rings, t_pins, inc_center, w))
+            domain_hard.append(pb.domain_hard[dt_idx] if dt_idx < len(pb.domain_hard) else False)
 
     return replace(
         pb, parts=parts, pins=pins, refs=[pb.refs[i] for i in retained],
@@ -300,7 +301,7 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
         polarity_terms=polarity_terms, chain_terms=chain_terms,
         matched_pairs=matched_pairs, front_zones=front_zones,
         front_blockers=front_blockers, via_gap_terms=via_gap_terms,
-        part_heights=part_heights, domain_terms=domain_terms,
+        part_heights=part_heights, domain_terms=domain_terms, domain_hard=domain_hard,
         clusters=[], repulsions=[],
     ), retained
 

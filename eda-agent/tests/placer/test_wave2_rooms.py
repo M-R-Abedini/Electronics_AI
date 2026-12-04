@@ -464,3 +464,105 @@ def test_adaptive_ic_escape_aprons_density_scaled() -> None:
     # Ultra-dense board (util >= 0.72) must skip aprons cleanly
     tiny_board = _make_board("apron_dense", [qfn_36, qfn_20], outline_pts=_rect_poly(0.0, 0.0, 8.0, 8.0))
     assert rooms.compute_ic_escape_aprons(tiny_board, set()) == {}
+
+
+def test_pipeline_solve_with_rooms_and_svg_overlay() -> None:
+    from eda_agent.placer import render
+    from eda_agent.placer.place import decap, pipeline, problem
+
+    fps: list[Footprint] = []
+    j_rf = Footprint(
+        ref="J1",
+        value="SMA",
+        lib_id="Connector:SMA",
+        x=3.0,
+        y=24.0,
+        rotation=0.0,
+        side="F",
+        locked=True,
+        sheet="RF_FrontEnd",
+        pads=[
+            Pad(number="1", net="RF_IN", local=(0.0, 0.0), size=(1.0, 1.0), layers=("F.Cu",)),
+            Pad(number="2", net="GND", local=(0.0, 2.0), size=(1.0, 1.0), layers=("F.Cu",)),
+        ],
+        courtyard=Courtyard(source="file", polygons=[_rect_poly(-2.5, -2.5, 2.5, 2.5)]),
+    )
+    fps.append(j_rf)
+    fps.append(_make_ic("U1", "ADF4158", 22.0, 24.0, 5, sheet="RF_FrontEnd", nets=["RF_IN", "RF_LO", "SPI_CLK"]))
+    for k in range(1, 14):
+        fps.append(_make_passive(f"C{k}", 16.0 + k, 18.0, f"N_U1_{k}", sheet="RF_FrontEnd"))
+
+    j_pwr = Footprint(
+        ref="J2",
+        value="PWR_IN",
+        lib_id="Connector:Barrel",
+        x=76.0,
+        y=24.0,
+        rotation=0.0,
+        side="F",
+        locked=True,
+        sheet="Power_Buck",
+        pads=[
+            Pad(number="1", net="VIN_12V", local=(0.0, 0.0), size=(1.2, 1.2), layers=("F.Cu",)),
+            Pad(number="2", net="GND", local=(0.0, 2.0), size=(1.2, 1.2), layers=("F.Cu",)),
+        ],
+        courtyard=Courtyard(source="file", polygons=[_rect_poly(-2.5, -2.5, 2.5, 2.5)]),
+    )
+    fps.append(j_pwr)
+    fps.append(_make_ic("U2", "TPS54331", 58.0, 24.0, 4, sheet="Power_Buck", nets=["VIN_12V", "SW_BUCK", "FB_BUCK"]))
+    for k in range(1, 14):
+        fps.append(_make_passive(f"R{k}", 54.0 + k, 30.0, "SW_BUCK" if k == 1 else f"N_U2_{k}", sheet="Power_Buck"))
+
+    board = _make_board("pipe_rooms_test", fps)
+    intent = infer.draft(board)
+    intent["parts"]["U2"] = {"role": model.claim("converter_ic", "inferred", 0.95, detail="buck")}
+    intent["nets"]["RF_IN"] = {"class": model.claim("RF", "inferred", 0.95, detail="sma")}
+    intent["nets"]["SW_BUCK"] = {"class": model.claim("SW_NODE", "inferred", 0.95, detail="sw")}
+
+    # 1. problem.build forwards domain_hard & ic_aprons cleanly
+    fixed = set(problem.fixed_parts(board, intent))
+    rp = rooms.plan(board, intent, fixed)
+    assert rp is not None
+    pb = problem.build(board, intent=intent, floorplan=True, reserve=False, room_plan=rp)
+    assert len(pb.domain_terms) == len(pb.domain_hard)
+    assert any(pb.domain_hard)
+
+    # 2. pipeline.solve with floorplan_rooms="on" produces 0 legality violations and rooms summary
+    placed, info = pipeline.solve(
+        board,
+        mode="sa_only",
+        seed=0,
+        intent=intent,
+        floorplan=True,
+        parallel=False,
+        restarts=1,
+        floorplan_rooms="on",
+    )
+    assert info["strict_violations"] == 0
+    assert info["illegal_after_s5"] == []
+    assert info["floorplan"]["selected_variant"] == "rooms"
+    rm_summary = info["floorplan"]["rooms"]
+    assert rm_summary is not None and rm_summary["room_count"] == 2
+
+    # 3. RF room U1 sits cleanly west of Power_Buck U2
+    assert placed.fp("U1").x < placed.fp("U2").x
+
+    # 4. decap._make_room_guard rejects moving a passive inside an IC's adaptive escape apron
+    guard = decap._make_room_guard(placed, rp)
+    assert guard is not None
+    c1 = placed.fp("C1")
+    u1 = placed.fp("U1")
+    orig_xy = (c1.x, c1.y)
+    c1.x, c1.y = u1.x, u1.y
+    assert guard(placed, (c1,)) is False
+    c1.x, c1.y = orig_xy
+
+    # 5. render.svg includes room polygons and labels when rooms overlay is passed
+    svg_txt = render.svg(placed, rooms=rm_summary["rooms"])
+    assert "room-poly" in svg_txt
+    assert "RF_FrontEnd" in svg_txt
+    assert "Power_Buck" in svg_txt
+
+    # 6. normalize_strategy validates floorplan_rooms
+    assert pipeline.normalize_strategy({"floorplan_rooms": "off"})["floorplan_rooms"] == "off"
+    assert pipeline.normalize_strategy({"floorplan_rooms": "on"})["floorplan_rooms"] == "on"
