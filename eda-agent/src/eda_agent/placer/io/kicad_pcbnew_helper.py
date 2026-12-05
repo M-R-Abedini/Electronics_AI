@@ -3247,10 +3247,40 @@ def center_on_sheet(board_path, out_board, out_json, page_w_mm="0", page_h_mm="0
         }, fh)
 
 
+def upgrade_legacy(board_path, out_board, out_json):
+    """Re-save a legacy (KiCad 4/5) board in the KiCad 10 format WITH its project file.
+
+    ``kicad-cli pcb upgrade`` writes no ``.kicad_pro``, so the net classes a KiCad 5 board keeps
+    inside the ``.kicad_pcb`` (clearance, track width, vias, net assignments) were silently lost
+    and every later save fell back to the 0.2 mm defaults. ``SaveBoard`` writes the project the
+    legacy load migrated those classes into.
+    """
+    board = pcbnew.LoadBoard(board_path)
+    if board is None:
+        raise RuntimeError(f"KiCad could not load {board_path}")
+    classes = {}
+    try:
+        ns = board.GetDesignSettings().m_NetSettings
+        default = ns.GetDefaultNetclass()
+        classes["Default"] = {"clearance_mm": _mm(default.GetClearance()), "track_mm": _mm(default.GetTrackWidth())}
+        for name, nc in ns.GetNetclasses().items():
+            classes[str(name)] = {"clearance_mm": _mm(nc.GetClearance()), "track_mm": _mm(nc.GetTrackWidth())}
+    except Exception as exc:  # noqa: BLE001  # reporting only; the save below is what matters
+        classes["_error"] = str(exc)
+    if not pcbnew.SaveBoard(out_board, board):
+        raise RuntimeError("KiCad could not save the upgraded board")
+    with open(out_json, "w", encoding="utf-8") as fh:
+        json.dump({
+            "legacy_netclasses_loaded": bool(getattr(board, "m_LegacyNetclassesLoaded", False)),
+            "netclasses": classes,
+        }, fh)
+
+
 if __name__ == "__main__":
     _cmd, _args = sys.argv[1], sys.argv[2:]
     {"prepare": prepare, "finish": finish, "sanitize": sanitize, "lock_routing": lock_routing,
      "prune_dangling_by_drc": prune_dangling_by_drc, "inject_return_vias": inject_return_vias,
      "heal_thermals": heal_thermals, "heal_mask_bridges": heal_mask_bridges, "dump": dump,
      "place": place, "macro_apply": macro_apply, "filled_hits": filled_hits, "refill": refill,
-     "clean_silkscreen": clean_silkscreen_cmd, "center_on_sheet": center_on_sheet}[_cmd](*_args)
+     "clean_silkscreen": clean_silkscreen_cmd, "center_on_sheet": center_on_sheet,
+     "upgrade_legacy": upgrade_legacy}[_cmd](*_args)

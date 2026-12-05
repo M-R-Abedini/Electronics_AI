@@ -346,6 +346,33 @@ def _sanitize_drc_keepouts(violations: list[dict], board: Board, *, half_mm: flo
     return keepouts
 
 
+SANITIZE_WIPEOUT_MIN_VIAS = 5  # below this a full via removal is ordinary sanitize work
+SANITIZE_WIPEOUT_FRACTION = 0.80
+
+
+def sanitize_via_wipeout(vias_before: int, removed_vias: int, violations: list[dict]) -> dict:
+    """Detect sanitize deleting (nearly) every routed via: a systemic rule mismatch, not router errors.
+
+    Freerouting and KiCad's DRC disagreeing about a whole class of obstacle (glasgow_fpga: an edge
+    keepout KiCad read as full-board) makes every via a "router-caused" violation; sanitize then
+    removes them all and the run reports a quiet, much lower coverage. Returned as a hard gate.
+    """
+    vias_before, removed_vias = int(vias_before or 0), int(removed_vias or 0)
+    via_types: dict[str, int] = {}
+    for v in violations:
+        if any(str(item.get("description", "")).startswith("Via ") for item in v.get("items", [])):
+            via_types[v.get("type", "?")] = via_types.get(v.get("type", "?"), 0) + 1
+    dominant = max(via_types.items(), key=lambda kv: (kv[1], kv[0]))[0] if via_types else None
+    wiped = vias_before >= SANITIZE_WIPEOUT_MIN_VIAS and removed_vias >= SANITIZE_WIPEOUT_FRACTION * vias_before
+    out = {"vias_before": vias_before, "removed_vias": removed_vias, "wipeout": bool(wiped),
+           "via_violation_types": dict(sorted(via_types.items()))}
+    if wiped:
+        out["reason"] = (f"sanitize removed {removed_vias}/{vias_before} routed vias"
+                         + (f", mostly '{dominant}'" if dominant else "")
+                         + "; Freerouting and KiCad DRC disagree on an obstacle or rule, fix the board/rules")
+    return out
+
+
 def _router_item_uuids(router_violations: list[dict]) -> list[str]:
     """Extract deterministic sorted UUIDs of routing items implicated in router-caused DRC findings."""
     uuids: set[str] = set()
@@ -641,6 +668,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
         "final_router_drc": initial_router_drc,
     }
     sanitized_violations: list[dict] = []
+    vias_before_sanitize = int((finished.get("routing") or {}).get("vias") or 0)
     reroute_budget_s = 0
     if sanitize_drc and initial_router_drc > 0:
         for pass_idx in range(1, MAX_SANITIZE_PASSES + 1):
@@ -669,6 +697,10 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
             sanitize_info["final_router_drc"] = attribution.counts()["router_caused"]
             if sanitize_info["final_router_drc"] == 0:
                 break
+        sanitize_info["via_wipeout"] = sanitize_via_wipeout(
+            vias_before_sanitize, sanitize_info["removed_vias"], sanitized_violations)
+        if sanitize_info["via_wipeout"]["wipeout"]:
+            warnings.append(sanitize_info["via_wipeout"]["reason"])
         t = tick("sanitize_drc", t)
 
         # Single guarded re-route pass for nets opened by sanitize: lock surviving clean copper,
@@ -873,96 +905,6 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                         dangling_prune_info["pruned_vias"] = int(dp_res["pruned_vias"])
             t = tick("dangling_prune", t)
 
-    return_via_info: dict = {"attempted": False, "added": 0}
-    if (inject_gnd_return_vias and len(ir.copper_layers) >= 2
-            and attribution.counts()["router_caused"] == 0):
-        from ..eval import lint as lint_mod
-
-        routed_ir = read_board(out_board)
-        lint_res = lint_mod.audit(routed_ir, intent=intent)
-        rv_findings = [
-            f for f in lint_res.get("findings", ())
-            if f.get("rule") == "return_via" and f.get("location_mm")
-        ]
-        if rv_findings:
-            gnd_net_obj = next((n.name for n in routed_ir.nets if is_ground_net(n.name)), "GND")
-            cand_pts = [
-                {
-                    "x": float(f["location_mm"][0]),
-                    "y": float(f["location_mm"][1]),
-                    "net": str(f.get("ref_net") or gnd_net_obj),
-                }
-                for f in rv_findings
-            ]
-            min_vd_board = float(ir.rules.get("min_via_diameter") or 0.0)
-            min_dr_board = float(ir.rules.get("min_through_drill") or 0.0)
-            rv_diam = max(min_vd_board, eff_via_d) if (min_vd_board > 0 or eff_via_d > 0) else 0.45
-            rv_drill = max(min_dr_board, eff_via_dr) if (min_dr_board > 0 or eff_via_dr > 0) else 0.20
-            return_via_info["attempted"] = True
-            rv_spec = work / "return_vias_spec.json"
-            rv_out = work / "return_vias_out.json"
-            rv_board = work / "return_vias.kicad_pcb"
-            rv_spec.write_text(json.dumps({
-                "gnd_net": gnd_net_obj,
-                "points": cand_pts[:32],
-                "diameter": rv_diam,
-                "drill": rv_drill,
-                "clearance": max(0.08, eff_clr),
-                "hole_clearance": max(0.10, hole_clr_mm),
-                "hole_to_hole": max(0.10, hole_to_hole_mm),
-                "edge_clearance": max(0.20, edge_clr_mm),
-                "max_vias": 24,
-            }), encoding="utf-8")
-            shutil.copyfile(out_board, rv_board)
-            for suffix in PROJECT_SIDECARS:
-                side = source.with_suffix(suffix)
-                if side.is_file() and not rv_board.with_suffix(suffix).is_file():
-                    shutil.copyfile(side, rv_board.with_suffix(suffix))
-            run_helper("inject_return_vias", rv_board, rv_spec, rv_board, rv_out)
-            rv_res = _load(rv_out)
-            rv_added = int(rv_res.get("added", 0))
-            if rv_added > 0:
-                rv_drc = drc.run(rv_board, work / "drc_return_vias.json")
-                rv_attr = drc.attribute(rv_drc, reference, exclusions=ref_exclusions)
-                cur_vd = sum(1 for v in result.get("violations", []) if v.get("type") == "via_dangling")
-                # Per-via surgical recovery: if only a subset of injected return vias tripped DRC
-                # or via_dangling, drop ONLY those offending injected UUIDs instead of discarding all.
-                injected_uuids = set(rv_res.get("added_uuids") or ())
-                bad_injected: set[str] = set()
-                if injected_uuids:
-                    for v in rv_attr.router:
-                        for item in v.get("items", ()):
-                            if item.get("uuid") in injected_uuids:
-                                bad_injected.add(str(item["uuid"]))
-                    for v in rv_drc.get("violations", ()):
-                        if v.get("type") == "via_dangling":
-                            for item in v.get("items", ()):
-                                if item.get("uuid") in injected_uuids:
-                                    bad_injected.add(str(item["uuid"]))
-                if bad_injected and len(bad_injected) < len(injected_uuids):
-                    prune_file = work / "rv_prune.json"
-                    prune_out = work / "rv_prune_out.json"
-                    prune_file.write_text(json.dumps({"uuids": sorted(bad_injected), "points": []}), encoding="utf-8")
-                    run_helper("prune_dangling_by_drc", rv_board, prune_file, rv_board, prune_out)
-                    p_res = _load(prune_out)
-                    rv_added = max(0, rv_added - int(p_res.get("pruned_vias", 0)))
-                    rv_res["unrouted_final"] = int(p_res.get("unrouted_final", rv_res.get("unrouted_final", 999999)))
-                    rv_drc = drc.run(rv_board, work / "drc_return_vias_pruned.json")
-                    rv_attr = drc.attribute(rv_drc, reference, exclusions=ref_exclusions)
-                new_vd = sum(1 for v in rv_drc.get("violations", []) if v.get("type") == "via_dangling")
-                if (rv_added > 0
-                        and rv_attr.counts()["router_caused"] == 0
-                        and rv_attr.counts()["new_non_routing"] <= attribution.counts()["new_non_routing"]
-                        and int(rv_res.get("unrouted_final", 999999)) <= finished["unrouted_final"]
-                        and new_vd <= cur_vd):
-                    shutil.copyfile(rv_board, out_board)
-                    result = rv_drc
-                    attribution = rv_attr
-                    return_via_info["added"] = rv_added
-                    finished["unrouted_final"] = int(rv_res["unrouted_final"])
-                    if isinstance(finished.get("routing"), dict) and "vias" in finished["routing"]:
-                        finished["routing"]["vias"] = int(finished["routing"]["vias"]) + rv_added
-            t = tick("return_vias", t)
 
     # Wave 4: Bounded Closed-Loop Post-Route Repair (zero overhead when clean; max 1 bounded Pass 2).
     closed_loop_info: dict = {"attempted": False, "accepted": False, "trigger": None}
@@ -1123,7 +1065,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                     # Pass 2 starts again from the session; the pass-1 heal stages describe a board
                     # that is no longer the output.
                     closed_loop_info["superseded_stages"] = ["sanitize", "thermal_heal", "mask_bridge_heal",
-                                                             "dangling_prune", "return_via_injection"]
+                                                             "dangling_prune"]
                     final_router, final_router_run, final_dsn = cl_routed, "closed_loop_repair", cl_dsn
             t = tick("closed_loop_repair", t)
 
@@ -1170,6 +1112,99 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 )
             rust_closer_info["unrouted_after"] = new_unr
         t = tick("rust_closer", t)
+
+    # Return vias go in LAST, after pass 2 and the Rust closer: both add signal vias, and a
+    # replaced pass-2 board used to lose the pass-1 return vias entirely.
+    return_via_info: dict = {"attempted": False, "added": 0}
+    if (inject_gnd_return_vias and len(ir.copper_layers) >= 2
+            and attribution.counts()["router_caused"] == 0):
+        from ..eval import lint as lint_mod
+
+        routed_ir = read_board(out_board)
+        lint_res = lint_mod.audit(routed_ir, intent=intent)
+        rv_findings = [
+            f for f in lint_res.get("findings", ())
+            if f.get("rule") == "return_via" and f.get("location_mm")
+        ]
+        if rv_findings:
+            gnd_net_obj = next((n.name for n in routed_ir.nets if is_ground_net(n.name)), "GND")
+            cand_pts = [
+                {
+                    "x": float(f["location_mm"][0]),
+                    "y": float(f["location_mm"][1]),
+                    "net": str(f.get("ref_net") or gnd_net_obj),
+                }
+                for f in rv_findings
+            ]
+            min_vd_board = float(ir.rules.get("min_via_diameter") or 0.0)
+            min_dr_board = float(ir.rules.get("min_through_drill") or 0.0)
+            rv_diam = max(min_vd_board, eff_via_d) if (min_vd_board > 0 or eff_via_d > 0) else 0.45
+            rv_drill = max(min_dr_board, eff_via_dr) if (min_dr_board > 0 or eff_via_dr > 0) else 0.20
+            return_via_info["attempted"] = True
+            rv_spec = work / "return_vias_spec.json"
+            rv_out = work / "return_vias_out.json"
+            rv_board = work / "return_vias.kicad_pcb"
+            rv_spec.write_text(json.dumps({
+                "gnd_net": gnd_net_obj,
+                "points": cand_pts[:32],
+                "diameter": rv_diam,
+                "drill": rv_drill,
+                "clearance": max(0.08, eff_clr),
+                "hole_clearance": max(0.10, hole_clr_mm),
+                "hole_to_hole": max(0.10, hole_to_hole_mm),
+                "edge_clearance": max(0.20, edge_clr_mm),
+                "max_vias": 24,
+            }), encoding="utf-8")
+            shutil.copyfile(out_board, rv_board)
+            for suffix in PROJECT_SIDECARS:
+                side = source.with_suffix(suffix)
+                if side.is_file() and not rv_board.with_suffix(suffix).is_file():
+                    shutil.copyfile(side, rv_board.with_suffix(suffix))
+            run_helper("inject_return_vias", rv_board, rv_spec, rv_board, rv_out)
+            rv_res = _load(rv_out)
+            rv_added = int(rv_res.get("added", 0))
+            if rv_added > 0:
+                rv_drc = drc.run(rv_board, work / "drc_return_vias.json")
+                rv_attr = drc.attribute(rv_drc, reference, exclusions=ref_exclusions)
+                cur_vd = sum(1 for v in result.get("violations", []) if v.get("type") == "via_dangling")
+                # Per-via surgical recovery: if only a subset of injected return vias tripped DRC
+                # or via_dangling, drop ONLY those offending injected UUIDs instead of discarding all.
+                injected_uuids = set(rv_res.get("added_uuids") or ())
+                bad_injected: set[str] = set()
+                if injected_uuids:
+                    for v in rv_attr.router:
+                        for item in v.get("items", ()):
+                            if item.get("uuid") in injected_uuids:
+                                bad_injected.add(str(item["uuid"]))
+                    for v in rv_drc.get("violations", ()):
+                        if v.get("type") == "via_dangling":
+                            for item in v.get("items", ()):
+                                if item.get("uuid") in injected_uuids:
+                                    bad_injected.add(str(item["uuid"]))
+                if bad_injected and len(bad_injected) < len(injected_uuids):
+                    prune_file = work / "rv_prune.json"
+                    prune_out = work / "rv_prune_out.json"
+                    prune_file.write_text(json.dumps({"uuids": sorted(bad_injected), "points": []}), encoding="utf-8")
+                    run_helper("prune_dangling_by_drc", rv_board, prune_file, rv_board, prune_out)
+                    p_res = _load(prune_out)
+                    rv_added = max(0, rv_added - int(p_res.get("pruned_vias", 0)))
+                    rv_res["unrouted_final"] = int(p_res.get("unrouted_final", rv_res.get("unrouted_final", 999999)))
+                    rv_drc = drc.run(rv_board, work / "drc_return_vias_pruned.json")
+                    rv_attr = drc.attribute(rv_drc, reference, exclusions=ref_exclusions)
+                new_vd = sum(1 for v in rv_drc.get("violations", []) if v.get("type") == "via_dangling")
+                if (rv_added > 0
+                        and rv_attr.counts()["router_caused"] == 0
+                        and rv_attr.counts()["new_non_routing"] <= attribution.counts()["new_non_routing"]
+                        and int(rv_res.get("unrouted_final", 999999)) <= finished["unrouted_final"]
+                        and new_vd <= cur_vd):
+                    shutil.copyfile(rv_board, out_board)
+                    result = rv_drc
+                    attribution = rv_attr
+                    return_via_info["added"] = rv_added
+                    finished["unrouted_final"] = int(rv_res["unrouted_final"])
+                    if isinstance(finished.get("routing"), dict) and "vias" in finished["routing"]:
+                        finished["routing"]["vias"] = int(finished["routing"]["vias"]) + rv_added
+            t = tick("return_vias", t)
 
     if postprocess is not None:
         postprocess(out_board)
@@ -1222,7 +1257,9 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
         "router_run": final_router_run,
         "router_passes": final_router.passes,
         "router_stop": final_router.stop_reason,
-        "deterministic": final_router.stop_reason in ("converged", "completed"),
+        # pass_limit too: a pass-count budget is load-independent (same board twice, 163 s and 227 s
+        # wall: byte-identical session); only a wall-clock stop (timeout/killed) depends on the CPU.
+        "deterministic": final_router.stop_reason in ("converged", "completed", "pass_limit"),
         "pass_unrouted": final_router.pass_unrouted,
         "settled": freerouting_settled(final_router.stop_reason, final_router.pass_unrouted, unrouted),
         "router_internal_violations": final_router.internal_violations,
@@ -1247,6 +1284,10 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
         run_report.gate("saved_route_poses_changed", len(pose_errors), 0, "=="),
         run_report.gate("saved_zones_not_filled", len(final_copper["unfilled"]), 0, "=="),
         run_report.gate("saved_net_layer_rule_violations", len(layer_rule_violations), 0, "=="),
+        # An accepted pass 2 replaced the sanitized board under the same DRC gates, so it is excused.
+        run_report.gate("sanitize_via_wipeout",
+                        bool((sanitize_info.get("via_wipeout") or {}).get("wipeout"))
+                        and not closed_loop_info.get("accepted"), False, "=="),
         run_report.gate("time_budget_s", total_s, budget_s, "<="),
     ]
     verification = quality.routing_status(metrics, gates, final_copper)

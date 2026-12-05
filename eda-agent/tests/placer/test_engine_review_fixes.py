@@ -584,8 +584,10 @@ def test_closed_loop_pass2_accepts_clean_improvement_and_updates_provenance(tmp_
     assert cl["trigger"] == "fast_net_congestion_fallback"
     assert cl["relaxed_nets"] == ["SPI_MOSI"]
     assert cl["unrouted_after"] == 0
+    # Return-via injection now runs after pass 2 (and the Rust closer), so pass 2 no longer
+    # supersedes it: the accepted board gets its return vias.
     assert cl["superseded_stages"] == [
-        "sanitize", "thermal_heal", "mask_bridge_heal", "dangling_prune", "return_via_injection"
+        "sanitize", "thermal_heal", "mask_bridge_heal", "dangling_prune"
     ]
     assert report["metrics"]["router_run"] == "closed_loop_repair"
     assert report["metrics"]["router_passes"] == 5
