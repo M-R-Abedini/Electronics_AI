@@ -43,6 +43,7 @@ from . import (
     rooms,
 )
 from . import route_chain as route_chain_mod
+from . import sizing as sizing_mod
 
 SA_MOVES_PER_PART = 2500  # declared: adaptive annealing budget scales cleanly across small and >=300-part boards
 SA_MIN_MOVES = 200_000
@@ -75,6 +76,7 @@ DEFAULT_STRATEGY: dict = {
     "closed_loop_repair": "auto",
     "stackup_policy": "locked",
     "compact_outline": False,
+    "auto_size_outline": False,
     "center_on_sheet": False,
     "floorplan_rooms": "auto",
     # PR 2: move one end of a differential pair that cannot route and keep the move only if a real
@@ -133,13 +135,13 @@ def normalize_strategy(strategy: dict | None) -> dict:
     if out["floorplan_rooms"] not in ("auto", "on", "off"):
         raise ValueError(f"unsupported strategy.floorplan_rooms: {out['floorplan_rooms']!r}")
     for bkey in ("soft_overlap_phase", "s6a_mains_highways", "s6a_power_first",
-                 "s6a_escape_signals", "compact_outline", "center_on_sheet"):
+                 "s6a_escape_signals", "compact_outline", "auto_size_outline", "center_on_sheet"):
         out[bkey] = bool(out[bkey])
     if out["compact_outline"]:
         # mechanical.compact_outline only edits the in-memory outline; nothing writes Edge.Cuts back,
         # so accepting the flag would record a strategy the delivered board does not have.
         raise ValueError("strategy.compact_outline is not supported by place_board (the outline is never "
-                         "written back); resize Edge.Cuts in KiCad and re-run")
+                         "written back); use strategy.auto_size_outline, or resize Edge.Cuts in KiCad and re-run")
     return out
 
 
@@ -1539,6 +1541,12 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
         side_policy = "expert"
     else:
         cluster_meta = None
+    outline_info = None
+    if eff_strategy["auto_size_outline"]:
+        if cluster_refs is not None or keep_placement or schematic_path is not None:
+            raise ValueError("strategy.auto_size_outline needs a full placement of the existing layout "
+                             "(not cluster_refs, keep_placement or schematic_path)")
+        board, outline_info = sizing_mod.auto_size_outline(board, intent, fixed=problem.fixed_parts(board, intent))
     outside = set(board.placement_anchors) if cluster_refs is not None else set()
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = (Path(out_dir) if out_dir else RUNTIME_DIR / "place" / f"{board.name}-{stamp}").resolve()
@@ -1676,9 +1684,16 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
     out_board, write_stats = write_trial(placed, run_dir / f"{board.name}.placed.kicad_pcb")
     reviewer = placement_review = None
     time_gate_s = max(300, int(1.5 * int(info.get("movable") or 0)))
+    if outline_info is not None:
+        info["auto_size_outline"] = outline_info
     if reference.source.get("eda") == "kicad":
         reviewer = quality.PlacementReview(reference, intent, info["fixed"], info["mechanical_anchors"],
                                            cold=cold is not None, fab_profile=fab_profile)
+        if outline_info and outline_info.get("applied"):
+            # auto_size_outline moved these edge parts with their edge on purpose: hold them there.
+            for ref in outline_info["moved_with_edge"]:
+                if ref in reviewer.expected:
+                    reviewer.expected[ref] = board.fp(ref)
         out_board, placed, placement_review = review.run(
             out_board, reviewer, run_dir / "review", write_trial, allow_reference=False,
         )

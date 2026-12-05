@@ -28,11 +28,13 @@ from .eval import metrics
 from .eval.score import evaluate
 from .io.kicad import read_board
 from .ir import Board
+from .place import sizing
 from .render import Panel, assembly_overlay_image, finding_image, gallery, review_images
 from .route.check import route_check
 from .toolchain import RUNTIME_DIR
 
 _STRING = {"type": "string"}
+
 
 
 def _stackup_guidance(board: Board) -> dict:
@@ -208,6 +210,7 @@ def _inspect_summary(board: Board) -> dict:
         "copper_layers": [cl.name for cl in board.copper_layers],
         "board_area_mm2": board.board_area_mm2,
         "utilization": metrics.board_utilization(board),
+        "board_sizing": sizing.board_sizing_report(board),
         "outline_valid": board.outline_valid,
         "schematic_hierarchy": {"sheets": sheets, "sheet_count": len(sheets), "multi_unit_ics": multi_unit_ics},
         "bga_packages": bga_packages,
@@ -319,6 +322,7 @@ class PlacerService:
                       "closed_loop_repair": {"type": "string", "enum": ["auto", "off"]},
                       "stackup_policy": {"type": "string", "enum": ["locked", "propose"]},
                       "compact_outline": {"type": "boolean", "description": "Not supported: true is refused (the outline is never written back)."},
+                      "auto_size_outline": {"type": "boolean", "description": "Opt-in (default false): shrink an oversized rectangular board to the recommended size (see inspect board_sizing). Edge.Cuts is rewritten, edge connectors and holes move with their edge, zones and keepouts are clipped. Refused when parts are locked, locked copper exists, the intent declares enclosure limits, or the board is not oversized."},
                       "center_on_sheet": {"type": "boolean"},
                       "interface_fit": {"type": "string", "enum": ["auto", "off"],
                                         "description": "auto: when a differential pair cannot leave its pins and stays "

@@ -55,8 +55,8 @@ def test_greenfield_plan_is_a_closed_netlist():
 
 
 @needs_kicad
-def test_greenfield_board_shows_the_oversized_outline_and_metrics(tmp_path):
-    """Records the Phase 0 'before' state: the generated outline is sized from a 20.32 mm grid."""
+def test_greenfield_board_outline_is_sized_from_its_parts(tmp_path):
+    """Phase 0 recorded a 162 x 122 mm outline from a 20.32 mm placeholder grid; Phase 1 sizes it from the parts."""
     spec = importlib.util.spec_from_file_location("bench_wave1", REPO / "scripts" / "bench_wave1.py")
     bench = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bench)
@@ -70,8 +70,13 @@ def test_greenfield_board_shows_the_oversized_outline_and_metrics(tmp_path):
     assert len(board.footprints) == 42
     assert "eda:BOX" not in a.read_text(encoding="utf-8")
     util = board_utilization(board)
-    # 42 parts on an 8-column, 20.32 mm grid: ~162 x 122 mm, a handful of percent used
-    assert util["board_size_mm"][0] > 150 and util["max_side_utilization"] < 0.10, util
+    # Was ~162 x 122 mm with ~3 % used; now the recommended size (sizing.py) with every part inside.
+    from eda_agent.placer.eval import legality
+    from eda_agent.placer.place.sizing import recommend_board_size
+
+    assert util["board_size_mm"][0] < 50 and util["max_side_utilization"] > 0.3, util
+    assert recommend_board_size(board)["status"] == "optimal"
+    assert not [f for f in legality.check(board, fixed=set()) if not f.fixed]
     geo = layout_geometry(board)
     assert geo["available"] and geo["movable"] > 0 and geo["ics"] >= 2
     for key in ("ic_edge_courtyard_min_mm", "ic_edge_center_med_mm", "movable_near_edge_3mm_pct",
