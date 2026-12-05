@@ -77,6 +77,12 @@ DEFAULT_STRATEGY: dict = {
     "compact_outline": False,
     "center_on_sheet": False,
     "floorplan_rooms": "auto",
+    # PR 2: move one end of a differential pair that cannot route and keep the move only if a real
+    # trial route closes the pair without collateral damage (place/interface_fit.py)
+    "interface_fit": "off",
+    # PR 5: answer route failures (open pair, supply pads cut off) with local placement changes that a
+    # real trial route must confirm (place/route_repair.py)
+    "route_repair": "off",
 }
 
 
@@ -120,6 +126,10 @@ def normalize_strategy(strategy: dict | None) -> dict:
         raise ValueError(f"unsupported strategy.closed_loop_repair: {out['closed_loop_repair']!r}")
     if out["stackup_policy"] not in ("locked", "propose"):
         raise ValueError(f"unsupported strategy.stackup_policy: {out['stackup_policy']!r}")
+    if out["route_repair"] not in ("auto", "off"):
+        raise ValueError(f"unsupported strategy.route_repair: {out['route_repair']!r}")
+    if out["interface_fit"] not in ("auto", "off"):
+        raise ValueError(f"unsupported strategy.interface_fit: {out['interface_fit']!r}")
     if out["floorplan_rooms"] not in ("auto", "on", "off"):
         raise ValueError(f"unsupported strategy.floorplan_rooms: {out['floorplan_rooms']!r}")
     for bkey in ("soft_overlap_phase", "s6a_mains_highways", "s6a_power_first",
@@ -1590,6 +1600,26 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
                         "reference_pro_score": ref_m["placement_pro_score"],
                         "candidate_pro_score": cand_m["placement_pro_score"],
                     }
+        if eff_strategy["interface_fit"] == "auto" and route and cold is None and cluster_refs is None and intent:
+            from . import interface_fit as fit_mod
+
+            fit_trial = fit_mod.make_route_trial(src, intent, eff_strategy, run_dir / "interface_fit",
+                                                 silkscreen_policy=silkscreen_policy, fab_profile=fab_profile)
+            placed, info, fit_report = fit_mod.improve(placed, info, intent=intent,
+                                                       resolve=lambda b: solve(b, **solve_kwargs),
+                                                       route_trial=fit_trial, fixed=set(info["fixed"]))
+            fit_report.pop("_accepted_trial", None)
+            info["interface_fit"] = fit_report
+        if eff_strategy["route_repair"] == "auto" and route and cold is None and cluster_refs is None and intent:
+            from . import interface_fit as fit_mod
+            from . import route_repair as repair_mod
+
+            repair_trial = fit_mod.make_route_trial(src, intent, eff_strategy, run_dir / "route_repair",
+                                                    silkscreen_policy=silkscreen_policy, fab_profile=fab_profile)
+            placed, info, repair_report = repair_mod.repair(placed, info, intent=intent,
+                                                            resolve=lambda b: solve(b, **solve_kwargs),
+                                                            route_trial=repair_trial, fixed=set(info["fixed"]))
+            info["route_repair"] = repair_report
     if cluster_refs is not None:
         relocates = any(row["mode"] == "region" for row in info["mechanical_anchors"])
         if info["movable"] == 0 and not relocates:

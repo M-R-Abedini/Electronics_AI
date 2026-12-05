@@ -371,6 +371,10 @@ def main() -> int:
                         help="Safety cap only; the pass budget (--max-passes) decides when routing stops")
     parser.add_argument("--route-workers", type=int, default=1,
                         help="Parallel routing processes; >1 makes time-limited runs load-dependent")
+    parser.add_argument("--interface-fit", default="off", choices=("off", "auto"),
+                        help="Run the interface-fit stage after placement (strategy.interface_fit)")
+    parser.add_argument("--route-repair", default="off", choices=("off", "auto"),
+                        help="Run the route-failure repair loop after placement (strategy.route_repair)")
     parser.add_argument("--only", default=None,
                         help="Comma-separated board_ids to keep (timing checks / smoke runs)")
     parser.add_argument("--include-greenfield", action="store_true",
@@ -434,6 +438,33 @@ def main() -> int:
 
         t0 = time.monotonic()
         placed, info = solve(board.copy(), **solve_kwargs)
+        fit_report = None
+        if args.interface_fit == "auto" and args.route:
+            # the same stage place_board runs with strategy.interface_fit="auto"
+            from eda_agent.placer.place import interface_fit as fit_mod
+
+            fit_trial = fit_mod.make_route_trial(src_pcb, intent, normalize_strategy({"interface_fit": "auto"}),
+                                                 b_work / "interface_fit", silkscreen_policy=BENCH_SILKSCREEN_POLICY,
+                                                 fab_profile=BENCH_FAB_PROFILE)
+            placed, info, fit_report = fit_mod.improve(
+                placed, info, intent=intent, resolve=lambda b, kw=solve_kwargs: solve(b, **kw),
+                route_trial=fit_trial, fixed=set(info["fixed"]))
+            fit_report.pop("_accepted_trial", None)
+            print(f"  [fit]   {bid:28s} | {fit_report['status']} {fit_report.get('reason') or fit_report.get('accepted') or ''}",
+                  flush=True)
+        repair_report = None
+        if args.route_repair == "auto" and args.route:
+            # the same stage place_board runs with strategy.route_repair="auto"
+            from eda_agent.placer.place import interface_fit as fit_mod
+            from eda_agent.placer.place import route_repair as repair_mod
+
+            repair_trial = fit_mod.make_route_trial(src_pcb, intent, normalize_strategy({"route_repair": "auto"}),
+                                                    b_work / "route_repair", silkscreen_policy=BENCH_SILKSCREEN_POLICY,
+                                                    fab_profile=BENCH_FAB_PROFILE)
+            placed, info, repair_report = repair_mod.repair(
+                placed, info, intent=intent, resolve=lambda b, kw=solve_kwargs: solve(b, **kw),
+                route_trial=repair_trial, fixed=set(info["fixed"]))
+            print(f"  [repair]{bid:28s} | {repair_report['status']} final={repair_report.get('final')}", flush=True)
         place_s = round(time.monotonic() - t0, 1)
         fixed = set(info["fixed"])
         psha = _placement_sha256(placed)
@@ -468,6 +499,8 @@ def main() -> int:
             "align_fronts_after": (pa_info.get("output_metrics") or {}).get("ic_fronts_blocked"),
             "movable_ic_edge_crowd": edge_crowd,
             "geometry": geometry,
+            "interface_fit": fit_report,
+            "route_repair": repair_report,
             "selector": selector,
             "expert": exp_sc,
             "expert_lint_breakdown": exp_lint,

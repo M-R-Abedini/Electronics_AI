@@ -320,6 +320,17 @@ class PlacerService:
                       "stackup_policy": {"type": "string", "enum": ["locked", "propose"]},
                       "compact_outline": {"type": "boolean", "description": "Not supported: true is refused (the outline is never written back)."},
                       "center_on_sheet": {"type": "boolean"},
+                      "interface_fit": {"type": "string", "enum": ["auto", "off"],
+                                        "description": "auto: when a differential pair cannot leave its pins and stays "
+                                                       "open, try turning/moving one end so its pins face the other, "
+                                                       "re-place the rest, and keep it only if a real trial route closes "
+                                                       "the pair without losing any other connection (slower)."},
+                      "route_repair": {"type": "string", "enum": ["auto", "off"],
+                                       "description": "auto: after a trial route, answer one failure at a time (open "
+                                                      "pair, supply pads cut off from their plane) with at most two "
+                                                      "local placement changes; keep one only if a real route shows "
+                                                      "the failure shrank with no other connection lost, no new DRC "
+                                                      "and no two supply domains joined (slower)."},
                   },
               }},
              ["board_path"], False),
