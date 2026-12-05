@@ -20,7 +20,7 @@ what is left to build before the engine can move off KiCad 10?
    top-level and `pcbnew` `CMakeLists.txt` files no longer mention SWIG. The extracted nightly
    has no `pcbnew.py`, no `_pcbnew.pyd` and no `python.exe`. Nothing in the helper can run on
    KiCad 11, so every subcommand needs an IPC version.
-3. **Coverage (sources read; no live run yet, see "Probe status"):**
+3. **Coverage (sources read, then a live probe on two board copies; see "Probe status"):**
 
    | Status | Operations | What it means |
    |---|---:|---|
@@ -31,26 +31,32 @@ what is left to build before the engine can move off KiCad 10?
 
    The per-operation detail is in the coverage matrix below.
 
-   **Every file, item and Specctra operation is covered.** That includes load, save, footprint
-   move, rotate and flip, creating tracks, vias, zones and rule areas with our own UUIDs, refill,
+   **Every file, item and Specctra operation is covered.** The live probe ran load, footprint
+   move, flip, DSN export, SES import, refill, DRC and save on the 10.99 nightly. Covered also
+   includes rotate, creating tracks, vias, zones and rule areas with our own UUIDs, refill,
    design rules, net classes, DSN export and SES import.
    **None of the geometry is covered.** The API has no `TransformShapeToPolygon` with clearance,
    no polygon booleans or inflate, no board-outline polygon with holes, no courtyard cache, no
    `HitTestFilledArea` and no unconnected-count call. These back the obstacle export, the ECO
    routing strip, the dangling prune, the courtyard derivation, the silkscreen cleanup and every
    unrouted-count report.
-4. **Blockers and risks found in the sources:**
-   - **B1. The DSN job reads the board file, not the board the server is editing.** The
-     headless job handler loads the board from disk and caches the first one it loads for the
-     life of the server process (`pcbnew_jobs_handler.cpp:665-680`). Our `prepare` edits the
-     board and then exports it, so it must save first, and it needs a fresh server (or the
-     `kicad-cli pcb export specctra` command) for each export. One `route_check` runs
+4. **Blockers and risks:**
+   - **B1. The DSN job exports a stale board. Confirmed by the probe.** The headless job handler
+     loads the board from disk once and caches it for the life of the server process
+     (`pcbnew_jobs_handler.cpp:665-680`). On both probe boards, the DSN exported after moving a
+     footprint was byte-identical to the baseline, apart from its header path. That held both
+     before and after `SaveDocument`, although the saved file had the move. `kicad-cli pcb
+     export specctra` on the saved file did see it (2.8-4.7 s per export). Our `prepare` edits
+     the board and then exports it, so the backend must save, then export with the CLI command
+     or a fresh server, every time. One `route_check` runs
      `prepare` twice (`route/check.py`, the re-route pass on the locked board), so a shared
      server would hand Freerouting the first board again.
    - **B2. No connectivity API.** The 15 `_unconnected()` calls that feed the denominator and
-     unrouted reports need a replacement. The closest is a `StartDrcTask` run, counting its
-     unconnected-items markers. That works but is slower, and the counts are not proven to
-     match yet.
+     unrouted reports need a replacement. The probe shows that a `StartDrcTask` run works as
+     one: it takes 0.3-0.5 s per board here and reports `DRCET_UNCONNECTED_ITEMS` markers
+     (1 on `pic_programmer` after the probe's moves, 0 on `pico_evb` after the SES import).
+     Its counts are not yet proven to match `GetUnconnectedCount` on 10.0.8, and the
+     "tracks only" denominator still needs the zones out of the board first.
    - **B3. Geometry moves into our own process.** About 2,000 of the helper's 3,286 lines
      depend on KiCad's geometry kernel. They must be re-implemented with `shapely`, which pixi
      already ships. They then need a parity harness against KiCad 10.0.8 so the DSN keepouts and
@@ -60,13 +66,22 @@ what is left to build before the engine can move off KiCad 10?
      (`specctra_import.cpp:217`). Two other workarounds become obsolete: see "Specctra path".
    - **B5. The repo's existing `Kicad11IpcBackend` targets the Backplane fork, not upstream.**
      - It passes `--idle-exit` to `kicad-cli api-server`; upstream defines only
-       `PROJECT_OR_FILE` and `--socket` (`command_api_server.cpp:58-67`).
+       `PROJECT_OR_FILE` and `--socket` (`command_api_server.cpp:58-67`). The nightly's
+       `api-server --help` lists exactly those two.
+     - It waits for the server's "listening at" line on a pipe. On Windows that line is block
+       buffered, and the probe hung on it for 10 minutes before being switched to polling
+       `GetVersion` (the server answers within 1.7-3.1 s).
      - It expects an `api.desc` in `share/kicad` or `share/backplane`, but upstream installs only
        `share/kicad/schemas` (`api/CMakeLists.txt:205-209`), and the nightly ships no `api.desc`.
      - It finds `kicad-cli` under `~/.electronics_ai/bench_tools/backplane_kicad`
        (`kicad11_ipc.py:152`, `:165`, `:308`).
      - Its Python SES importer (`ses_ipc_import.py`, 549 lines) is replaced by upstream
        `ImportSpecctraSession`.
+   - **B6. 10.99 writes a new board format.** It saves `(version 20261031)`, and footprint
+     poses move to a `(transform (translate …) (rotate …) (scale …))` block, where 10.0.8 writes
+     `(version 20260206)` and `(at …)`. Every file the 11 backend saves is unreadable by KiCad
+     10. Any of our own code that reads footprint poses from `.kicad_pcb` text must also learn the
+     new form.
 5. **Estimated size: about 5 to 8 engineer-weeks.** That covers the IPC backend, the
    client-side geometry layer, and a parity harness against 10.0.8 on the corpus. The
    breakdown is in "Migration size".
@@ -109,52 +124,62 @@ Short names used in the tables. All paths are at master `7062707e`. Permalink fo
 
 ## Probe status
 
-- **Done:**
+- **Setup:**
   - Downloaded the official lite nightly (249 MB) and unpacked it with 7-Zip into a scratch
     folder, without running the installer. Nothing touched `C:\Program Files\KiCad\10.0`, the
     registry or file associations.
-  - Checked the unpacked files, read-only:
-    - `bin/kiapi.dll` contains `kiapi.board.commands.ImportSpecctraSession` and
-      `kiapi.board.jobs.RunBoardJobExportSpecctraDsn`.
-    - `bin/kicad-cli.exe` contains the `api-server` command and "Export the PCB as a Specctra
-      DSN file".
-    - There is no `pcbnew.py`, no `_pcbnew.pyd`, no `python.exe` and no `api.desc`.
-  - Built a descriptor set from the nightly's own `api/proto` (`protoc --include_imports`).
-    Every message and field that `scripts/kicad11_ipc_probe.py` uses resolves against it
-    (checked with the `ipc_venv` Python).
-- **Not done:** running the nightly's `kicad-cli api-server` was refused in this session by the
-  permission policy for downloaded executables. No behaviour in this document comes from a live
-  run. Every claim marked covered rests on the cited source lines.
-- **To run it** (on a copy of a demo or corpus board; the script refuses a `KiCad\10.0` root and
-  only ever opens a copy):
+  - Ran the server with config, cache and temp redirected into the probe's work folder.
+  - Checked the unpacked files: no `pcbnew.py`, no `_pcbnew.pyd`, no `python.exe` and no
+    `api.desc`. `bin/kiapi.dll` carries both Specctra messages.
+  - Built the descriptor set from the nightly's own `api/proto` (`protoc --include_imports`).
+- **Live run** with `scripts/kicad11_ipc_probe.py` on nightly `10.99.0-7240-g27bc615206`
+  (`GetVersion`). Each board was a copy: the nightly's own `pic_programmer` demo, and
+  `pico_evb` from the corpus. All IPC steps passed on both.
+
+  | Step | `pic_programmer` (63 footprints, 370 tracks) | `pico_evb` (107 footprints, 1,326 tracks, 200 vias, 260 zones) |
+  |---|---|---|
+  | Server ready (`GetVersion` answers) | 1.7 s | 3.1 s |
+  | `UpdateItems` footprint +2 mm in a commit | ok; saved file has the move | ok; saved file has the move |
+  | DSN job before save / after save | unchanged both times (B1) | unchanged both times (B1) |
+  | `kicad-cli pcb export specctra` on the saved file | sees the move (`C1` 110490 → 112490) | sees the move (`FID3` 170000 → 172000) |
+  | `FlipItems` `BFD_LEFT_RIGHT` | F.Cu → B.Cu | F.Cu → B.Cu |
+  | Freerouting 2.5.0, 3 passes, on the CLI DSN | not run | hit the probe's 900 s limit; a 745 KB session was still written |
+  | `ImportSpecctraSession` | – | ok in 0.24 s: tracks 1,326 → 1,399, vias 200 → 202, `skipped_count` 3, reported instead of aborting |
+  | `RefillZones` | ok, 0.8 s | ok, 0.2 s |
+  | `StartDrcTask` | 66 markers: 1 unconnected, 63 library-footprint issues (the lite build has no libraries), 1 PTH in courtyard, 1 copper outside the board | 308 markers: 0 unconnected, 2 dangling vias, 107 library-footprint issues, 199 silk line width |
+  | `SaveCopyOfDocument` | ok | ok |
+
+- **What the import did on `pico_evb`:**
+  - It removed the 259 teardrop zones along with the routing it replaced, the same as our
+    `finish` does on purpose.
+  - The 1,435 `(type protect)` wires in the session came back with 90 items locked, although
+    the original had no locked copper. Every protected item in a session comes back locked; the
+    engine must account for that.
+  - The imported board has no duplicate tracks or vias.
+- **Not proven by the probe:**
+  - The fixed-copper dedupe question, because `pico_evb` has no locked copper before routing.
+  - The via-drill restore (B4), because no imported via had the Default drill.
+  - Behaviour on a full Freerouting run that finishes normally.
+  - The rows still marked unverified in the matrix (unfill, text inside a footprint container,
+    moving fills with `center_on_sheet`, legacy upgrade).
+- **To run it again** (on copies only; the script refuses a `KiCad\10.0` root):
 
   ```powershell
-  ~\.electronics_ai\bench_tools\ipc_venv\Scripts\python.exe -I scripts\kicad11_ipc_probe.py --kicad-root <unpacked-nightly> --desc <api.desc> --board D:\project\example\PICO-EVB-main\PICO-EVB-main\HARDWARE\PICO-EVB_Rev_A\PICO-EVB_Rev_A.kicad_pcb --out probe_out --freerouting-jar D:\project\Electronics_AI\.runtime\tools\freerouting\freerouting-2.5.0.jar --java <pixi-env>\Library\bin\java.exe
+  ~\.electronics_ai\bench_tools\ipc_venv\Scripts\python.exe -I scripts\kicad11_ipc_probe.py --kicad-root <unpacked-nightly> --desc <api.desc> --board <board.kicad_pcb> --out probe_out --freerouting-jar D:\project\Electronics_AI\.runtime\tools\freerouting\freerouting-2.5.0.jar --java <pixi-env>\Library\bin\java.exe
   ```
-
-  It records each step as ok or error in `probe_out/probe_report.json`:
-
-  | Step | What it settles |
-  |---|---|
-  | DSN baseline, then DSN after an unsaved footprint move, then DSN after save | B1 |
-  | `FlipItems` left-right | flip |
-  | Freerouting a session from the exported DSN, then `ImportSpecctraSession` (tracks and vias before and after) | SES import |
-  | `RefillZones` | zone fill |
-  | `StartDrcTask` | violation count by kind |
-  | `SaveCopyOfDocument` | save |
 
   `.github/workflows/kicad11-ipc-probe.yml` does the same on a manual trigger, against the
   newest nightly and its bundled `pic_programmer` demo. It is non-blocking and has not been run
-  yet.
+  in CI yet.
 
 ## Specctra path (every `route_check`)
 
 | Helper behaviour on 10.0.8 | Upstream master | Consequence |
 |---|---|---|
-| `pcbnew.ExportSpecctraDSN(board, path)` exports the in-memory board after `prepare` strips routing and pour zones, restricts plane layers and clamps net-class vias (`kicad_pcbnew_helper.py:329-377`) | `RunBoardJobExportSpecctraDsn` (`BJ:485-490`, handler `H:2979-2993`). The job runs `DSN::ExportBoardToSpecctraFile` on `getBoard(m_filename)`. Headless, that is the file on disk, cached in `m_cliBoard` at the first job (`JH:665-680`, `JH:2073-2115`). The CLI has the same exporter as `kicad-cli pcb export specctra`. | **Covered, behaves differently.** Make the edits, `SaveDocumentAs` the `out_board`, then export that file with a fresh server or `kicad-cli pcb export specctra`. A long-lived server would export a stale board on the second `prepare` (B1). |
+| `pcbnew.ExportSpecctraDSN(board, path)` exports the in-memory board after `prepare` strips routing and pour zones, restricts plane layers and clamps net-class vias (`kicad_pcbnew_helper.py:329-377`) | `RunBoardJobExportSpecctraDsn` (`BJ:485-490`, handler `H:2979-2993`). The job runs `DSN::ExportBoardToSpecctraFile` on `getBoard(m_filename)`. Headless, that is the file on disk, cached in `m_cliBoard` at the first job (`JH:665-680`, `JH:2073-2115`). The CLI has the same exporter as `kicad-cli pcb export specctra`. | **Covered, behaves differently (confirmed by the probe).** Make the edits, `SaveDocumentAs` the `out_board`, then export that file with `kicad-cli pcb export specctra` or a fresh server. The in-server job exported the unedited board even after a save (B1). |
 | `prepare` drops placement-only rule areas before the export, because 10.0.8 writes every rule area as a full keepout (`kicad_pcbnew_helper.py:351-358`) | The exporter skips rule areas that allow both tracks and vias (`SE:920`, `SE:1380`) | **Workaround obsolete** on 11. Verify on the RC. |
-| `pcbnew.ImportSpecctraSES(board, ses)` deletes every track, so `finish` keeps the locked copper out and re-adds it (`_reconcile_fixed`, lines 533-548, 574-581) | `ImportSpecctraSession` (`BC:334-354`, handler `H:2142-2186`) works inside the API commit. It removes only unlocked tracks and vias (`SI:353-359`). | **Covered, behaves differently.** Locked copper survives. Whether Freerouting's session still echoes the fixed wiring, which would duplicate it, needs the probe; `_reconcile_fixed` then becomes a client-side dedupe through `DeleteItems`. |
-| `_sanitize_ses_placement` removes `(place REF**_n)` entries so that an unknown reference does not abort the whole import (lines 468-500) | Unknown references, layers and padstacks are counted in `skipped_count` instead of aborting (`SI:366-387`, `BC:348-354`) | **Workaround obsolete.** Read `skipped_count` and `report`. |
+| `pcbnew.ImportSpecctraSES(board, ses)` deletes every track, so `finish` keeps the locked copper out and re-adds it (`_reconcile_fixed`, lines 533-548, 574-581) | `ImportSpecctraSession` (`BC:334-354`, handler `H:2142-2186`) works inside the API commit. It removes only unlocked tracks and vias (`SI:353-359`). | **Covered, behaves differently.** Locked copper survives. The probe imported a `pico_evb` session cleanly (no duplicates; the board had no locked copper). Session wires of type `protect` come back locked. Whether the session echoes pre-existing fixed wiring is still open; if it does, `_reconcile_fixed` becomes a client-side dedupe through `DeleteItems`. |
+| `_sanitize_ses_placement` removes `(place REF**_n)` entries so that an unknown reference does not abort the whole import (lines 468-500) | Unknown references, layers and padstacks are counted in `skipped_count` instead of aborting (`SI:366-387`, `BC:348-354`) | **Workaround obsolete.** The probe got `skipped_count` 3 and a one-line report on `pico_evb`, and the rest of the session imported. |
 | `_restore_via_drills` puts back drills that the importer cleared when they equal the Default net class drill (lines 503-530) | Still there: `if( drill_diam_iu == aViaDrillDefault ) drill_diam_iu = UNDEFINED_DRILL_DIAMETER;` (`SI:217`) | **Still needed.** Port it with `GetItems(KOT_PCB_VIA)` plus `UpdateItems` on `PadStack.drill` (`BT:414`, `BT:444`). |
 | `ZONE_FILLER(board).Fill(board.Zones())` after the import | `RefillZones`, synchronous in headless sessions (`BC:361-372`), or `StartRefillZonesTask` (`BK:36`) | **Covered** |
 
@@ -363,6 +388,8 @@ Work that can start now, without touching the production path:
   from the protos and drop `--idle-exit`. Its "capable" check would otherwise report a working
   backend that fails on stock 10.99.
 - **Running the manual probe workflow every few weeks,** to catch API churn early.
+
+The probe workflow is cheap: one live run took under 20 minutes, most of it Freerouting.
 
 Not a trigger: KiCad 11.0 final (about Feb 2027). That is when the API is declared stable, but
 waiting until then wastes the RC window. Also not a trigger: a third-party claim, or a fork

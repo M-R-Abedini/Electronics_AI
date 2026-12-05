@@ -139,6 +139,7 @@ class Probe:
 
     def step(self, name: str, fn) -> Any:
         t0 = time.monotonic()
+        print(f"[probe] {name} ...", flush=True)
         try:
             value = fn()
             self.report["steps"][name] = {"ok": True, "s": round(time.monotonic() - t0, 3), "result": value}
@@ -191,23 +192,45 @@ class Probe:
         cli = Path(self.args.kicad_root) / "bin" / ("kicad-cli.exe" if os.name == "nt" else "kicad-cli")
         sock = self.work / "state" / "api.sock"
         env = isolated_env(Path(self.args.kicad_root), self.work)
+        self.cli, self.env = cli, env
+        # Server output goes to files: through a pipe its stdout is block-buffered, so waiting for the
+        # "listening at" banner can hang forever. Readiness is detected by a successful GetVersion.
+        log_out = open(self.work / "server.stdout.log", "wb")  # noqa: SIM115  # closed in finally
+        log_err = open(self.work / "server.stderr.log", "wb")  # noqa: SIM115
+        t0 = time.monotonic()
         proc = subprocess.Popen([str(cli), "api-server", "--socket", str(sock), str(copy)], env=env,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                stdin=subprocess.DEVNULL, stdout=log_out, stderr=log_err)
         try:
-            line = proc.stdout.readline().decode(errors="replace").strip() if proc.stdout else ""
-            self.report["server_banner"] = line
-            uri = line.split("listening at ", 1)[1].strip() if "listening at " in line else f"ipc://{sock}"
-            if not uri.startswith("ipc://"):
-                uri = f"ipc://{uri}"
-            self.ipc = Ipc(Path(self.args.desc), uri)
+            uri = f"ipc://{sock}"
+            last: Exception | None = None
+            deadline = time.monotonic() + self.args.start_timeout
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"api-server exited with {proc.returncode}")
+                try:
+                    ipc = Ipc(Path(self.args.desc), uri, timeout_ms=5_000)
+                    ipc.call(ipc.new("kiapi.common.commands.GetVersion"))
+                    ipc.sock.recv_timeout = 600_000
+                    self.ipc = ipc
+                    break
+                except Exception as exc:  # noqa: BLE001  # not listening yet
+                    last = exc
+                    time.sleep(0.5)
+            else:
+                raise TimeoutError(f"api-server not reachable at {uri}: {last}")
+            self.report["server_ready_s"] = round(time.monotonic() - t0, 2)
             self._steps(copy)
         finally:
             proc.terminate()
             try:
-                _out, err = proc.communicate(timeout=10)
-                self.report["server_stderr_tail"] = err.decode(errors="replace")[-2000:]
+                proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
+            log_out.close()
+            log_err.close()
+            for name in ("stdout", "stderr"):
+                text = (self.work / f"server.{name}.log").read_bytes().decode(errors="replace")
+                self.report[f"server_{name}_tail"] = text[-2000:]
         return self.report
 
     def _steps(self, copy: Path) -> None:
@@ -250,11 +273,20 @@ class Probe:
         self.step("save_document", lambda: ipc.call(ipc.new("kiapi.common.commands.SaveDocument",
                                                             document=self.doc)) and True)
         self.step("dsn_after_save", lambda: self.export_dsn("2_moved_saved.dsn"))
-        lines = {n: place_line(self.out / n, ref) for n in ("0_baseline.dsn", "1_moved_unsaved.dsn",
-                                                             "2_moved_saved.dsn")}
+
+        def cli_export():  # the B1 workaround: a separate kicad-cli process reads the saved file
+            res = subprocess.run([str(self.cli), "pcb", "export", "specctra", "-o", str(self.out / "3_cli_saved.dsn"),
+                                  str(copy)], env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
+                                 text=True, timeout=300, check=False)
+            return {"returncode": res.returncode, "stderr": res.stderr[-500:]}
+
+        self.step("dsn_cli_after_save", cli_export)
+        names = ("0_baseline.dsn", "1_moved_unsaved.dsn", "2_moved_saved.dsn", "3_cli_saved.dsn")
+        lines = {n: place_line(self.out / n, ref) for n in names}
         self.report["dsn_place_lines"] = lines
         self.report["dsn_sees_unsaved_edit"] = lines["1_moved_unsaved.dsn"] != lines["0_baseline.dsn"]
         self.report["dsn_sees_saved_edit"] = lines["2_moved_saved.dsn"] != lines["0_baseline.dsn"]
+        self.report["cli_dsn_sees_saved_edit"] = lines["3_cli_saved.dsn"] != lines["0_baseline.dsn"]
 
         def flip():
             req = ipc.new("kiapi.board.commands.FlipItems", direction=BFD_LEFT_RIGHT)
@@ -269,13 +301,20 @@ class Probe:
         ses = Path(self.args.ses).resolve() if self.args.ses else None
         if ses is None and self.args.freerouting_jar and self.args.java:
             ses = self.out / "routed.ses"
-            dsn = self.out / "2_moved_saved.dsn"
-            self.step("freerouting", lambda: subprocess.run(
-                [self.args.java, "-Djava.awt.headless=true", "-jar", self.args.freerouting_jar, "-de", str(dsn),
-                 "-do", str(ses), "-mp", str(self.args.passes), f"--user_data_path={self.work / 'fr'}",
-                 "--gui.enabled=false", "--api_server.enabled=false", "--mcp_server.enabled=false", "-da",
-                 "--usage_and_diagnostic_data.disable_analytics=true", "--profile.allow_telemetry=false"],
-                capture_output=True, text=True, timeout=self.args.route_timeout, check=False).returncode)
+            # route the DSN that matches the saved board (the in-server job may export a cached one)
+            dsn = self.out / ("3_cli_saved.dsn" if (self.out / "3_cli_saved.dsn").is_file() else "2_moved_saved.dsn")
+
+            def route():
+                res = subprocess.run(
+                    [self.args.java, "-Djava.awt.headless=true", "-jar", self.args.freerouting_jar, "-de", str(dsn),
+                     "-do", str(ses), "-mp", str(self.args.passes), f"--user_data_path={self.work / 'fr'}",
+                     "--gui.enabled=false", "--api_server.enabled=false", "--mcp_server.enabled=false", "-da",
+                     "--usage_and_diagnostic_data.disable_analytics=true", "--profile.allow_telemetry=false"],
+                    capture_output=True, text=True, timeout=self.args.route_timeout, check=False)
+                return {"dsn": dsn.name, "returncode": res.returncode, "ses_bytes": ses.stat().st_size
+                        if ses.is_file() else 0, "log_tail": (res.stdout + res.stderr)[-800:]}
+
+            self.step("freerouting", route)
         if ses is not None and ses.is_file():
             before = {k: len(self.items(k)) for k in ("track", "arc", "via")}
 
@@ -336,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--java")
     ap.add_argument("--passes", type=int, default=3)
     ap.add_argument("--route-timeout", type=int, default=900)
+    ap.add_argument("--start-timeout", type=int, default=180, help="seconds to wait for the server")
     args = ap.parse_args(argv)
     if "10.0" in Path(args.kicad_root).as_posix().split("/"):
         ap.error("refusing to run against a KiCad 10.0 install; point --kicad-root at a 10.99/11 tree")
