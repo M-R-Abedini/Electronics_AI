@@ -1,0 +1,85 @@
+name: KiCad 11 IPC probe (manual)
+# Measures what the newest upstream KiCad 10.99 nightly's headless IPC API can do for the placer
+# (docs/KICAD11_IPC_COVERAGE.md). Manual only and never a required check: it downloads a nightly,
+# so its result says something about KiCad master, not about this repository.
+# The installer is unpacked with 7-Zip, never run, and the probe only opens a copy of a demo board
+# that ships inside the nightly itself.
+on:
+  workflow_dispatch:
+    inputs:
+      route:
+        description: "Route the exported DSN with Freerouting 2.5.0 and test ImportSpecctraSession"
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    env:
+      FREEROUTING_SHA256: f6f51bb02245e8e717f9359bd260cc9c5c0b1bc0acc8b7cb2cd5b8ffeb5de3c7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install IPC client dependencies
+        run: python -m pip install pynng protobuf grpcio-tools
+      - name: Download and unpack the newest nightly (lite)
+        shell: pwsh
+        run: |
+          $page = (Invoke-WebRequest -UseBasicParsing https://downloads.kicad.org/kicad/windows/explore/nightlies).Content
+          $m = [regex]::Match($page, 'https://downloads\.kicad\.org/kicad/windows/explore/nightlies/download/(kicad-nightly-10\.99\.[0-9]+\.g([0-9a-f]+)-x86_64-lite\.exe)')
+          if (-not $m.Success) { throw "no x86_64 lite nightly listed" }
+          $file = $m.Groups[1].Value
+          "NIGHTLY=$file" | Out-File -Append $env:GITHUB_ENV
+          "KICAD_SHA=$($m.Groups[2].Value)" | Out-File -Append $env:GITHUB_ENV
+          Invoke-WebRequest -UseBasicParsing $m.Value -OutFile "$env:RUNNER_TEMP\nightly.exe"
+          7z x -y "-o$env:RUNNER_TEMP\k1099" "$env:RUNNER_TEMP\nightly.exe" | Select-Object -Last 3
+          Get-FileHash "$env:RUNNER_TEMP\nightly.exe" -Algorithm SHA256
+      - name: Build the API descriptor from the nightly's own protos
+        shell: pwsh
+        run: |
+          git init -q "$env:RUNNER_TEMP\kicad-src"
+          git -C "$env:RUNNER_TEMP\kicad-src" remote add origin https://github.com/KiCad/kicad-source-mirror.git
+          git -C "$env:RUNNER_TEMP\kicad-src" sparse-checkout set api/proto
+          $sha = gh api "repos/KiCad/kicad-source-mirror/commits/$env:KICAD_SHA" --jq .sha
+          git -C "$env:RUNNER_TEMP\kicad-src" fetch -q --depth 1 --filter=blob:none origin $sha
+          git -C "$env:RUNNER_TEMP\kicad-src" checkout -q FETCH_HEAD
+          $wkt = python -c "import grpc_tools, os; print(os.path.join(os.path.dirname(grpc_tools.__file__), '_proto'))"
+          Push-Location "$env:RUNNER_TEMP\kicad-src\api\proto"
+          $protos = Get-ChildItem -Recurse -Filter *.proto | ForEach-Object { (Resolve-Path -Relative $_.FullName).TrimStart('.', '\').Replace('\', '/') }
+          python -m grpc_tools.protoc -I . -I $wkt --include_imports "--descriptor_set_out=$env:RUNNER_TEMP\api.desc" @protos
+          Pop-Location
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/setup-java@v4
+        if: ${{ inputs.route }}
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Fetch Freerouting 2.5.0 (pinned hash)
+        if: ${{ inputs.route }}
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -UseBasicParsing https://github.com/freerouting/freerouting/releases/download/v2.5.0/freerouting-2.5.0.jar -OutFile "$env:RUNNER_TEMP\freerouting.jar"
+          $h = (Get-FileHash "$env:RUNNER_TEMP\freerouting.jar" -Algorithm SHA256).Hash.ToLower()
+          if ($h -ne $env:FREEROUTING_SHA256) { throw "freerouting hash $h does not match the pin" }
+      - name: Run the probe on the nightly's pic_programmer demo
+        shell: pwsh
+        run: |
+          $route = @()
+          if ("${{ inputs.route }}" -eq "true") {
+            $route = @("--freerouting-jar", "$env:RUNNER_TEMP\freerouting.jar", "--java", (Get-Command java).Source)
+          }
+          python -I scripts/kicad11_ipc_probe.py --kicad-root "$env:RUNNER_TEMP\k1099" --desc "$env:RUNNER_TEMP\api.desc" `
+            --board "$env:RUNNER_TEMP\k1099\share\kicad\demos\pic_programmer\pic_programmer.kicad_pcb" `
+            --out probe_out @route
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: kicad11-ipc-probe-${{ env.NIGHTLY }}
+          path: probe_out
+          if-no-files-found: warn
