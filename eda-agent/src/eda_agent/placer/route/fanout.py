@@ -669,14 +669,30 @@ def traps_pads(board: Board, fixed: list[dict], tracks: list[dict], vias: list[d
     eff_res = float(res) if res is not None else min(0.075, max(0.03, gen_width / 3.0))
     pts = [p for t in tracks for p in t["points"]] + [(v["x"], v["y"]) for v in vias]
     xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-    win = Window(board, (min(xs) - margin_mm, min(ys) - margin_mm, max(xs) + margin_mm, max(ys) + margin_mm),
-                 outer, res=eff_res)
+    wx0, wy0, wx1, wy1 = min(xs) - margin_mm, min(ys) - margin_mm, max(xs) + margin_mm, max(ys) + margin_mm
+    win = Window(board, (wx0, wy0, wx1, wy1), outer, res=eff_res)
     escape_rule = PairRule(width=gen_width, gap=gen_clear, clearance=gen_clear,
                            via_d=min(rule.via_d, gen_via_d), via_drill=min(rule.via_drill, gen_drill))
+    hole_clr = float(board.rules.get("hole_to_hole", 0.0) or 0.0)
+    fpad = max(2.5, escape_rule.clearance + escape_rule.via_d + hole_clr)
+    local_fixed = []
+    for item in fixed:
+        if "points" in item:
+            ipts = item["points"]
+            r = 0.5 * float(item.get("width") or 0.2) + fpad
+            ixs = [p[0] for p in ipts]
+            iys = [p[1] for p in ipts]
+            if max(ixs) + r < wx0 or min(ixs) - r > wx1 or max(iys) + r < wy0 or min(iys) - r > wy1:
+                continue
+        else:
+            r = 0.5 * float(item.get("diameter") or 0.6) + fpad
+            ix, iy = float(item["x"]), float(item["y"])
+            if ix + r < wx0 or ix - r > wx1 or iy + r < wy0 or iy - r > wy1:
+                continue
+        local_fixed.append(item)
     blocked_drills = np.zeros((win.ny, win.nx), bool)
-    _block_drills(win, blocked_drills, existing_holes(board, fixed), escape_rule.via_drill,
-                  board.rules.get("hole_to_hole", 0.0))
-    exits = Exits(board, win, escape_rule, fixed, own_nets, blocked_drills)
+    _block_drills(win, blocked_drills, existing_holes(board, local_fixed), escape_rule.via_drill, hole_clr)
+    exits = Exits(board, win, escape_rule, local_fixed, own_nets, blocked_drills)
     return exits.closed_in(tracks, vias)
 
 

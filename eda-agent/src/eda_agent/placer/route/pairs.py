@@ -208,6 +208,23 @@ class Window:
     def xy(self, i: int, j: int) -> tuple[float, float]:
         return self.x0 + i * self.res, self.y0 + j * self.res
 
+    def crop(self, x0: float, y0: float, x1: float, y1: float) -> tuple[Window, tuple[int, int, int, int]]:
+        """Return a grid-aligned sub-window sharing numpy slices of ``X``/``Y`` (exact cell parity)."""
+        i0 = max(0, min(self.nx - 1, math.floor((x0 - self.x0) / self.res)))
+        j0 = max(0, min(self.ny - 1, math.floor((y0 - self.y0) / self.res)))
+        i1 = max(i0 + 1, min(self.nx, math.ceil((x1 - self.x0) / self.res) + 1))
+        j1 = max(j0 + 1, min(self.ny, math.ceil((y1 - self.y0) / self.res) + 1))
+        sub = Window.__new__(Window)
+        sub.x0 = self.x0 + i0 * self.res
+        sub.y0 = self.y0 + j0 * self.res
+        sub.res = self.res
+        sub.nx = i1 - i0
+        sub.ny = j1 - j0
+        sub.layers = self.layers
+        sub.X = self.X[j0:j1, i0:i1]
+        sub.Y = self.Y[j0:j1, i0:i1]
+        return sub, (i0, j0, i1, j1)
+
     def raster(self, geom) -> np.ndarray:
         out = np.zeros((self.ny, self.nx), bool)
         if geom is None or geom.is_empty:
@@ -251,15 +268,28 @@ def obstacles(board: Board, win: Window, rule: PairRule, extra: list[dict], *, s
             if pad.drill and pad.kind == "np_thru_hole":
                 for geoms in per.values():
                     geoms.append(g)
+    wx0, wy0 = win.x0, win.y0
+    wx1, wy1 = win.xy(win.nx - 1, win.ny - 1)
     for item in extra:  # fixed copper already on the board (macros, earlier pairs)
         if item.get("net") in skip_copper_nets:
             continue
         if "points" in item:
-            g = LineString(item["points"]).buffer(item["width"] / 2 + rule.clearance + MARGIN_MM)
-            if item["layer"] in per:
-                per[item["layer"]].append(g)
+            if item["layer"] not in per:
+                continue
+            pts = item["points"]
+            pad_r = item["width"] / 2 + rule.clearance + MARGIN_MM
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            if max(xs) + pad_r < wx0 or min(xs) - pad_r > wx1 or max(ys) + pad_r < wy0 or min(ys) - pad_r > wy1:
+                continue
+            g = LineString(pts).buffer(pad_r)
+            per[item["layer"]].append(g)
         else:
-            g = Point(item["x"], item["y"]).buffer(item["diameter"] / 2 + rule.clearance + MARGIN_MM)
+            pad_r = item["diameter"] / 2 + rule.clearance + MARGIN_MM
+            ix, iy = item["x"], item["y"]
+            if ix + pad_r < wx0 or ix - pad_r > wx1 or iy + pad_r < wy0 or iy - pad_r > wy1:
+                continue
+            g = Point(ix, iy).buffer(pad_r)
             for geoms in per.values():
                 geoms.append(g)
     pad_nets = {f"{fp.ref}-{p.number}": p.net for fp in board.footprints for p in fp.pads}
@@ -826,41 +856,63 @@ def _breakout(win: Window, raw: dict[str, np.ndarray], layers, own_copper: list[
     A via is allowed only when the pad and the coupled section are on different layers: then each leg takes
     exactly one, as an expert does next to a fine-pitch IC, and the legs may cross on the pad's layer.
     """
+    (start_xy, sl), (end_xy, el) = start, end
+    # Any legal breakout has length <= BREAKOUT_MAX_MM (6 mm); by the triangle inequality,
+    # cropping to a generous margin around (start_xy, end_xy) preserves every legal path
+    # while avoiding board-wide dilation and A* expansion on blocked breakouts.
+    crop_pad = BREAKOUT_MAX_MM / 2.0 + max(1.5, rule.via_d + rule.clearance)
+    sub_win, (i0, j0, i1, j1) = win.crop(
+        min(start_xy[0], end_xy[0]) - crop_pad,
+        min(start_xy[1], end_xy[1]) - crop_pad,
+        max(start_xy[0], end_xy[0]) + crop_pad,
+        max(start_xy[1], end_xy[1]) + crop_pad,
+    )
+    swx0, swy0 = sub_win.x0, sub_win.y0
+    swx1, swy1 = sub_win.xy(sub_win.nx - 1, sub_win.ny - 1)
     grown = {}
     for lay in layers:
-        m = raw[lay].copy()
+        m = raw[lay][j0:j1, i0:i1].copy()
         for item in own_copper:  # the other leg is an obstacle like any other net
             if "points" in item:
                 if item["layer"] != lay:
                     continue
-                g = LineString(item["points"]).buffer(item["width"] / 2 + rule.clearance + MARGIN_MM)
+                pts = item["points"]
+                pad_r = item["width"] / 2 + rule.clearance + MARGIN_MM
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                if max(xs) + pad_r < swx0 or min(xs) - pad_r > swx1 or max(ys) + pad_r < swy0 or min(ys) - pad_r > swy1:
+                    continue
+                g = LineString(pts).buffer(pad_r)
             else:
-                g = Point(item["x"], item["y"]).buffer(item["diameter"] / 2 + rule.clearance + MARGIN_MM)
-            m |= win.raster(g)
+                pad_r = item["diameter"] / 2 + rule.clearance + MARGIN_MM
+                ix, iy = item["x"], item["y"]
+                if ix + pad_r < swx0 or ix - pad_r > swx1 or iy + pad_r < swy0 or iy - pad_r > swy1:
+                    continue
+                g = Point(ix, iy).buffer(pad_r)
+            m |= sub_win.raster(g)
         grown[lay] = m
-    blocked = {lay: ndimage.binary_dilation(m, structure=_disk(rule.width_for(lay) / 2 / win.res)) for lay, m in grown.items()}
+    blocked = {lay: ndimage.binary_dilation(m, structure=_disk(rule.width_for(lay) / 2 / sub_win.res)) for lay, m in grown.items()}
     if allow_via:
-        union = np.zeros((win.ny, win.nx), bool)
+        union = np.zeros((sub_win.ny, sub_win.nx), bool)
         for m in grown.values():
             union |= m
-        via_blocked = ndimage.binary_dilation(union, structure=_disk(rule.via_d / 2 / win.res))
+        via_blocked = ndimage.binary_dilation(union, structure=_disk(rule.via_d / 2 / sub_win.res))
         if blocked_drills is not None:
-            via_blocked |= blocked_drills
+            via_blocked |= blocked_drills[j0:j1, i0:i1]
         via_ok = (~via_blocked).astype(np.uint8)
     else:
-        via_ok = np.zeros((win.ny, win.nx), np.uint8)
+        via_ok = np.zeros((sub_win.ny, sub_win.nx), np.uint8)
     li = {lay: k for k, lay in enumerate(layers)}
-    (start_xy, sl), (end_xy, el) = start, end
-    si, sj = win.cell(*start_xy)
-    ei, ej = win.cell(*end_xy)
+    si, sj = sub_win.cell(*start_xy)
+    ei, ej = sub_win.cell(*end_xy)
     for i, j, lay in ((si, sj, sl), (ei, ej, el)):
         blocked[lay][j, i] = False
     stack = np.stack([blocked[lay] for lay in layers]).astype(np.uint8)
-    path = core.grid_astar(win.nx, win.ny, len(layers), stack.tobytes(), via_ok.tobytes(),
+    path = core.grid_astar(sub_win.nx, sub_win.ny, len(layers), stack.tobytes(), via_ok.tobytes(),
                            [(si, sj, li[sl])], [(ei, ej, li[el])], VIA_COST, TURN45, TURN90, 2_000_000)
     if path is None:
         return None
-    tracks, vias = _cells_to_copper(win, path, layers, net, rule)
+    tracks, vias = _cells_to_copper(sub_win, path, layers, net, rule)
     if not tracks and not vias:
         lead = _pad_exit_dogleg(start_xy, end_xy)
         if lead:
@@ -871,8 +923,8 @@ def _breakout(win: Window, raw: dict[str, np.ndarray], layers, own_copper: list[
     else:
         first, last = (tracks[0], tracks[-1]) if tracks else (None, None)
         for track, is_start, layer, grid_xy, actual in (
-            (first, True, sl, win.xy(si, sj), start_xy),
-            (last, False, el, win.xy(ei, ej), end_xy),
+            (first, True, sl, sub_win.xy(si, sj), start_xy),
+            (last, False, el, sub_win.xy(ei, ej), end_xy),
         ):
             lead = _pad_exit_dogleg(actual, grid_xy) if is_start else _pad_exit_dogleg(grid_xy, actual)
             if not lead:
