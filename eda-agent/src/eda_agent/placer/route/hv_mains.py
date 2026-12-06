@@ -20,6 +20,7 @@ import re
 from typing import Any
 
 from ..eval.emc_safety import hv_power_and_switch_nets
+from ..eval.legality import rule_area_rects
 from ..ir import Board, Footprint, Pad
 
 MAINS_TARGET_WIDTH_MM = 1.0
@@ -202,11 +203,8 @@ def _route_single_layer_branch(
         lyrs = set(ra.get("layers") or ())
         if lyrs and canon_layer not in lyrs:
             continue
-        for ring in ra.get("polygons") or ():
-            if len(ring) >= 3:
-                xs = [float(pt[0]) for pt in ring]
-                ys = [float(pt[1]) for pt in ring]
-                ko_boxes.append((min(xs), min(ys), max(xs), max(ys)))
+        for kx0, ky0, kx1, ky1 in rule_area_rects(ra):
+            ko_boxes.append((kx0, ky0, kx1, ky1))
 
     nx = int((gx1 - gx0) / GRID_STEP_MM) + 1
     ny = int((gy1 - gy0) / GRID_STEP_MM) + 1
@@ -845,11 +843,8 @@ def _route_power_trunk_branch(
             continue
         if canon_layer not in set(ra.get("layers") or ()):
             continue
-        for ring in ra.get("polygons") or ():
-            if len(ring) >= 3:
-                xs = [p[0] for p in ring]
-                ys = [p[1] for p in ring]
-                ko_boxes.append((min(xs) - hw - 0.1, min(ys) - hw - 0.1, max(xs) + hw + 0.1, max(ys) + hw + 0.1))
+        for kx0, ky0, kx1, ky1 in rule_area_rects(ra, pad_mm=hw + 0.1):
+            ko_boxes.append((kx0, ky0, kx1, ky1))
 
     def _seg_ok(ax: float, ay: float, bx: float, by: float) -> bool:
         for rx0, ry0, rx1, ry1 in ko_boxes:

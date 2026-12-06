@@ -27,6 +27,7 @@ from ..eval.legality import (
     has_opposite_side_copper,
     is_shield_cavity_eligible,
     placement_obstacle_holes,
+    rule_area_rects,
 )
 from ..eval.metrics import PASSIVE_PREFIXES, zone_nets
 from ..geometry import box_union, rotated_box
@@ -461,16 +462,11 @@ def side_obstacle_rects(board: Board, fixed: set[str]) -> list[tuple[float, floa
             side_codes.append(3)
         if not side_codes:
             continue
-        for ring in ra.get("polygons") or ():
-            if len(ring) < 3:
-                continue
-            xs = [float(p[0]) for p in ring]
-            ys = [float(p[1]) for p in ring]
-            bx0, by0, bx1, by1 = min(xs), min(ys), max(xs), max(ys)
+        for bx0, by0, bx1, by1 in rule_area_rects(ra, pad_mm=0.05):
             if bx1 <= bx0 or by1 <= by0:
                 continue
             for sc in side_codes:
-                out.append((bx0 - 0.05, by0 - 0.05, bx1 + 0.05, by1 + 0.05, sc))
+                out.append((bx0, by0, bx1, by1, sc))
     for ref in sorted(fixed):
         if ref not in existing:
             continue

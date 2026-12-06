@@ -226,9 +226,10 @@ def _build_reference_planes(
         ko = ra.get("keepout") or {}
         if not ko.get("zones", False):
             continue
-        ra_poly = _polygon_from_rings(ra.get("polygons") or [])
-        if ra_poly is None:
+        ra_polys = legality.rule_area_polygons(ra)
+        if not ra_polys:
             continue
+        ra_poly = unary_union(ra_polys)
         for lname in ra.get("layers") or ():
             canon = name_to_canon.get(lname, lname)
             if canon in canon_to_idx:
@@ -785,9 +786,10 @@ def audit(board: Board, intent: dict | None = None) -> dict[str, Any]:
         for ra in board.rule_areas:
             if not (ra.get("keepout") or {}).get("zones", False):
                 continue
-            rp = _polygon_from_rings(ra.get("polygons") or [])
-            if rp is None:
+            rp_list = legality.rule_area_polygons(ra)
+            if not rp_list:
                 continue
+            rp = unary_union(rp_list)
             for lname in ra.get("layers") or ():
                 c = name_to_canon.get(lname, lname)
                 if c in canon_to_idx:

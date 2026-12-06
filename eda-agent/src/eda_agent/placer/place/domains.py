@@ -64,12 +64,9 @@ def decompose_isolated_domains(
         layers = {lmap.get(lname, lname) for lname in (ra.get("layers") or ())}
         if "F.Cu" not in layers:
             continue
-        for ring in ra.get("polygons") or ():
-            if len(ring) >= 3:
-                p = Polygon(ring)
-                p = p if p.is_valid else p.buffer(0)
-                if not p.is_empty and p.area > 1.0:
-                    moat_polys.append(p)
+        for p in legality.rule_area_polygons(ra):
+            if p.area > 1.0:
+                moat_polys.append(p)
     if not moat_polys:
         return None
 

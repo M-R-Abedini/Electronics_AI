@@ -7,11 +7,16 @@ import math
 import re
 from dataclasses import asdict, replace
 
-from shapely.geometry import LineString, Point, Polygon
+from shapely.geometry import LineString, Point
 from shapely.geometry import box as shapely_box
 from shapely.ops import nearest_points, unary_union
 
-from ..eval.legality import _pad_polygon, board_polygon, courtyard_polygon
+from ..eval.legality import (
+    _pad_polygon,
+    board_polygon,
+    courtyard_polygon,
+    rule_area_polygons,
+)
 from ..geometry import rotated_box, transform
 from ..intent import model
 from ..ir import Board
@@ -137,7 +142,7 @@ def _fits_access(fp, access, outline, occupied, keepout):
 
 
 def _area(row: dict):
-    return unary_union([Polygon(ring).buffer(0) for ring in row["polygons"] if len(ring) >= 3])
+    return unary_union(rule_area_polygons(row))
 
 
 def evidence(board: Board, intent: dict, refs: set[str] | None = None) -> dict:

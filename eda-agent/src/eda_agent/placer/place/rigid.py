@@ -7,10 +7,10 @@ import math
 from dataclasses import replace
 
 from shapely import STRtree
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString
 from shapely.ops import unary_union
 
-from ..eval.legality import board_polygon, check, courtyard_polygon
+from ..eval.legality import board_polygon, check, courtyard_polygon, rule_area_polygons
 from ..eval.metrics import critical_loops_intent, crossings
 from ..geometry import box_overlap_area, rotate, rotated_box, transform
 from ..ir import Board, is_ground_net
@@ -325,10 +325,10 @@ def corridors(board: Board, macros: dict[int, Macro]) -> dict:
     tree = STRtree([shape for _, shape in shapes])
     outline = board_polygon(board)
     layer_names = {layer.name: layer.canonical for layer in board.copper_layers}
-    keepouts = {side: unary_union([Polygon(ring).buffer(0) for area in board.rule_areas
+    keepouts = {side: unary_union([poly for area in board.rule_areas
                                   if area["keepout"].get("tracks") and any(
                                       layer_names.get(layer, layer) == f"{side}.Cu" for layer in area["layers"])
-                                  for ring in area["polygons"] if len(ring) >= 3]) for side in ("F", "B")}
+                                  for poly in rule_area_polygons(area)]) for side in ("F", "B")}
     by_net = {}
     for macro in macros.values():
         anchor = board.fp(macro.parts[0].ref)

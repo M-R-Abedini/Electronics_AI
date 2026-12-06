@@ -13,7 +13,7 @@ from shapely.ops import unary_union
 from shapely.prepared import prep
 
 from ...units import MM_PER_MIL, OZ_TO_MILS
-from ..eval.legality import board_polygon
+from ..eval.legality import board_polygon, rule_area_polygons
 from ..ir import Board, Footprint, Pad
 from .copper import (
     copper_separated,
@@ -107,8 +107,9 @@ def plan_power_link(board: Board, source: tuple[Footprint, Pad], destination: tu
     )
     raw = obstacles(board, win, rule, fixed, skip_pad_nets={net}, skip_copper_nets={net})
     keepouts = [
-        Polygon(area["polygons"][0], area["polygons"][1:])
-        for area in board.rule_areas if layer in area["layers"] and area["keepout"]["tracks"] and area["polygons"]
+        poly
+        for area in board.rule_areas if layer in area["layers"] and area["keepout"]["tracks"]
+        for poly in rule_area_polygons(area)
     ]
     for polygon in keepouts:
         raw[layer] |= win.raster(polygon)
@@ -322,8 +323,9 @@ class _Site:
         ]
         solder_pads = [g for _, g, _, _ in solder_pads_by_layer]
         keepouts = [
-            (area["layers"], area["keepout"], Polygon(area["polygons"][0], area["polygons"][1:]))
-            for area in board.rule_areas if area["polygons"]
+            (area["layers"], area["keepout"], poly)
+            for area in board.rule_areas
+            for poly in rule_area_polygons(area)
         ]
         graphics = [
             (
@@ -928,8 +930,9 @@ def plan_qfn_thermal_vias(
             ]
             other_pad_union = prep(unary_union(other_pads)) if other_pads else None
             keepouts_v = [
-                Polygon(a["polygons"][0], a["polygons"][1:])
-                for a in board.rule_areas if a.get("polygons") and a.get("keepout", {}).get("vias")
+                poly
+                for a in board.rule_areas if a.get("keepout", {}).get("vias")
+                for poly in rule_area_polygons(a)
             ]
             via_ko = prep(unary_union(keepouts_v)) if keepouts_v else None
             holes = existing_holes(board, cur_fixed)
