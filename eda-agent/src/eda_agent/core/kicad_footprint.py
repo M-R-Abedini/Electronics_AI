@@ -225,3 +225,57 @@ def build_footprint(name: str, pads: list[dict[str, Any]],
         lines.append(_pad_sexpr(p))
     lines.append(")")
     return "\n".join(lines) + "\n"
+
+
+def footprint_extent(mod_text: str) -> dict[str, Any] | None:
+    """Local courtyard box, pad count and minimum pad pitch of a ``.kicad_mod`` footprint.
+
+    The box is ``(x0, y0, x1, y1)`` in footprint coordinates, taken from the front courtyard
+    (``F.CrtYd``) graphics; without a courtyard, from the pads plus a 0.25 mm margin. Returns None
+    when neither exists. Used to size a new board from its real parts.
+    """
+    import math
+    import re
+
+    num = r"(-?\d+(?:\.\d+)?)"
+    pts: list[tuple[float, float]] = []
+    for m in re.finditer(r"\(fp_(?:line|rect|poly|circle|arc)\b", mod_text):
+        end = _block_end(mod_text, m.start())
+        block = mod_text[m.start():end] if end > 0 else ""
+        if '"F.CrtYd"' not in block:
+            continue
+        if block.startswith("(fp_circle"):
+            c = re.search(rf"\(center\s+{num}\s+{num}\)", block)
+            e = re.search(rf"\(end\s+{num}\s+{num}\)", block)
+            if c and e:
+                cx, cy = float(c.group(1)), float(c.group(2))
+                r = math.hypot(float(e.group(1)) - cx, float(e.group(2)) - cy)
+                pts += [(cx - r, cy - r), (cx + r, cy + r)]
+            continue
+        pts += [(float(a), float(b)) for a, b in re.findall(rf"\((?:start|end|mid|xy)\s+{num}\s+{num}\)", block)]
+    pads: list[tuple[float, float]] = []
+    pad_pts: list[tuple[float, float]] = []
+    for m in re.finditer(r'\(pad\s+"', mod_text):
+        end = _block_end(mod_text, m.start())
+        block = mod_text[m.start():end] if end > 0 else ""
+        at = re.search(rf"\(at\s+{num}\s+{num}", block)
+        size = re.search(rf"\(size\s+{num}\s+{num}\)", block)
+        if not at:
+            continue
+        px, py = float(at.group(1)), float(at.group(2))
+        pads.append((px, py))
+        half = max(float(size.group(1)), float(size.group(2))) / 2 if size else 0.5
+        pad_pts += [(px - half - 0.25, py - half - 0.25), (px + half + 0.25, py + half + 0.25)]
+    src = pts or pad_pts
+    if not src:
+        return None
+    pitch = 99.0
+    if len(pads) >= 4:
+        for i in range(len(pads)):
+            for j in range(i + 1, len(pads)):
+                d = math.hypot(pads[i][0] - pads[j][0], pads[i][1] - pads[j][1])
+                if 0.12 < d < pitch:
+                    pitch = d
+    xs = [p[0] for p in src]
+    ys = [p[1] for p in src]
+    return {"box": (min(xs), min(ys), max(xs), max(ys)), "pads": len(pads), "pitch": pitch}

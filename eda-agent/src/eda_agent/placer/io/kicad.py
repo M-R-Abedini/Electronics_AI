@@ -469,6 +469,12 @@ def write_board(src: str | Path, board: Board, dst: str | Path, *, strip_routing
         load_path = _upgrade_legacy_copy(src, Path(tmp), legacy_info) if _legacy_file(src) else src
         run_helper("place", load_path, placement, dst, mode, result_path, silk_arg)
         result = json.loads(result_path.read_text(encoding="utf-8"))
+        if board.outline_change:
+            spec = Path(tmp) / "outline.json"
+            spec.write_text(json.dumps(board.outline_change), encoding="utf-8")
+            outline_result = Path(tmp) / "outline_result.json"
+            run_helper("set_outline", dst, spec, outline_result)
+            result["outline_change"] = json.loads(outline_result.read_text(encoding="utf-8"))
         if legacy_info:
             result["legacy_upgrade"] = legacy_info
     if (strip_routing or strip_zones or unfill_zones or keep_locked_routing) and not preserve_outside_routing:

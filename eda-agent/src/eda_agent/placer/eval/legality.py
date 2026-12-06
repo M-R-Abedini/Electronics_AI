@@ -10,9 +10,11 @@ bug (plan F0b acceptance).
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from itertools import pairwise
 
 from shapely import STRtree
 from shapely.geometry import Point, Polygon
+from shapely.geometry import box as shapely_box
 from shapely.ops import unary_union
 from shapely.prepared import prep
 
@@ -155,6 +157,132 @@ def board_polygon(board: Board) -> Polygon | None:
         _BOARD_POLY_CACHE.clear()
     _BOARD_POLY_CACHE[key] = res
     return res
+
+
+def _iter_valid_polygons(geom) -> list[Polygon]:
+    if geom is None or geom.is_empty:
+        return []
+    if not geom.is_valid:
+        geom = geom.buffer(0)
+    if geom.is_empty:
+        return []
+    if geom.geom_type == "Polygon":
+        return [geom] if geom.area > 1e-6 else []
+    if hasattr(geom, "geoms"):
+        out: list[Polygon] = []
+        for sub in geom.geoms:
+            out.extend(_iter_valid_polygons(sub))
+        return out
+    return []
+
+
+def rule_area_polygons(area: dict) -> list[Polygon]:
+    """Return exact rule-area polygons preserving interior holes from ``outline_components``.
+
+    KiCad keepout zones with holes (such as perimeter edge-keepout picture frames) store
+    their exterior+interior rings in ``outline_components``, whereas ``polygons`` carries
+    outer rings only. Falls back to ``polygons`` for synthetic rule areas without holes.
+    """
+    comps = area.get("outline_components") or ()
+    polys: list[Polygon] = []
+    if comps:
+        for comp in comps:
+            outer = comp.get("outer") or ()
+            if len(outer) < 3:
+                continue
+            holes = [h for h in (comp.get("holes") or ()) if len(h) >= 3]
+            polys.extend(_iter_valid_polygons(Polygon(outer, holes)))
+        if polys:
+            return polys
+    for ring in area.get("polygons") or ():
+        if len(ring) >= 3:
+            polys.extend(_iter_valid_polygons(Polygon(ring)))
+    return polys
+
+
+def _poly_to_rects(poly: Polygon, *, max_bands: int = 64) -> list[tuple[float, float, float, float]]:
+    """Decompose one polygon (possibly with holes) into axis-aligned boxes that keep holes open."""
+    if poly.is_empty or poly.area <= 1e-6:
+        return []
+    ox0, oy0, ox1, oy1 = poly.bounds
+    if ox1 <= ox0 or oy1 <= oy0:
+        return []
+    if not poly.interiors:
+        return [(float(ox0), float(oy0), float(ox1), float(oy1))]
+
+    # Exact 4-strip fast path for an axis-aligned rectangular picture-frame ring (e.g. edge keepout).
+    if len(poly.interiors) == 1:
+        hole_poly = Polygon(poly.interiors[0])
+        hx0, hy0, hx1, hy1 = hole_poly.bounds
+        outer_area = (ox1 - ox0) * (oy1 - oy0)
+        hole_area = (hx1 - hx0) * (hy1 - hy0)
+        if (
+            hole_area > 1e-6
+            and abs(hole_poly.area - hole_area) <= 1e-3 * hole_area
+            and abs((poly.area + hole_poly.area) - outer_area) <= 1e-3 * outer_area
+        ):
+            strips: list[tuple[float, float, float, float]] = []
+            if hy0 > oy0 + 1e-4:
+                strips.append((float(ox0), float(oy0), float(ox1), float(hy0)))
+            if oy1 > hy1 + 1e-4:
+                strips.append((float(ox0), float(hy1), float(ox1), float(oy1)))
+            ym0, ym1 = max(oy0, hy0), min(oy1, hy1)
+            if ym1 > ym0 + 1e-4:
+                if hx0 > ox0 + 1e-4:
+                    strips.append((float(ox0), float(ym0), float(hx0), float(ym1)))
+                if ox1 > hx1 + 1e-4:
+                    strips.append((float(hx1), float(ym0), float(ox1), float(ym1)))
+            if strips:
+                return strips
+
+    # General fallback: horizontal scanline band decomposition for multi-hole / arbitrary rings.
+    ys_set = {round(float(y), 4) for _, y in poly.exterior.coords}
+    for hole in poly.interiors:
+        ys_set.update(round(float(y), 4) for _, y in hole.coords)
+    ys = sorted(ys_set)
+    # Subdivide tall bands if needed to keep diagonal edges tight without exceeding max_bands.
+    refined: list[float] = [ys[0]]
+    for y_hi in ys[1:]:
+        y_lo = refined[-1]
+        if y_hi - y_lo <= 1e-4:
+            continue
+        if y_hi - y_lo > 2.0 and len(refined) < max_bands:
+            n_sub = min(max(2, int((y_hi - y_lo) / 1.5)), max_bands - len(refined) + 1)
+            for k in range(1, n_sub):
+                refined.append(y_lo + (y_hi - y_lo) * k / n_sub)
+        refined.append(y_hi)
+    if len(refined) > max_bands + 1:
+        step = (oy1 - oy0) / max_bands
+        refined = [oy0 + k * step for k in range(max_bands + 1)]
+    out: list[tuple[float, float, float, float]] = []
+    for y_lo, y_hi in pairwise(refined):
+        if y_hi - y_lo <= 1e-4:
+            continue
+        band = poly.intersection(shapely_box(ox0 - 1e-3, y_lo, ox1 + 1e-3, y_hi))
+        for piece in _iter_valid_polygons(band):
+            bx0, by0, bx1, by1 = piece.bounds
+            if bx1 > bx0 + 1e-4 and by1 > by0 + 1e-4:
+                out.append((float(bx0), float(by0), float(bx1), float(by1)))
+    return out
+
+
+def rule_area_rects(area: dict, *, pad_mm: float = 0.0) -> list[tuple[float, float, float, float]]:
+    """Decompose a rule area into axis-aligned obstacle rects that preserve interior holes.
+
+    Solid polygons without holes expand their bounding box directly by ``pad_mm`` so callers
+    remain bit-for-bit identical on non-hollow keepouts (no ``buffer()`` 1e-14 SA drift).
+    """
+    rects: list[tuple[float, float, float, float]] = []
+    for poly in rule_area_polygons(area):
+        if not poly.interiors:
+            bx0, by0, bx1, by1 = poly.bounds
+            if bx1 > bx0 and by1 > by0:
+                rects.append((float(bx0) - pad_mm, float(by0) - pad_mm, float(bx1) + pad_mm, float(by1) + pad_mm))
+            continue
+        geom = poly.buffer(pad_mm, join_style=2) if pad_mm > 0.0 else poly
+        for sub in _iter_valid_polygons(geom):
+            rects.extend(_poly_to_rects(sub))
+    return rects
 
 
 def copper_layer_map(board: Board | None) -> dict[str, str]:
@@ -498,7 +626,10 @@ def check(
         if not area["keepout"].get("footprints"):
             continue
         sides = {"F" if names.get(n) == "F.Cu" else "B" if names.get(n) == "B.Cu" else None for n in area["layers"]}
-        zone = unary_union([Polygon(p) for p in area["polygons"] if len(p) >= 3])
+        ra_polys = rule_area_polygons(area)
+        if not ra_polys:
+            continue
+        zone = unary_union(ra_polys)
         for fp in board.footprints:
             shape = shapes[fp.ref]
             if shape is not None and fp.side in sides and shape.intersection(zone).area > OVERLAP_TOL_MM2:

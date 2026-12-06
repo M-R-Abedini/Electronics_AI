@@ -27,9 +27,8 @@ from ..eval import congestion, legality
 from ..eval.metrics import critical_loops_intent, crossings, hpwl, regularity, rudy
 from ..eval.score import DECAP_BAD_MM, DECAP_GOOD_MM, evaluate
 from ..intent import model
-from ..io.kicad import read_board, write_board
+from ..io.kicad import read_board
 from ..render import Panel, gallery
-from ..route.check import RouteCheckError, route_check
 from ..toolchain import RUNTIME_DIR
 from . import (
     analytical,
@@ -43,6 +42,8 @@ from . import (
     rigid,
     rooms,
 )
+from . import route_chain as route_chain_mod
+from . import sizing as sizing_mod
 
 SA_MOVES_PER_PART = 2500  # declared: adaptive annealing budget scales cleanly across small and >=300-part boards
 SA_MIN_MOVES = 200_000
@@ -75,8 +76,15 @@ DEFAULT_STRATEGY: dict = {
     "closed_loop_repair": "auto",
     "stackup_policy": "locked",
     "compact_outline": False,
+    "auto_size_outline": False,
     "center_on_sheet": False,
     "floorplan_rooms": "auto",
+    # PR 2: move one end of a differential pair that cannot route and keep the move only if a real
+    # trial route closes the pair without collateral damage (place/interface_fit.py)
+    "interface_fit": "off",
+    # PR 5: answer route failures (open pair, supply pads cut off) with local placement changes that a
+    # real trial route must confirm (place/route_repair.py)
+    "route_repair": "off",
 }
 
 
@@ -120,16 +128,20 @@ def normalize_strategy(strategy: dict | None) -> dict:
         raise ValueError(f"unsupported strategy.closed_loop_repair: {out['closed_loop_repair']!r}")
     if out["stackup_policy"] not in ("locked", "propose"):
         raise ValueError(f"unsupported strategy.stackup_policy: {out['stackup_policy']!r}")
+    if out["route_repair"] not in ("auto", "off"):
+        raise ValueError(f"unsupported strategy.route_repair: {out['route_repair']!r}")
+    if out["interface_fit"] not in ("auto", "off"):
+        raise ValueError(f"unsupported strategy.interface_fit: {out['interface_fit']!r}")
     if out["floorplan_rooms"] not in ("auto", "on", "off"):
         raise ValueError(f"unsupported strategy.floorplan_rooms: {out['floorplan_rooms']!r}")
     for bkey in ("soft_overlap_phase", "s6a_mains_highways", "s6a_power_first",
-                 "s6a_escape_signals", "compact_outline", "center_on_sheet"):
+                 "s6a_escape_signals", "compact_outline", "auto_size_outline", "center_on_sheet"):
         out[bkey] = bool(out[bkey])
     if out["compact_outline"]:
         # mechanical.compact_outline only edits the in-memory outline; nothing writes Edge.Cuts back,
         # so accepting the flag would record a strategy the delivered board does not have.
         raise ValueError("strategy.compact_outline is not supported by place_board (the outline is never "
-                         "written back); resize Edge.Cuts in KiCad and re-run")
+                         "written back); use strategy.auto_size_outline, or resize Edge.Cuts in KiCad and re-run")
     return out
 
 
@@ -1529,6 +1541,12 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
         side_policy = "expert"
     else:
         cluster_meta = None
+    outline_info = None
+    if eff_strategy["auto_size_outline"]:
+        if cluster_refs is not None or keep_placement or schematic_path is not None:
+            raise ValueError("strategy.auto_size_outline needs a full placement of the existing layout "
+                             "(not cluster_refs, keep_placement or schematic_path)")
+        board, outline_info = sizing_mod.auto_size_outline(board, intent, fixed=problem.fixed_parts(board, intent))
     outside = set(board.placement_anchors) if cluster_refs is not None else set()
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = (Path(out_dir) if out_dir else RUNTIME_DIR / "place" / f"{board.name}-{stamp}").resolve()
@@ -1590,6 +1608,26 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
                         "reference_pro_score": ref_m["placement_pro_score"],
                         "candidate_pro_score": cand_m["placement_pro_score"],
                     }
+        if eff_strategy["interface_fit"] == "auto" and route and cold is None and cluster_refs is None and intent:
+            from . import interface_fit as fit_mod
+
+            fit_trial = fit_mod.make_route_trial(src, intent, eff_strategy, run_dir / "interface_fit",
+                                                 silkscreen_policy=silkscreen_policy, fab_profile=fab_profile)
+            placed, info, fit_report = fit_mod.improve(placed, info, intent=intent,
+                                                       resolve=lambda b: solve(b, **solve_kwargs),
+                                                       route_trial=fit_trial, fixed=set(info["fixed"]))
+            fit_report.pop("_accepted_trial", None)
+            info["interface_fit"] = fit_report
+        if eff_strategy["route_repair"] == "auto" and route and cold is None and cluster_refs is None and intent:
+            from . import interface_fit as fit_mod
+            from . import route_repair as repair_mod
+
+            repair_trial = fit_mod.make_route_trial(src, intent, eff_strategy, run_dir / "route_repair",
+                                                    silkscreen_policy=silkscreen_policy, fab_profile=fab_profile)
+            placed, info, repair_report = repair_mod.repair(placed, info, intent=intent,
+                                                            resolve=lambda b: solve(b, **solve_kwargs),
+                                                            route_trial=repair_trial, fixed=set(info["fixed"]))
+            info["route_repair"] = repair_report
     if cluster_refs is not None:
         relocates = any(row["mode"] == "region" for row in info["mechanical_anchors"])
         if info["movable"] == 0 and not relocates:
@@ -1638,21 +1676,24 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
     )
     def write_trial(candidate, target):
         stats: dict = {}
-        cfg = silk_mod.build_config(candidate, intent, policy=silkscreen_policy,
-                                    fab_profile=fab_profile, dru_rules=dru_rules)
-        path = write_board(src, candidate, target, strip_routing=not eco_preserve, strip_zones=cold is not None,
-                           unfill_zones=not eco_preserve, preserve_outside_routing=eco_preserve,
-                           # keep_placement routes around locked pre-route copper instead of deleting it
-                           keep_locked_routing=keep_placement,
-                           clean_silkscreen=silkscreen_policy != "off", silkscreen_config=cfg, result_out=stats)
+        path = route_chain_mod.write_placed(src, candidate, target, intent=intent, silkscreen_policy=silkscreen_policy,
+                                            fab_profile=fab_profile, dru_rules=dru_rules, eco_preserve=eco_preserve,
+                                            cold=cold is not None, keep_placement=keep_placement, result_out=stats)
         return path, stats
 
     out_board, write_stats = write_trial(placed, run_dir / f"{board.name}.placed.kicad_pcb")
     reviewer = placement_review = None
     time_gate_s = max(300, int(1.5 * int(info.get("movable") or 0)))
+    if outline_info is not None:
+        info["auto_size_outline"] = outline_info
     if reference.source.get("eda") == "kicad":
         reviewer = quality.PlacementReview(reference, intent, info["fixed"], info["mechanical_anchors"],
                                            cold=cold is not None, fab_profile=fab_profile)
+        if outline_info and outline_info.get("applied"):
+            # auto_size_outline moved these edge parts with their edge on purpose: hold them there.
+            for ref in outline_info["moved_with_edge"]:
+                if ref in reviewer.expected:
+                    reviewer.expected[ref] = board.fp(ref)
         out_board, placed, placement_review = review.run(
             out_board, reviewer, run_dir / "review", write_trial, allow_reference=False,
         )
@@ -1691,75 +1732,17 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
             "unfilled_zones": write_stats.get("unfilled_zones"),
         }
     def run_route_trial(artifact, layout, cfg, root):
-        import json
-
-        from ..io.kicad import KiCadAdapterError, lock_routing_copy, run_helper
-        from ..route import s6a as s6a_mod
-
-        trial_silk = {}
-        stage = None
-        route_input = artifact
-
-        def finish_legend(routed_pcb):
-            if not routed_pcb.is_file():
-                return
-            with routed_pcb.open("rb") as artifact_file:
-                if not artifact_file.read(32).lstrip().startswith(b"(kicad_pcb"):
-                    return
-            pr_cfg = root / "post_route_silk_cfg.json"
-            pr_out = root / "post_route_silk_out.json"
-            pr_cfg.write_text(json.dumps(cfg), encoding="utf-8")
-            run_helper("clean_silkscreen", routed_pcb, pr_cfg, routed_pcb, pr_out)
-            result = json.loads(pr_out.read_text(encoding="utf-8"))
-            if isinstance(result, dict) and not result.get("skipped"):
-                texts = result.pop("post_texts", [])
-                trial_silk.update(result, post_route_via_fixup=True, density=cfg["density"],
-                                  audit=silk_mod.audit_texts(texts, fab_profile=fab_profile, rules=layout.rules,
-                                                             board=layout, dru_rules=dru_rules))
-
-        root.mkdir(parents=True, exist_ok=True)
-        from ..route import s6b as s6b_mod
-
-        try:
-            # One chain on files: S6b planes -> S6a copper on the S6b board -> route_check on the S6a board.
-            if not eco_preserve and eff_strategy["stackup_policy"] == "propose":
-                route_input, staged = s6b_mod.stage_planes(route_input, root / "s6b", intent)
-                s6b_state.update(staged)
-            if eco_preserve:
-                route_input = lock_routing_copy(artifact, root / f"{board.name}.eco_locked.kicad_pcb")
-            elif s6a:
-                stage = s6a_mod.apply_to_board(
-                    route_input,
-                    intent,
-                    root / "s6a",
-                    escape_signals=eff_strategy["s6a_escape_signals"],
-                    microvia=eff_strategy["s6a_microvia"],
-                    power_first=eff_strategy["s6a_power_first"],
-                    mains_highways=eff_strategy["s6a_mains_highways"],
-                )
-                if stage["applied"] and stage["s6a_board"]:
-                    route_input = Path(stage["s6a_board"])
-            result = route_check(route_input, out_dir=root / "route", reference_board=src,
-                                 router_timeout_s=router_timeout_s, intent=intent,
-                                 restrict_hv_power_outer=(eff_strategy["hv_outer_only"] != "off"),
-                                 fast_net_layer_lock=eff_strategy["fast_net_layer_lock"],
-                                 closed_loop_repair=eff_strategy["closed_loop_repair"],
-                                 **({"postprocess": finish_legend} if reviewer and silkscreen_policy != "off" else {}))
-            routed_path = Path(result["artifacts"]["routed_board"])
-            if reviewer is None and silkscreen_policy != "off":
-                finish_legend(routed_path)
-            saved = read_board(routed_path, **({"include_fill": True} if reviewer else {}))
-            summary = None
-            if stage is not None:
-                summary = {k: v for k, v in stage.items() if k not in ("live_taps", "report")}
-                if stage["applied"] and stage["live_taps"]:
-                    summary["tap_fill_after_ses"] = s6a_mod.verify_taps_after_route(routed_path, stage["live_taps"])
-            return result, saved, summary, trial_silk, None
-        except s6b_mod.S6bError as exc:
-            s6b_state["error"] = str(exc)
-            return None, None, None, {}, f"S6b: {exc}"
-        except (RouteCheckError, KiCadAdapterError) as exc:
-            return None, None, None, {}, str(exc)
+        # The same chain the benchmarks run (route_chain): S6b -> S6a -> route_check -> legend.
+        chain = route_chain_mod.route_chain(
+            artifact, src=src, intent=intent, strategy=eff_strategy, out_root=root, board_name=board.name,
+            router_timeout_s=router_timeout_s, s6a=s6a, eco_preserve=eco_preserve,
+            legend=({"cfg": cfg, "layout": layout, "fab_profile": fab_profile, "dru_rules": dru_rules}
+                    if silkscreen_policy != "off" else None),
+            legend_in_route=reviewer is not None, include_fill=reviewer is not None,
+        )
+        s6b_state.update(chain["s6b_state"])
+        info["route_chain"] = {"stages": chain["stages"], "settings": chain["settings"]}
+        return chain["result"], chain["saved"], chain["s6a_summary"], chain["silk"], chain["error"]
 
     s6b_state: dict = {}
     routed = routed_board = s6a_summary = route_problem = None

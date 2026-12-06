@@ -31,6 +31,7 @@ class RouterConfig:
     optimizer_threads: int = 1
     copper_to_edge_clearance_um: float | None = None
     hole_clearance_um: float | None = None
+    deterministic: bool = False  # when True, repair sub-passes use pass caps instead of 60 s wall-clock cuts
 
     def flags(self) -> list[str]:
         def b(v: bool) -> str:

@@ -69,7 +69,44 @@ def zone_changes(basis: Board, saved: Board, *, cold: bool = False, allowed_new_
     for uuid, definition in (authorized_new_zones or {}).items():
         if uuid not in before and after.get(uuid) == definition:
             after.pop(uuid)
-    return sorted(uuid for uuid in before.keys() | after.keys() if before.get(uuid) != after.get(uuid))
+    changed = sorted(uuid for uuid in before.keys() | after.keys() if before.get(uuid) != after.get(uuid))
+    clip = _shrunk_outline(basis, saved)
+    if clip is None or not changed:
+        return changed
+    basis_rows = {row["uuid"]: row for row in basis.rule_areas + ([] if cold else basis.zones)}
+    saved_rows = {row["uuid"]: row for row in saved.rule_areas + saved.zones}
+    return [uuid for uuid in changed if not _clipped_to(basis_rows.get(uuid), saved_rows.get(uuid), clip)]
+
+
+def _zone_geometry(row: dict):
+    outlines = row.get("outline_components")
+    if outlines is None:
+        outlines = [{"outer": outer} for outer in row.get("outline", row.get("polygons", []))]
+    return polygon(outlines)
+
+
+def _shrunk_outline(basis: Board, saved: Board):
+    """The saved outline when it is a smaller board inside the basis outline (``auto_size_outline``)."""
+    if basis.outline_box == saved.outline_box:
+        return None
+    before, after = legality.board_polygon(basis), legality.board_polygon(saved)
+    if before is None or after is None or after.is_empty or after.area >= before.area:
+        return None
+    return after if before.buffer(0.01).contains(after) else None
+
+
+def _clipped_to(before: dict | None, after: dict | None, clip) -> bool:
+    """True when ``after`` is exactly ``before`` cut to ``clip`` (or ``before`` lay wholly outside it)."""
+    if before is None:
+        return False
+    expected = _zone_geometry(before).intersection(clip)
+    if after is None:
+        return expected.area < 0.01
+    keys = ("net", "layers", "priority", "name", "locked", "keepout", "settings")
+    if any(sorted(before.get(k) or []) != sorted(after.get(k) or []) if k == "layers" else before.get(k) != after.get(k)
+           for k in keys):
+        return False
+    return expected.symmetric_difference(_zone_geometry(after)).area <= max(0.05, 1e-4 * expected.area)
 
 
 def zone_definitions(board: Board, uuids) -> dict:

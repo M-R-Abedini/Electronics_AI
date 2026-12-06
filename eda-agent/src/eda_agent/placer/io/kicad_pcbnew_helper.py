@@ -3276,6 +3276,65 @@ def upgrade_legacy(board_path, out_board, out_json):
         }, fh)
 
 
+def set_outline(board_path, spec_json, out_json):
+    """Replace the board-level Edge.Cuts with a rectangle and clip every zone and rule area to it.
+
+    Used only by the opt-in ``auto_size_outline`` strategy, on the freshly written placed copy (never
+    the source). Footprint-owned Edge.Cuts (edge cut-outs inside a connector footprint) are kept.
+    A zone or rule area left with no area inside the new outline is deleted; zone fills are
+    invalidated so the next refill pours against the new outline.
+    """
+    with open(spec_json, encoding="utf-8") as fh:
+        spec = json.load(fh)
+    x0, y0, x1, y1 = (float(v) for v in spec["rect"])
+    board = pcbnew.LoadBoard(board_path)
+    if board is None:
+        raise RuntimeError(f"KiCad could not load {board_path}")
+    zones = list(board.Zones())  # taken before any edit: KiCad 10 SWIG crashes listing them afterwards
+    edges = [drw for drw in board.GetDrawings() if drw.GetLayer() == pcbnew.Edge_Cuts]
+    for drw in edges:
+        group = drw.GetParentGroup()
+        if group is not None:  # a group keeps a raw pointer to its members: detach first
+            group.RemoveItem(drw)
+        board.Remove(drw)
+        _KEEP_ALIVE.append(drw)  # the wrapper must outlive the save
+    removed_edges = len(edges)
+    rect = pcbnew.PCB_SHAPE(board)
+    rect.SetShape(pcbnew.SHAPE_T_RECT)
+    rect.SetStart(pcbnew.VECTOR2I(pcbnew.FromMM(x0), pcbnew.FromMM(y0)))
+    rect.SetEnd(pcbnew.VECTOR2I(pcbnew.FromMM(x1), pcbnew.FromMM(y1)))
+    rect.SetLayer(pcbnew.Edge_Cuts)
+    rect.SetWidth(pcbnew.FromMM(0.1))
+    board.Add(rect)
+    clip = pcbnew.SHAPE_POLY_SET()
+    clip.NewOutline()
+    for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+        clip.Append(pcbnew.FromMM(x), pcbnew.FromMM(y))
+    clipped, deleted = [], []
+    for zone in zones:
+        if zone.IsTeardropArea():
+            continue
+        outline = zone.Outline()
+        inside = pcbnew.SHAPE_POLY_SET(outline)
+        inside.BooleanIntersection(clip)
+        uid = zone.m_Uuid.AsString()
+        if inside.OutlineCount() == 0 or inside.Area() <= 0:
+            _safe_delete_zone(board, zone)
+            deleted.append(uid)
+            continue
+        if abs(inside.Area() - outline.Area()) > 1.0:  # nm^2: the zone reached past the new outline
+            # Clip the zone's own polygon in place. SetOutline() would take ownership of a polygon
+            # Python also frees: a double free that crashes KiCad at SaveBoard.
+            outline.BooleanIntersection(clip)
+            clipped.append(uid)
+    _teardrops, unfilled = _invalidate_zone_fill(board)
+    if not pcbnew.SaveBoard(board_path, board):
+        raise RuntimeError("KiCad could not save the resized board")
+    with open(out_json, "w", encoding="utf-8") as fh:
+        json.dump({"rect_mm": [x0, y0, x1, y1], "edge_shapes_replaced": removed_edges,
+                   "zones_clipped": clipped, "zones_deleted": deleted, "zones_unfilled": unfilled}, fh)
+
+
 if __name__ == "__main__":
     _cmd, _args = sys.argv[1], sys.argv[2:]
     {"prepare": prepare, "finish": finish, "sanitize": sanitize, "lock_routing": lock_routing,
@@ -3283,4 +3342,4 @@ if __name__ == "__main__":
      "heal_thermals": heal_thermals, "heal_mask_bridges": heal_mask_bridges, "dump": dump,
      "place": place, "macro_apply": macro_apply, "filled_hits": filled_hits, "refill": refill,
      "clean_silkscreen": clean_silkscreen_cmd, "center_on_sheet": center_on_sheet,
-     "upgrade_legacy": upgrade_legacy}[_cmd](*_args)
+     "upgrade_legacy": upgrade_legacy, "set_outline": set_outline}[_cmd](*_args)

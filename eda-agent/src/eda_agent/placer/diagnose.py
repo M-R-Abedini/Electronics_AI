@@ -13,13 +13,14 @@ from .eval import legality, metrics
 from .eval.score import DECAP_BAD_MM
 from .intent.resolve import IntentError, resolve
 from .io.kicad import read_board
-from .place import escape, problem
+from .place import escape, problem, sizing
 
 _LAYER = re.compile(r"\bon ([\w.]+\.(?:Cu|Mask|SilkS))\b")
 _PIN = re.compile(r"\b[Pp]ad (\S+) \[([^\]]*)\] of (\S+)")
 _DISTANCE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*mm")
 # KiCad 10 applies its extended per-check limit to unconnected items.
 _KICAD_OPEN_LINK_LIMIT = 499
+
 
 
 def _load(path: Path) -> dict:
@@ -569,6 +570,7 @@ def diagnose(
              "suggested_actions": suggested_actions,
              "critique_pipeline": critique_pipeline,
              "utilization": metrics.board_utilization(board),
+             "board_sizing": sizing.board_sizing_report(board),
              "silkscreen": silk_audit,
              "route": {"status": ("settled" if settled else "inconclusive") if stop else "not_run",
                        "stop": stop, "unrouted": unrouted, "localized_open_links": localized,

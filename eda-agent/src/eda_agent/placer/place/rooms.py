@@ -464,14 +464,15 @@ def infer_rooms(
     # Priority 0b: Named KiCad Rule Areas prefixed with ROOM_
     room_areas = [
         ra for ra in board.rule_areas
-        if str(ra.get("name") or "").upper().startswith("ROOM_") and ra.get("polygons")
+        if str(ra.get("name") or "").upper().startswith("ROOM_")
+        and (ra.get("outline_components") or ra.get("polygons"))
     ]
     if room_areas:
         specs = []
         area_polys = []
         for ra in sorted(room_areas, key=lambda x: model.natural_key(str(x.get("name") or ""))):
             rname = str(ra["name"])
-            polys = [Polygon(ring).buffer(0) for ring in ra.get("polygons") or () if len(ring) >= 3]
+            polys = legality.rule_area_polygons(ra)
             if not polys:
                 continue
             u = unary_union(polys)
@@ -1120,8 +1121,8 @@ def partition_board_into_rooms(
     ra_by_name: dict[str, Polygon] = {}
     for ra in board.rule_areas:
         rn = str(ra.get("name") or "")
-        if rn and ra.get("polygons"):
-            ps = [Polygon(ring).buffer(0) for ring in ra["polygons"] if len(ring) >= 3]
+        if rn:
+            ps = legality.rule_area_polygons(ra)
             if ps:
                 u = _largest_poly(unary_union(ps).intersection(usable))
                 if not u.is_empty:
