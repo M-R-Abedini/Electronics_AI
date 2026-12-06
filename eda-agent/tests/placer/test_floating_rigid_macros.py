@@ -188,3 +188,9 @@ def test_blocks_seed_rigid_keeps_crystal_separate_from_mcu_and_fb_away_from_sw()
     members = {p.ref for p in macros[pb.refs.index("Y1")].parts}
     assert members == {"Y1", "C1", "C2"}
     assert all(math.hypot(p.x, p.y) <= 4.0 for p in macros[pb.refs.index("Y1")].parts)
+    collapsed, _ret = rigid.collapse(pb, macros)
+    y_idx = collapsed.refs.index("Y1")
+    # Macro anchored at crystal Y1 must not inherit front_blockers=True from absorbed 0402 load caps.
+    assert collapsed.front_blockers[y_idx] is False
+    # Intra-macro self-affinities (C1->Y1, C2->Y1) must be pruned cleanly.
+    assert all(len({collapsed.pins[p][0] for p in grp}) >= 2 for grp, _w in collapsed.affinities)
