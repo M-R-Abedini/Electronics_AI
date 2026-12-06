@@ -176,8 +176,14 @@ def route_chain(route_input, *, src, intent, strategy: dict, out_root: Path, boa
                              closed_loop_repair=strategy["closed_loop_repair"],
                              **({"postprocess": hook} if hook is not None else {}))
         metrics = result.get("metrics") or {}
-        record("route_check", "ran", "", t0, router_stop=metrics.get("router_stop"),
-               router_passes=metrics.get("router_passes"), deterministic=metrics.get("deterministic"))
+        record(
+            "route_check", "ran", "", t0,
+            router_stop=metrics.get("router_stop"),
+            router_passes=metrics.get("router_passes"),
+            initial_router_stop=metrics.get("initial_router_stop"),
+            initial_router_passes=metrics.get("initial_router_passes"),
+            deterministic=metrics.get("deterministic"),
+        )
         routed_path = Path(result["artifacts"]["routed_board"])
         current = "silk_legend"
         if legend is None:

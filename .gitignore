@@ -29,3 +29,9 @@ docs/benchmarks/h2h_blind_u1_sketch/*/
 docs/benchmarks/h2h_blind_u2/*/
 docs/benchmarks/phase1_*/**/track_*/
 docs/benchmarks/phase1_*/**/source/
+
+# Local developer environments, linter caches, and legacy root IPC folders
+.pixi/
+.ruff_cache/
+/ipc/
+/responses/

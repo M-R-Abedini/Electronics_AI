@@ -763,9 +763,13 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 rr_keepouts, _ = keepouts_from(rr_prep["obstacles"]) if obstacle_keepouts else ([], [])
                 rr_dsn = rr_dir / "route.dsn"
                 rr_dsn.write_text(dsn.add_keepouts(rr_text, rr_keepouts), encoding="utf-8", newline="\n")
-                rr_timeout = min(60, max(20, cfg.timeout_s // 4))
+                if cfg.deterministic:
+                    rr_timeout = cfg.timeout_s
+                    rr_cfg = replace(cfg, timeout_s=rr_timeout, max_passes=cfg.max_passes)
+                else:
+                    rr_timeout = min(60, max(20, cfg.timeout_s // 4))
+                    rr_cfg = replace(cfg, timeout_s=rr_timeout)
                 reroute_budget_s = rr_timeout + 45
-                rr_cfg = replace(cfg, timeout_s=rr_timeout)
                 rr_ses = rr_dir / "route.ses"
                 rr_routed = route(rr_dsn, rr_ses, rr_dir / "freerouting", rr_cfg)
                 if rr_routed.session is not None:
@@ -969,7 +973,12 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
             )
             cl_dsn = cl_dir / "route.dsn"
             cl_dsn.write_text(dsn.add_keepouts(cl_text, keepouts), encoding="utf-8", newline="\n")
-            cl_timeout = min(60, max(20, cfg.timeout_s // 3))
+            if cfg.deterministic:
+                cl_timeout = cfg.timeout_s
+                cl_max_passes = cfg.max_passes
+            else:
+                cl_timeout = min(60, max(20, cfg.timeout_s // 3))
+                cl_max_passes = max(cfg.max_passes, 150)
             reroute_budget_s += cl_timeout + 30
             cl_ses = cl_dir / "route.ses"
             cl_cfg = (
@@ -978,7 +987,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                     timeout_s=cl_timeout,
                     automatic_neckdown=False,
                     fanout=True,
-                    max_passes=max(cfg.max_passes, 150),
+                    max_passes=cl_max_passes,
                 )
                 if straggler_closure
                 else replace(cfg, timeout_s=cl_timeout)
@@ -1258,9 +1267,14 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
         "router_run": final_router_run,
         "router_passes": final_router.passes,
         "router_stop": final_router.stop_reason,
+        "initial_router_passes": routed.passes,
+        "initial_router_stop": routed.stop_reason,
         # pass_limit too: a pass-count budget is load-independent (same board twice, 163 s and 227 s
         # wall: byte-identical session); only a wall-clock stop (timeout/killed) depends on the CPU.
-        "deterministic": final_router.stop_reason in ("converged", "completed", "pass_limit"),
+        "deterministic": (
+            routed.stop_reason in ("converged", "completed", "pass_limit")
+            and final_router.stop_reason in ("converged", "completed", "pass_limit")
+        ),
         "pass_unrouted": final_router.pass_unrouted,
         "settled": freerouting_settled(final_router.stop_reason, final_router.pass_unrouted, unrouted),
         "router_internal_violations": final_router.internal_violations,

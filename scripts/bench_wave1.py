@@ -267,7 +267,11 @@ def _route_worker(job: dict[str, Any]) -> dict[str, Any]:
     router_timeout_s = int(job["router_timeout_s"])
     max_passes = int(job.get("max_passes") or 0)
     # neck_width_um is a placeholder: route_check always replaces it with the board minimum width
-    router_cfg = RouterConfig(neck_width_um=0.0, max_passes=max_passes) if max_passes > 0 else None
+    router_cfg = (
+        RouterConfig(neck_width_um=0.0, max_passes=max_passes, deterministic=True)
+        if max_passes > 0
+        else None
+    )
     intent = job["intent"]
     fixed = set(job["fixed"])
     do_route = bool(job["do_route"])
