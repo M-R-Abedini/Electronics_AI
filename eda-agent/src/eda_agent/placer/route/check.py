@@ -490,13 +490,23 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 reroute_after_sanitize: bool = True, prune_dangling: bool = True,
                 inject_gnd_return_vias: bool = True, restrict_hv_power_outer: bool = True,
                 fast_net_layer_lock: str = "auto", closed_loop_repair: str = "auto",
-                postprocess=None) -> dict:
+                postprocess=None, trial_mode: bool = False) -> dict:
     """Route-check ``board``.  ``reference_board`` is the original input whose DRC
     findings count as pre-existing (architecture 8.1.3); it defaults to ``board``
     itself, which is right only when ``board`` *is* the designer's file.  A
     candidate placement must pass its original board here, or violations it
     created would be excused as pre-existing."""
     started = time.monotonic()
+    if trial_mode:
+        # Fast trial-route mode (PR 2A): prepare -> Freerouting (2 passes default) -> finish ->
+        # drc_routed -> 1-pass sanitize_drc + wipeout check; skip heavy repair/heal stages.
+        reroute_after_sanitize = False
+        heal_thermals = False
+        heal_mask_bridges = False
+        prune_dangling = False
+        inject_gnd_return_vias = False
+        closed_loop_repair = "off"
+    max_sanitize_passes = 1 if trial_mode else MAX_SANITIZE_PASSES
     board = Path(board)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     run_dir = (Path(out_dir) if out_dir else RUNTIME_DIR / "route_check" / board.stem / stamp).resolve()
@@ -626,7 +636,12 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     t = tick("prepare", t)
 
     neck = neck_width_um if neck_width_um is not None else round(prepared["min_track_width_mm"] * 1000, 3)
-    cfg = replace(config, neck_width_um=neck) if config else RouterConfig(neck_width_um=neck)
+    if config is not None:
+        cfg = replace(config, neck_width_um=neck)
+    elif trial_mode:
+        cfg = RouterConfig(neck_width_um=neck, max_passes=2, deterministic=True)
+    else:
+        cfg = RouterConfig(neck_width_um=neck)
     if router_timeout_s is not None:
         cfg = replace(cfg, timeout_s=router_timeout_s)
     if cfg.copper_to_edge_clearance_um is None and edge_clr_mm > 0.0:
@@ -672,7 +687,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     vias_before_sanitize = int((finished.get("routing") or {}).get("vias") or 0)
     reroute_budget_s = 0
     if sanitize_drc and initial_router_drc > 0:
-        for pass_idx in range(1, MAX_SANITIZE_PASSES + 1):
+        for pass_idx in range(1, max_sanitize_passes + 1):
             sanitized_violations.extend(attribution.router)
             uuids = _router_item_uuids(attribution.router)
             if not uuids:
@@ -1219,8 +1234,19 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     if postprocess is not None:
         postprocess(out_board)
     final_drc_path = work / "drc_final_saved.json"
-    result = drc.run(out_board, final_drc_path, refill=False)
-    attribution = drc.attribute(result, reference, exclusions=ref_exclusions)
+    if trial_mode and postprocess is None:
+        latest_drc = (
+            work / f"drc_sanitized_{sanitize_info['passes']}.json"
+            if sanitize_info["passes"] > 0
+            else work / "drc_routed.json"
+        )
+        if latest_drc.is_file():
+            shutil.copyfile(latest_drc, final_drc_path)
+        else:
+            final_drc_path.write_text(json.dumps(result, indent=1), encoding="utf-8")
+    else:
+        result = drc.run(out_board, final_drc_path, refill=False)
+        attribution = drc.attribute(result, reference, exclusions=ref_exclusions)
     final_board = read_board(out_board, include_fill=True)
     final_copper = quality.fill_state(final_board)
     generated = [row["uuid"] for row in mask_heal_info.get("added", [])]
@@ -1314,7 +1340,11 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     report = run_report.build(
         kind="route_check",
         inputs=inputs,
-        config={"router": asdict(cfg), "obstacle_keepouts": obstacle_keepouts},
+        config={
+            "router": asdict(cfg),
+            "obstacle_keepouts": obstacle_keepouts,
+            **({"trial_mode": True} if trial_mode else {}),
+        },
         stages={
             "prepare": {k: v for k, v in prepared.items() if k != "obstacles"},
             "layer_roles": [asdict(r) for r in ir.stackup.roles],
