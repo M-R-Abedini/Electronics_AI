@@ -569,6 +569,7 @@ def main() -> int:
                 "route_expert": args.route_expert,
                 "split": meta["split"],
                 "strict_violations": int(info.get("strict_violations", 0)),
+                "pin_count": sum(len(fp.pads) for fp in board.footprints),
             })
 
     # Phase B: Parallel routing + KiCad DRC + senior scorecard (only for changed placements)
@@ -584,8 +585,11 @@ def main() -> int:
                 flush=True,
             )
     else:
+        # Longest-boards-first (by pin count) prevents heavy boards like buspirate6/lvds from
+        # starting at the tail of the pool; final report rows still follow canonical boards_meta order.
+        ordered_jobs = sorted(route_jobs, key=lambda j: (-int(j.get("pin_count") or 0), j["board_id"]))
         with concurrent.futures.ProcessPoolExecutor(max_workers=args.route_workers) as pool:
-            futs = {pool.submit(_route_worker, job): job["board_id"] for job in route_jobs}
+            futs = {pool.submit(_route_worker, job): job["board_id"] for job in ordered_jobs}
             for fut in concurrent.futures.as_completed(futs):
                 res = fut.result()
                 routed_by_id[res["board_id"]] = res
