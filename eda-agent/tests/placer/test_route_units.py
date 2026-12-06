@@ -695,3 +695,45 @@ def test_power_link_joins_tht_decap_to_smd_pin_on_the_smd_layer(monkeypatch):
     board.footprints.append(chip_b)
     track_b, = plan_power_link(board, (chip_b, bottom_pin), (cap, tht), fixed=[])
     assert track_b["layer"] == "B.Cu"
+
+
+def test_load_exclusions_ignores_kicad_nil_uuid_sentinel_for_single_item_violations(tmp_path):
+    """KiCad stores single-item .kicad_pro DRC exclusions with a nil second UUID slot; attribute must still match."""
+    import json
+
+    board_file = tmp_path / "mp1.kicad_pcb"
+    board_file.write_text("(kicad_pcb)\n", encoding="utf-8")
+    pad_uid = "675754b4-73fc-4275-ac5e-21a3a587cdc1"
+    pro = {
+        "board": {
+            "design_settings": {
+                "drc_exclusions": [
+                    [f"items_not_allowed|94539360|75406259|{pad_uid}|00000000-0000-0000-0000-000000000000", ""],
+                    [f"padstack|94448823|75686319|{pad_uid}|00000000-0000-0000-0000-000000000000", ""],
+                ],
+            },
+        },
+    }
+    board_file.with_suffix(".kicad_pro").write_text(json.dumps(pro), encoding="utf-8")
+
+    exclusions = drc.load_exclusions(board_file)
+    assert ("items_not_allowed", frozenset({pad_uid})) in exclusions
+    assert ("padstack", frozenset({pad_uid})) in exclusions
+
+    routed = {
+        "violations": [
+            {
+                "type": "items_not_allowed",
+                "severity": "error",
+                "items": [{"description": "PTH pad 1 [GND] of MP1", "uuid": pad_uid}],
+            },
+            {
+                "type": "padstack",
+                "severity": "error",
+                "items": [{"description": "PTH pad 1 [GND] of MP1", "uuid": pad_uid}],
+            },
+        ],
+    }
+    attr = drc.attribute(routed, {"violations": []}, exclusions=exclusions)
+    assert attr.counts()["new_non_routing"] == 0
+    assert attr.counts()["pre_existing"] == 2

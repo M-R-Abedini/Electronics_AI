@@ -27,6 +27,7 @@ _ROUTING = re.compile(r"^(Track|Via|Arc|Blind/buried via|Micro via|Through via)\
 _NON_COPPER_LAYER = re.compile(r"\.(Silkscreen|Mask|Fab|Courtyard|Paste|CrtYd|User)\b")
 _NET = re.compile(r"\[([^\]]*)\]")
 _PAD_REF = re.compile(r"\b[Pp]ad .* of (\S+)")
+_NIL_UUID = "00000000-0000-0000-0000-000000000000"
 _GATED = ("error",)
 
 
@@ -156,7 +157,7 @@ def load_exclusions(board_path: Path | None) -> set[tuple[str, frozenset[str]]]:
         raw = row[0] if isinstance(row, list) and row else row if isinstance(row, str) else ""
         parts = raw.split("|")
         if len(parts) >= 4 and parts[0]:
-            uuids = frozenset(p for p in parts[3:] if p)
+            uuids = frozenset(p for p in parts[3:] if p and p != _NIL_UUID)
             if uuids:
                 out.add((parts[0], uuids))
     return out
@@ -185,7 +186,9 @@ def _violation_exclusion_key(v: dict) -> tuple[str, frozenset[str]] | None:
     vtype = v.get("type")
     if not vtype:
         return None
-    uuids = frozenset(i["uuid"] for i in v.get("items", []) if i.get("uuid"))
+    uuids = frozenset(
+        i["uuid"] for i in v.get("items", []) if i.get("uuid") and i["uuid"] != _NIL_UUID
+    )
     return (vtype, uuids) if uuids else None
 
 
