@@ -50,7 +50,19 @@ DEFAULT_SA_FLAGS: dict[str, object] = {
     "front_ic_mutual_scale": 1.0,
     "via_gap_3site": False,
     "via_gap_weight": 2.0,
+    "exempt_critical_reg_groups": False,
 }
+CRITICAL_REG_EXEMPT_ROLES: frozenset[str] = frozenset({
+    "decap",
+    "esd",
+    "crystal_load_cap",
+    "crystal_aux",
+    "converter_inductor",
+    "converter_diode",
+    "converter_control",
+    "regulator_input_cap",
+    "regulator_output_cap",
+})
 
 
 def resolve_sa_flags(sa_flags: dict | None = None) -> dict[str, object]:
@@ -68,6 +80,7 @@ def resolve_sa_flags(sa_flags: dict | None = None) -> dict[str, object]:
     out["front_ic_mutual_scale"] = float(out["front_ic_mutual_scale"])
     out["via_gap_3site"] = bool(out["via_gap_3site"])
     out["via_gap_weight"] = float(out["via_gap_weight"])
+    out["exempt_critical_reg_groups"] = bool(out["exempt_critical_reg_groups"])
     return out
 
 
@@ -1575,7 +1588,13 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
         pb.height_zones.append((min(xs_h), min(ys_h), max(xs_h), max(ys_h), sc_h, float(hzv.get("max_height_mm", 0.0))))
     # Build unified physical package-size regularity groups (mixing R/C/L/FB and small signal D
     # of matching body size on the same side, plus a dedicated indicator LED bar group).
+    exempt_crit_reg = bool(resolve_sa_flags(sa_flags)["exempt_critical_reg_groups"])
+
     def _reg_group_key(fp: Footprint, side_str: str) -> tuple[str, str] | None:
+        if exempt_crit_reg:
+            role_v = ((parts_meta_h.get(fp.ref) or {}).get("role") or {}).get("value")
+            if role_v in CRITICAL_REG_EXEMPT_ROLES:
+                return None
         lib_val = f"{fp.lib_id} {fp.value}".lower()
         if fp.prefix in ("D", "LED", "LD") and len(fp.pads) <= 4 and ("led" in lib_val or fp.prefix in ("LED", "LD")):
             return ("led_bar", side_str)

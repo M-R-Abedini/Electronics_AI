@@ -322,3 +322,53 @@ def test_feranec_connector_entry_signal_flow_and_utilization() -> None:
     assert util["available"] is True
     assert util["can_compact"] is True
     assert util["max_side_utilization"] < 0.10
+
+
+def test_sa_flag_exempt_critical_reg_groups_ablation() -> None:
+    """When sa_flags['exempt_critical_reg_groups'] is True, electrical loop roles leave pb.reg_groups."""
+    def _smd0603(ref: str, x: float, net: str) -> Footprint:
+        return Footprint(
+            ref=ref, value="100n", lib_id="C:0603", x=x, y=10.0, rotation=0.0, side="F",
+            pads=[Pad("1", net, (-0.7, 0.0), (0.6, 0.8), layers=("F.Cu",)),
+                  Pad("2", "GND", (0.7, 0.0), (0.6, 0.8), layers=("F.Cu",))],
+            courtyard=Courtyard("file", [_rect(-1.2, -0.7, 1.2, 0.7)]),
+        )
+
+    board = Board(
+        name="reg_exempt_test",
+        footprints=[
+            _smd0603("C1", 5.0, "+3V3"),
+            _smd0603("R1", 10.0, "FB"),
+            _smd0603("R2", 15.0, "SIG1"),
+            _smd0603("R3", 20.0, "SIG2"),
+        ],
+        outline=[Outline(_rect(0.0, 0.0, 40.0, 30.0))],
+        board_area_mm2=1200.0,
+        copper_layers=[CopperLayer("F.Cu", "F.Cu", 0), CopperLayer("B.Cu", "B.Cu", 1)],
+        netclasses=[NetClass("Default", 0.15, 0.2, 0.5, 0.25)],
+        nets=[Net("GND", "Default", 4), Net("+3V3", "Default", 1), Net("FB", "Default", 1),
+              Net("SIG1", "Default", 1), Net("SIG2", "Default", 1)],
+    )
+    board.reindex()
+    derive(board)
+    intent = {
+        "parts": {
+            "C1": {"role": {"value": "decap", "confidence": 1.0}},
+            "R1": {"role": {"value": "converter_control", "confidence": 1.0}},
+            "R2": {"role": {"value": "pull_up", "confidence": 1.0}},
+            "R3": {"role": {"value": "pull_up", "confidence": 1.0}},
+        },
+    }
+    pb_def = problem.build(board, side_policy="top_only", intent=intent, floorplan=True)
+    idx = {r: i for i, r in enumerate(pb_def.refs)}
+    assert pb_def.reg_groups[idx["C1"]] > 0
+    assert pb_def.reg_groups[idx["R1"]] > 0
+
+    pb_ex = problem.build(
+        board, side_policy="top_only", intent=intent, floorplan=True,
+        sa_flags={"exempt_critical_reg_groups": True},
+    )
+    assert pb_ex.reg_groups[idx["C1"]] == 0
+    assert pb_ex.reg_groups[idx["R1"]] == 0
+    assert pb_ex.reg_groups[idx["R2"]] > 0
+    assert pb_ex.reg_groups[idx["R2"]] == pb_ex.reg_groups[idx["R3"]]
