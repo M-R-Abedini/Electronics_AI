@@ -267,9 +267,18 @@ def _poly_to_rects(poly: Polygon, *, max_bands: int = 64) -> list[tuple[float, f
 
 
 def rule_area_rects(area: dict, *, pad_mm: float = 0.0) -> list[tuple[float, float, float, float]]:
-    """Decompose a rule area into axis-aligned obstacle rects that preserve interior holes."""
+    """Decompose a rule area into axis-aligned obstacle rects that preserve interior holes.
+
+    Solid polygons without holes expand their bounding box directly by ``pad_mm`` so callers
+    remain bit-for-bit identical on non-hollow keepouts (no ``buffer()`` 1e-14 SA drift).
+    """
     rects: list[tuple[float, float, float, float]] = []
     for poly in rule_area_polygons(area):
+        if not poly.interiors:
+            bx0, by0, bx1, by1 = poly.bounds
+            if bx1 > bx0 and by1 > by0:
+                rects.append((float(bx0) - pad_mm, float(by0) - pad_mm, float(bx1) + pad_mm, float(by1) + pad_mm))
+            continue
         geom = poly.buffer(pad_mm, join_style=2) if pad_mm > 0.0 else poly
         for sub in _iter_valid_polygons(geom):
             rects.extend(_poly_to_rects(sub))
