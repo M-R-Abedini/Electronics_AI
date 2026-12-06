@@ -226,7 +226,10 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
         macros.update(rigid.compile_array_macros(pb, intent))
     if rigid_blocks and intent:
         groups = {}
-        seeded_poses, _, _ = blocks.seed(pb, intent, _greedy_start(pb), groups=groups)
+        seeded_poses, _, _ = blocks.seed(
+            pb, intent, _greedy_start(pb), groups=groups,
+            allowed_kinds=blocks.RIGID_MACRO_KINDS, density_adaptive_gap=True,
+        )
         block_macros = rigid.compile_macros(pb, seeded_poses, groups)
         used_by_arrays = {p.ref for m in macros.values() for p in m.parts}
         for root, bm in block_macros.items():
@@ -833,7 +836,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
     modes = []
     if use_floorplan:
         modes.append(("blocks", True, False))
-        if intent.get("blocks"):
+        if blocks.has_rigid_macro_candidates(intent):
             modes.append(("rigid", True, False))
         if selected:
             modes.extend([("reserve", False, True), ("combined", True, True)])
@@ -844,7 +847,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
     # Phase 1A: Never starve SA on large (>= 175 movable) boards by dividing SA budget by 4;
     # instead drop redundant variants and keep full/high SA depth.
     if len(modes) >= 3 and movable_est >= 175:
-        keep_names = {"blocks", "combined", "rooms", "aprons"} if selected else {"blocks", "rigid", "rooms", "aprons"}
+        keep_names = {"blocks", "rigid", "combined", "rooms", "aprons"} if selected else {"blocks", "rigid", "rooms", "aprons"}
         modes = [m for m in modes if m[0] in keep_names]
         divisor = 2 if movable_est >= 400 else 1
     else:
@@ -868,7 +871,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
         if not use_floorplan:
             return cand, cand_audit, None
         rm = cand_info.get("rigid_macros") or {}
-        if rm.get("corridors", {}).get("total") or any(_legality_key(cand_info)):
+        if any(_legality_key(cand_info)):
             return cand, cand_audit, None
         rigid_members = {r for group in rm.get("members", []) for r in group}
         refine_fixed = set(cand_info["fixed"]) | rigid_members
@@ -1022,7 +1025,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
         passive_alignment = None
         orderliness_polish = None
         rigid_macros = cand_info.get("rigid_macros") or {}
-        if use_floorplan and not rigid_macros.get("corridors", {}).get("total") and not any(_legality_key(cand_info)):
+        if use_floorplan and not any(_legality_key(cand_info)):
             cand_placed, cand_audit, congestion_refinement = _refine_congestion(
                 cand_placed, cand_info, cand_audit, intent=intent, variant=cand_variant,
                 reservations_used=cand_res_used, seed=seed, measure=measure, t0=t0,

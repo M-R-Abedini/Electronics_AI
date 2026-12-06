@@ -186,7 +186,15 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
         )
         r_idx = indexes[root]
         parts[r_idx] = (*bounds, *pb.parts[root][4:])
-        sub_rects[r_idx] = []
+        # PR 2B: preserve exact member sub_rects so L/T-shaped floating macros do not inflate into
+        # bloated solid rectangles (allows concave neighbor nesting and L-shaped board-corner fitting).
+        macro_subs: list[tuple[float, float, float, float]] = []
+        for p in macro.parts:
+            m_i = by_ref[p.ref]
+            m_subs = pb.sub_rects[m_i] if m_i < len(pb.sub_rects) and pb.sub_rects[m_i] else [pb.parts[m_i][:4]]
+            for sr in m_subs:
+                macro_subs.append(rotated_box(sr, (p.x, p.y), p.rotation))
+        sub_rects[r_idx] = macro_subs
         outline_locals[r_idx] = out_bounds
         obstacle_locals[r_idx] = obs_bounds
         cavity_eligible[r_idx] = all(
