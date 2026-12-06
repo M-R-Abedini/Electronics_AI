@@ -7,11 +7,11 @@ from dataclasses import dataclass
 from itertools import pairwise
 
 from shapely import STRtree
-from shapely.geometry import LineString, Polygon, box
+from shapely.geometry import LineString, box
 from shapely.ops import unary_union
 from shapely.prepared import prep
 
-from ..eval.legality import board_polygon, courtyard_polygon
+from ..eval.legality import board_polygon, courtyard_polygon, rule_area_polygons
 from ..geometry import Box, Point, rotated_box, transform
 from ..intent import model
 from ..ir import Board, is_ground_net
@@ -132,10 +132,10 @@ def audit(board: Board, exits: dict[str, list[Escape]], *, flipped: set[str] | N
         keepouts = _KEEPOUTS_CACHE[ko_key]
     else:
         names = {layer.name: layer.canonical for layer in board.copper_layers}
-        keepouts = {(side, kind): unary_union([Polygon(ring).buffer(0) for row in board.rule_areas
+        keepouts = {(side, kind): unary_union([poly for row in board.rule_areas
                                      if row["keepout"].get(kind)
                                      and any(names.get(layer, layer) == f"{side}.Cu" for layer in row["layers"])
-                                     for ring in row["polygons"] if len(ring) >= 3])
+                                     for poly in rule_area_polygons(row)])
                     for side in ("F", "B") for kind in ("tracks", "vias")}
         if len(_KEEPOUTS_CACHE) > 256:
             _KEEPOUTS_CACHE.clear()

@@ -259,6 +259,8 @@ class Board:
     silkscreen_texts: list[dict] = field(default_factory=list)  # Extracted overlay/fab texts for DFM audit.
     artwork: list[dict] = field(default_factory=list)  # Stationary board legend and padless artwork.
     copper_graphics: list[dict] = field(default_factory=list)  # Board-level copper gr_poly/gr_rect artwork.
+    # Opt-in auto_size_outline: the new rectangular outline write_board puts on Edge.Cuts (None = keep).
+    outline_change: dict | None = None
 
     def __post_init__(self) -> None:
         self.reindex()
@@ -317,6 +319,7 @@ class Board:
         data.pop("silkscreen_texts", None)
         data.pop("artwork", None)
         data.pop("copper_graphics", None)
+        data.pop("outline_change", None)
         for footprint in data["footprints"]:
             footprint.pop("body_bounds_mm", None)
         return {"schema": SCHEMA, "schema_version": SCHEMA_VERSION, **data}

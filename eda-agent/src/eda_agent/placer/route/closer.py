@@ -21,7 +21,7 @@ from typing import Any
 from shapely.geometry import Point, Polygon
 
 from .. import quality
-from ..eval.legality import board_polygon
+from ..eval.legality import board_polygon, rule_area_rects
 from ..io.kicad import read_board
 from ..ir import Board, is_ground_net, is_power_net, plane_zone_layers
 from ..macro import Instance, MTrack, MVia
@@ -307,11 +307,8 @@ def _build_tiled_router(
                 mask |= 1 << layer_to_idx[ly]
         if not mask:
             mask = all_mask
-        for ring in area.get("polygons") or ():
-            if len(ring) >= 3:
-                xs = [pt[0] for pt in ring]
-                ys = [pt[1] for pt in ring]
-                router.add_rect(float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys)), mask, -1)
+        for rx0, ry0, rx1, ry1 in rule_area_rects(area):
+            router.add_rect(float(rx0), float(ry0), float(rx1), float(ry1), mask, -1)
 
     return router, ox, oy, nx, ny, net_to_id
 

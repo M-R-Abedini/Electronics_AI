@@ -7,10 +7,10 @@ import math
 from dataclasses import replace
 
 from shapely import STRtree
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString
 from shapely.ops import unary_union
 
-from ..eval.legality import board_polygon, check, courtyard_polygon
+from ..eval.legality import board_polygon, check, courtyard_polygon, rule_area_polygons
 from ..eval.metrics import critical_loops_intent, crossings
 from ..geometry import box_overlap_area, rotate, rotated_box, transform
 from ..ir import Board, is_ground_net
@@ -293,6 +293,30 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
             domain_terms.append((indexes[part_i], rings, t_pins, inc_center, w))
             domain_hard.append(pb.domain_hard[dt_idx] if dt_idx < len(pb.domain_hard) else False)
 
+    rep_merged: dict[tuple[int, int], tuple[float, float]] = {}
+    for pa_i, pb_i, min_d, w in pb.repulsions:
+        na, nb = _remap(pa_i), _remap(pb_i)
+        if na == nb:
+            continue
+        key = (na, nb) if na < nb else (nb, na)
+        prev = rep_merged.get(key)
+        if prev is None:
+            rep_merged[key] = (float(min_d), float(w))
+        else:
+            rep_merged[key] = (max(prev[0], float(min_d)), max(prev[1], float(w)))
+    repulsions = [(a, b, d, w) for (a, b), (d, w) in sorted(rep_merged.items())]
+
+    seen_clusters: set[tuple[int, ...]] = set()
+    clusters: list[list[int]] = []
+    for grp in pb.clusters:
+        mapped = list(dict.fromkeys(_remap(i) for i in grp))
+        if len(mapped) < 2:
+            continue
+        ckey = tuple(mapped)
+        if ckey not in seen_clusters:
+            seen_clusters.add(ckey)
+            clusters.append(mapped)
+
     return replace(
         pb, parts=parts, pins=pins, refs=[pb.refs[i] for i in retained],
         sub_rects=sub_rects, cavity_eligible=cavity_eligible,
@@ -302,7 +326,7 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
         matched_pairs=matched_pairs, front_zones=front_zones,
         front_blockers=front_blockers, via_gap_terms=via_gap_terms,
         part_heights=part_heights, domain_terms=domain_terms, domain_hard=domain_hard,
-        clusters=[], repulsions=[],
+        clusters=clusters, repulsions=repulsions,
     ), retained
 
 
@@ -325,10 +349,10 @@ def corridors(board: Board, macros: dict[int, Macro]) -> dict:
     tree = STRtree([shape for _, shape in shapes])
     outline = board_polygon(board)
     layer_names = {layer.name: layer.canonical for layer in board.copper_layers}
-    keepouts = {side: unary_union([Polygon(ring).buffer(0) for area in board.rule_areas
+    keepouts = {side: unary_union([poly for area in board.rule_areas
                                   if area["keepout"].get("tracks") and any(
                                       layer_names.get(layer, layer) == f"{side}.Cu" for layer in area["layers"])
-                                  for ring in area["polygons"] if len(ring) >= 3]) for side in ("F", "B")}
+                                  for poly in rule_area_polygons(area)]) for side in ("F", "B")}
     by_net = {}
     for macro in macros.values():
         anchor = board.fp(macro.parts[0].ref)
