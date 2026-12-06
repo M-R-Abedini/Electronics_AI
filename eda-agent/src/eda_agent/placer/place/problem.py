@@ -456,7 +456,6 @@ def side_obstacle_rects(board: Board, fixed: set[str]) -> list[tuple[float, floa
         out.append((bx0 - 0.04, by0 - 0.04, bx1 + 0.04, by1 + 0.04, 2 if side == "F" else 3))
     # Fixed fiducials require a >= 1.016 mm copper/mask optical keepout on their own side only
     # (blocks same-side parts and opposite-side TH pads without blocking opposite-side SMD parts).
-    existing = {fp.ref for fp in board.footprints}
     lmap = copper_layer_map(board)
     for ra in board.rule_areas:
         ko = ra.get("keepout") or {}
@@ -480,10 +479,9 @@ def side_obstacle_rects(board: Board, fixed: set[str]) -> list[tuple[float, floa
                 continue
             for sc in side_codes:
                 out.append((bx0, by0, bx1, by1, sc))
-    for ref in sorted(fixed):
-        if ref not in existing:
+    for fp_fix in board.footprints:
+        if fp_fix.ref not in fixed:
             continue
-        fp_fix = board.fp(ref)
         if fp_fix.prefix == "FID" or "fiducial" in fp_fix.lib_id.lower():
             side_idx = 2 if fp_fix.side == "F" else 3
             for pad in fp_fix.pads:
@@ -1122,7 +1120,8 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
         inflations = merged_inf
 
     pad_margin_mm = max(0.08, default_nc_clr + 0.04)
-    boxes = {fp.ref: local_box(fp, pad_margin_mm=pad_margin_mm) for fp in board.footprints}
+    boxes_by_idx = [local_box(fp, pad_margin_mm=pad_margin_mm) for fp in board.footprints]
+    boxes = {fp.ref: boxes_by_idx[i] for i, fp in enumerate(board.footprints)}
     mechanics = (intent or {}).get("mechanical", {})
     edge_clear = float(board.rules.get("copper_edge_clearance") or 0.0)
     silk_clear = float(board.rules.get("silk_clearance") or 0.0)
@@ -1138,8 +1137,9 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
         inflations = merged_ap
     for i, fp in enumerate(board.footprints):
         is_fixed = fp.ref in fixed
-        flip = sides[fp.ref] != fp.side
-        x0, y0, x1, y1 = boxes[fp.ref]
+        part_side = fp.side if is_fixed else sides[fp.ref]
+        flip = part_side != fp.side
+        x0, y0, x1, y1 = boxes_by_idx[i]
         subs = local_sub_boxes(fp)
         access = (mechanics.get(fp.ref) or {}).get("value", {}).get("access") if is_fixed else None
         if fp.ref in pb.exits:
@@ -1199,7 +1199,7 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
             r = 0
         else:
             r = _quarter(fp.rotation) if on_grid else 0
-        pb.parts.append((x0, y0, x1, y1, 0 if sides[fp.ref] == "F" else 1, is_fixed, not is_fixed,
+        pb.parts.append((x0, y0, x1, y1, 0 if part_side == "F" else 1, is_fixed, not is_fixed,
                          fp.x, fp.y, r))
         pb.sub_rects.append(subs)
         pb.cavity_eligible.append(not access and is_shield_cavity_eligible(fp))

@@ -513,10 +513,8 @@ def placement_obstacle_holes(board: Board, fixed: set[str], two_sided: bool) -> 
             holes.append([(round(x, 6), round(y, 6)) for x, y in coords[:-1]])
     if two_sided:
         lmap = copper_layer_map(board)
-        existing = {fp.ref for fp in board.footprints}
-        for ref in sorted(fixed):
-            if ref in existing:
-                fp_fix = board.fp(ref)
+        for fp_fix in board.footprints:
+            if fp_fix.ref in fixed:
                 holes.extend(thru_hole_hole_rings(fp_fix, margin_mm=0.08, layer_map=lmap))
     return holes
 
@@ -531,56 +529,59 @@ def check(
     """fixed: parts the placer did not move (S1); defaults to the locked footprints."""
     clearance = board.rules.get("courtyard_clearance", 0.0) if clearance_mm is None else clearance_mm
     fixed = board.fixed_refs() if fixed is None else set(fixed)
-    shapes = {fp.ref: courtyard_polygon(fp) for fp in board.footprints}
-    shape_bounds = {r: s.bounds for r, s in shapes.items() if s is not None}
+    # Index geometry by footprint position so duplicate refs (e.g. multiple REF** logos/fiducials)
+    # never overwrite each other's courtyards.
+    shapes = [courtyard_polygon(fp) for fp in board.footprints]
+    shape_bounds = [s.bounds if s is not None else None for s in shapes]
     sev = board.drc_severities.get("courtyards_overlap")
     overlap_waiver = f"project rule courtyards_overlap={sev}" if sev else None
     findings: list[Finding] = []
 
     for side in ("F", "B"):
-        refs = [fp.ref for fp in board.footprints if fp.side == side and shapes[fp.ref] is not None]
-        geoms = [shapes[r].buffer(clearance / 2) if clearance else shapes[r] for r in refs]
+        side_idxs = [idx for idx, fp in enumerate(board.footprints) if fp.side == side and shapes[idx] is not None]
+        geoms = [shapes[idx].buffer(clearance / 2) if clearance else shapes[idx] for idx in side_idxs]
         if len(geoms) < 2:
             continue
         tree = STRtree(geoms)
-        reported_pairs: set[tuple[str, str]] = set()
+        reported_pairs: set[tuple[int, int]] = set()
         for i, j in zip(*tree.query(geoms, predicate="intersects")):
             if i >= j:
                 continue
             area = geoms[i].intersection(geoms[j]).area
             if area > OVERLAP_TOL_MM2:
-                pair = sorted((refs[i], refs[j]))
-                reported_pairs.add((pair[0], pair[1]))
-                derived = [r for r in pair if board.fp(r).courtyard.source != "file"]
+                idx_i, idx_j = side_idxs[i], side_idxs[j]
+                fp_i, fp_j = board.footprints[idx_i], board.footprints[idx_j]
+                pair = sorted((fp_i.ref, fp_j.ref))
+                reported_pairs.add((min(idx_i, idx_j), max(idx_i, idx_j)))
+                derived = sorted(fp.ref for fp in (fp_i, fp_j) if fp.courtyard.source != "file")
                 findings.append(Finding("courtyard_overlap", pair, round(area, 4), side,
                                         detail=("derived courtyard: " + ", ".join(derived)) if derived else "",
                                         fixed=all(r in fixed for r in pair), waived_by=overlap_waiver))
 
         # Cavity height/profile guard: tall/TH/external parts may not sit inside a hollow shield cavity.
-        fp_by_ref = {fp.ref: fp for fp in board.footprints}
-        hollow_refs = [r for r in refs if fp_by_ref[r].courtyard.holes]
-        for h_ref in hollow_refs:
-            h_fp = fp_by_ref[h_ref]
+        hollow_idxs = [idx for idx in side_idxs if board.footprints[idx].courtyard.holes]
+        for h_idx in hollow_idxs:
+            h_fp = board.footprints[h_idx]
             outer_polys = [Polygon(shell) for shell in h_fp.courtyard_world() if len(shell) >= 3]
             if not outer_polys:
                 continue
             outer_solid = unary_union([p if p.is_valid else p.buffer(0) for p in outer_polys])
             if clearance:
                 outer_solid = outer_solid.buffer(clearance / 2)
-            for idx_o, o_ref in enumerate(refs):
-                if o_ref == h_ref:
+            for pos_o, o_idx in enumerate(side_idxs):
+                if o_idx == h_idx:
                     continue
-                pair_key = (min(h_ref, o_ref), max(h_ref, o_ref))
-                if pair_key in reported_pairs:
+                if (min(h_idx, o_idx), max(h_idx, o_idx)) in reported_pairs:
                     continue
-                o_fp = fp_by_ref[o_ref]
+                o_fp = board.footprints[o_idx]
                 if is_shield_cavity_eligible(o_fp):
                     continue
-                area = outer_solid.intersection(geoms[idx_o]).area
+                area = outer_solid.intersection(geoms[pos_o]).area
                 if area > OVERLAP_TOL_MM2:
+                    pair_key = sorted((h_fp.ref, o_fp.ref))
                     findings.append(Finding(
-                        "courtyard_overlap", list(pair_key), round(area, 4), side,
-                        detail=f"tall_part_inside_shield_cavity:{o_ref}",
+                        "courtyard_overlap", pair_key, round(area, 4), side,
+                        detail=f"tall_part_inside_shield_cavity:{o_fp.ref}",
                         fixed=all(r in fixed for r in pair_key), waived_by=overlap_waiver,
                     ))
 
@@ -597,8 +598,8 @@ def check(
             if len(_INNER_OUTLINE_CACHE) > 256:
                 _INNER_OUTLINE_CACHE.clear()
             _INNER_OUTLINE_CACHE[inner_key] = (outline_prep, inner_outline, inner_prep)
-        for fp in board.footprints:
-            shape = shapes[fp.ref]
+        for idx, fp in enumerate(board.footprints):
+            shape = shapes[idx]
             if shape is not None and not outline_prep.covers(shape):
                 outside = shape.difference(outline).area
                 if outside > OUTSIDE_TOL_MM2:
@@ -630,8 +631,8 @@ def check(
         if not ra_polys:
             continue
         zone = unary_union(ra_polys)
-        for fp in board.footprints:
-            shape = shapes[fp.ref]
+        for idx, fp in enumerate(board.footprints):
+            shape = shapes[idx]
             if shape is not None and fp.side in sides and shape.intersection(zone).area > OVERLAP_TOL_MM2:
                 findings.append(Finding("keepout", [fp.ref], round(shape.intersection(zone).area, 4), fp.side,
                                         detail=area["uuid"], fixed=fp.ref in fixed))
@@ -648,14 +649,14 @@ def check(
     if "F" in sides_present and "B" in sides_present:
         max_board_clear = max([0.15, base_clear, default_nc_clear, *nc_clear.values()])
 
-        pad_unions: dict[str, object] = {}
-        raw_pad_unions: dict[str, object] = {}
-        raw_pad_bounds: dict[str, tuple[float, float, float, float] | None] = {}
-        side_pad_polys: dict[str, list[tuple[object, tuple[float, float, float, float], float]]] = {}
+        pad_unions: dict[int, object] = {}
+        raw_pad_unions: dict[int, object] = {}
+        raw_pad_bounds: dict[int, tuple[float, float, float, float] | None] = {}
+        side_pad_polys: dict[int, list[tuple[object, tuple[float, float, float, float], float]]] = {}
         th_pairs: dict[tuple[str, str], tuple[float, str, str]] = {}
         check_pth_cy = board.drc_severities.get("pth_inside_courtyard") != "ignore"
         rules_sig = (board.name, base_clear, default_nc_clear, tuple(sorted(nc_clear.items())), check_pth_cy)
-        for fp1 in board.footprints:
+        for idx1, fp1 in enumerate(board.footprints):
             pose1 = (fp1.ref, fp1.lib_id, fp1.x, fp1.y, fp1.rotation, fp1.side, len(fp1.pads), rules_sig)
             if pose1 in _TH_INFO_CACHE:
                 th_poly, th_raw, opp_pads1, drill_union1, dbx1, tbx = _TH_INFO_CACHE[pose1]
@@ -683,12 +684,12 @@ def check(
                 _TH_INFO_CACHE[pose1] = (th_poly, th_raw, opp_pads1, drill_union1, dbx1, tbx)
             if (th_poly is None or th_raw is None) and drill_union1 is None:
                 continue
-            for fp2 in board.footprints:
-                if fp1.ref == fp2.ref or fp1.side == fp2.side or (fp1.ref in fixed and fp2.ref in fixed):
+            for idx2, fp2 in enumerate(board.footprints):
+                if idx1 == idx2 or fp1.side == fp2.side or (fp1.ref in fixed and fp2.ref in fixed):
                     continue
-                if check_pth_cy and drill_union1 is not None and dbx1 is not None and (cy2 := shapes[fp2.ref]) is not None:
-                    cbx2 = shape_bounds[fp2.ref]
-                    if not (cbx2[0] > dbx1[2] or cbx2[2] < dbx1[0] or cbx2[1] > dbx1[3] or cbx2[3] < dbx1[1]):
+                if check_pth_cy and drill_union1 is not None and dbx1 is not None and (cy2 := shapes[idx2]) is not None:
+                    cbx2 = shape_bounds[idx2]
+                    if cbx2 is not None and not (cbx2[0] > dbx1[2] or cbx2[2] < dbx1[0] or cbx2[1] > dbx1[3] or cbx2[3] < dbx1[1]):
                         d_area = drill_union1.intersection(cy2).area
                         if d_area > 1e-4:
                             pair = (fp1.ref, fp2.ref) if fp1.ref < fp2.ref else (fp2.ref, fp1.ref)
@@ -698,10 +699,10 @@ def check(
                                 th_pairs[pair] = (hit_area, fp2.side, fp1.ref)
                 if th_poly is None or th_raw is None or tbx is None:
                     continue
-                if fp2.ref not in pad_unions:
+                if idx2 not in pad_unions:
                     pose2 = (fp2.ref, fp2.lib_id, fp2.x, fp2.y, fp2.rotation, fp2.side, len(fp2.pads), rules_sig)
                     if pose2 in _SIDE_PAD_CACHE:
-                        pad_unions[fp2.ref], raw_pad_unions[fp2.ref], raw_pad_bounds[fp2.ref], side_pad_polys[fp2.ref] = _SIDE_PAD_CACHE[pose2]
+                        pad_unions[idx2], raw_pad_unions[idx2], raw_pad_bounds[idx2], side_pad_polys[idx2] = _SIDE_PAD_CACHE[pose2]
                     else:
                         pads2_buf = []
                         pads2_raw = []
@@ -724,10 +725,10 @@ def check(
                         if len(_SIDE_PAD_CACHE) > 8192:
                             _SIDE_PAD_CACHE.clear()
                         _SIDE_PAD_CACHE[pose2] = (u_buf, u_raw, u_bounds, pads2_info)
-                        pad_unions[fp2.ref], raw_pad_unions[fp2.ref], raw_pad_bounds[fp2.ref], side_pad_polys[fp2.ref] = u_buf, u_raw, u_bounds, pads2_info
-                u2 = pad_unions[fp2.ref]
-                u2_raw = raw_pad_unions[fp2.ref]
-                ubx = raw_pad_bounds[fp2.ref]
+                        pad_unions[idx2], raw_pad_unions[idx2], raw_pad_bounds[idx2], side_pad_polys[idx2] = u_buf, u_raw, u_bounds, pads2_info
+                u2 = pad_unions[idx2]
+                u2_raw = raw_pad_unions[idx2]
+                ubx = raw_pad_bounds[idx2]
                 if u2 is None or ubx is None or u2_raw is None:
                     continue
                 if (
@@ -742,7 +743,7 @@ def check(
                     for opp_sides1, poly1, b1, req1 in opp_pads1:
                         if fp2.side not in opp_sides1:
                             continue
-                        for poly2, b2, req2 in side_pad_polys[fp2.ref]:
+                        for poly2, b2, req2 in side_pad_polys[idx2]:
                             req = max(req1, req2)
                             if b2[0] > b1[2] + req or b2[2] < b1[0] - req or b2[1] > b1[3] + req or b2[3] < b1[1] - req:
                                 continue
@@ -762,16 +763,16 @@ def check(
 
     for uid, copper_side, obs_poly in board_copper_obstacles(board, fixed):
         obx = obs_poly.bounds
-        for fp in board.footprints:
+        for idx, fp in enumerate(board.footprints):
             if fp.ref in fixed:
                 continue
-            shape = shapes[fp.ref]
+            shape = shapes[idx]
             if shape is None:
                 continue
             if fp.side != copper_side and not any(has_opposite_side_copper(fp, pad, names) for pad in fp.pads):
                 continue
-            sbx = shape_bounds[fp.ref]
-            if sbx[0] > obx[2] or sbx[2] < obx[0] or sbx[1] > obx[3] or sbx[3] < obx[1]:
+            sbx = shape_bounds[idx]
+            if sbx is None or sbx[0] > obx[2] or sbx[2] < obx[0] or sbx[1] > obx[3] or sbx[3] < obx[1]:
                 continue
             area = shape.intersection(obs_poly).area
             if area > OVERLAP_TOL_MM2:
@@ -782,17 +783,17 @@ def check(
 
     mask_obs = board_mask_obstacles(board, fixed)
     if mask_obs:
-        raw_side_union: dict[tuple[str, str], Polygon | None] = {}
+        raw_side_union: dict[tuple[int, str], Polygon | None] = {}
         for uid, mask_side, obs_poly in mask_obs:
             obx = obs_poly.bounds
-            for fp in board.footprints:
+            for idx, fp in enumerate(board.footprints):
                 if fp.ref in fixed:
                     continue
-                sbx = shape_bounds.get(fp.ref)
+                sbx = shape_bounds[idx]
                 if sbx is not None and (sbx[0] > obx[2] + 2.0 or sbx[2] < obx[0] - 2.0
                                         or sbx[1] > obx[3] + 2.0 or sbx[3] < obx[1] - 2.0):
                     continue
-                ck = (fp.ref, mask_side)
+                ck = (idx, mask_side)
                 if ck not in raw_side_union:
                     raw_side_union[ck] = _pad_union(fp, mask_side, names, margin_mm=0.0)
                 u_poly = raw_side_union[ck]
@@ -911,7 +912,7 @@ def check(
             zside = hzv.get("side") or "F"
             max_h = float(hzv.get("max_height_mm", 0.0))
             zname = hzv.get("name") or "height_zone"
-            for fp in board.footprints:
+            for idx, fp in enumerate(board.footprints):
                 if zside != "both" and fp.side != zside:
                     continue
                 hc = (parts_meta.get(fp.ref) or {}).get("height_mm")
@@ -920,7 +921,7 @@ def check(
                 h_mm = float(hc.get("value") or 0.0)
                 if h_mm <= max_h + 1e-6:
                     continue
-                sh = shapes.get(fp.ref)
+                sh = shapes[idx]
                 if sh is None:
                     continue
                 ovl = sh.intersection(zpoly).area

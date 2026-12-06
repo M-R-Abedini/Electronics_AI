@@ -86,3 +86,59 @@ def test_problem_build_expands_overhanging_pad_box_by_default_clearance():
     # C23 courtyard already extends 0.25 mm beyond its pads -> solver box stays exact courtyard (-0.725).
     c23_box = pb.parts[pb.refs.index("C23")][:4]
     assert abs(c23_box[1] - (-0.725)) < 1e-6
+
+
+def test_duplicate_ref_footprints_preserve_distinct_courtyards_in_problem_and_legality():
+    """Multiple padless footprints sharing REF** (e.g. antmicro + OSHW logos) must keep distinct boxes."""
+    wide_logo = Footprint(
+        ref="REF**",
+        uuid="u-logo-wide",
+        value="logo",
+        lib_id="Custom:WideLogo",
+        x=15.0,
+        y=10.0,
+        rotation=0.0,
+        side="F",
+        courtyard=Courtyard("file", [[(-7.0, -3.0), (7.0, -3.0), (7.0, 3.0), (-7.0, 3.0)]]),
+    )
+    small_logo = Footprint(
+        ref="REF**",
+        uuid="u-logo-small",
+        value="oshw",
+        lib_id="Custom:SmallLogo",
+        x=30.0,
+        y=10.0,
+        rotation=0.0,
+        side="B",
+        courtyard=Courtyard("file", [[(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)]]),
+    )
+    r1 = Footprint(
+        ref="R1",
+        uuid="u-r1",
+        value="10k",
+        lib_id="R:0402",
+        x=9.5,  # sits inside wide_logo (x=8..22), outside small_logo's [-2, 2] radius around x=15 (13..17)!
+        y=10.0,
+        rotation=0.0,
+        side="F",
+        courtyard=Courtyard("file", [[(-0.8, -0.5), (0.8, -0.5), (0.8, 0.5), (-0.8, 0.5)]]),
+        pads=[Pad("1", "SIG1", (-0.4, 0.0), (0.4, 0.4), layers=("F.Cu",))],
+    )
+    board = Board(
+        name="dup_ref_logos",
+        footprints=[wide_logo, small_logo, r1],
+        outline=[Outline([(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)])],
+        board_area_mm2=800.0,
+        copper_layers=[CopperLayer("F.Cu", "F.Cu", 0), CopperLayer("B.Cu", "B.Cu", 1)],
+        nets=[Net("SIG1", "Default", 1)],
+        netclasses=[NetClass("Default", 0.15, 0.15, 0.4, 0.3)],
+        stackup=Stackup(source="test"),
+    )
+
+    pb = problem.build(board)
+    assert pb.parts[0][:5] == (-7.0, -3.0, 7.0, 3.0, 0)  # wide_logo keeps its 14x6 box on F
+    assert pb.parts[1][:5] == (-2.0, -2.0, 2.0, 2.0, 1)  # small_logo keeps its 4x4 box on B
+
+    findings = legality.check(board, fixed={"REF**"})
+    assert any(f.kind == "courtyard_overlap" and set(f.refs) == {"R1", "REF**"} and not f.fixed for f in findings)
+    assert not any(f.refs == ["REF**", "REF**"] for f in findings)
