@@ -395,6 +395,8 @@ def main() -> int:
     )
     # Optional G3 ablation flags (passed through to solve() only if solve() accepts sa_flags)
     parser.add_argument("--sa-flags-json", default=None, help="JSON dict of G3 SA feature flags")
+    parser.add_argument("--seed", type=int, default=0,
+                        help="Placement seed passed to solve() (routing stays at seed 0); vary it to measure noise")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir).resolve()
@@ -436,7 +438,7 @@ def main() -> int:
         b_work = work_root / bid
         b_work.mkdir(parents=True, exist_ok=True)
 
-        solve_kwargs: dict[str, Any] = {"intent": intent, "floorplan": True, "seed": 0}
+        solve_kwargs: dict[str, Any] = {"intent": intent, "floorplan": True, "seed": args.seed}
         if sa_flags is not None and "sa_flags" in solve_sig.parameters:
             solve_kwargs["sa_flags"] = sa_flags
 
@@ -691,6 +693,7 @@ def main() -> int:
             "sanitize_via_wipeout": sorted(r["board_id"] for r in rows if r["eai"].get("sanitize_via_wipeout")),
         },
         "sa_flags": sa_flags,
+        "placement_seed": args.seed,
         "score_health": score_health,
         "geometry_summary": geometry_summary,
         "summary_u1_u2": {
