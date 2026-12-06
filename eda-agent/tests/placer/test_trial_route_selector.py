@@ -166,3 +166,105 @@ def test_trial_route_candidate_taps_only_on_4l_planes_and_skips_s6a_on_2l(monkey
     assert s6a_calls[0]["rf_traces"] is False
     assert s6a_calls[0]["bus_match"] is False
     assert s6a_calls[0]["return_path_guard"] is False
+
+
+def test_trial_route_k_thresholds_deterministic_from_ir():
+    from eda_agent.placer.place.pipeline import trial_route_k
+
+    def mk_board(n_pads: int) -> Board:
+        fp = Footprint("U1", "", "", 5, 5, 0, pads=[Pad(str(i), "", (0, 0), (0.3, 0.3)) for i in range(n_pads)])
+        return Board("b", [fp])
+
+    assert trial_route_k(mk_board(300), movable=90) == 3
+    assert trial_route_k(mk_board(450), movable=100) == 3
+    assert trial_route_k(mk_board(520), movable=97) == 2
+    assert trial_route_k(mk_board(351), movable=117) == 2
+    assert trial_route_k(mk_board(900), movable=180) == 2
+    assert trial_route_k(mk_board(927), movable=200) == 1
+    assert trial_route_k(mk_board(950), movable=120) == 1
+
+
+def test_select_trial_pool_dedupes_and_diversifies_families():
+    from eda_agent.placer.place.pipeline import select_trial_pool
+
+    def mk_cand(name: str, x: float, rank_val: float, viol: int = 0) -> dict:
+        b = Board("b", [Footprint("U1", "", "", x, 5.0, 0)])
+        return {
+            "name": name,
+            "board": b,
+            "info": {"strict_violations": viol, "illegal_after_s5": [], "s4_failed": []},
+            "rank": (viol, 0, 0, 0, 0.0, rank_val, 0, 0, 0.0),
+        }
+
+    cands = [
+        mk_cand("blocks_s2", 10.0, -88.0),
+        mk_cand("blocks", 10.001, -87.0),  # duplicate pose of blocks_s2
+        mk_cand("baseline", 12.0, -86.0),  # same family ("blocks")
+        mk_cand("rooms", 15.0, -82.0),     # distinct family ("rooms")
+        mk_cand("rigid", 18.0, -80.0),     # distinct family ("rigid")
+        mk_cand("illegal_rooms", 20.0, -99.0, viol=1),  # excluded by legality tier
+    ]
+    pool = select_trial_pool(cands, k=3, winner_name="blocks_s2")
+    assert [c["name"] for c in pool] == ["blocks_s2", "rooms", "rigid"]
+
+
+def test_select_best_by_trial_route_picks_higher_coverage_and_early_exits(tmp_path):
+    import pytest
+    from eda_agent.placer.place.pipeline import select_best_by_trial_route
+
+    assert normalize_strategy({"trial_route_select": "auto"})["trial_route_select"] == "auto"
+    with pytest.raises(ValueError, match="trial_route_select"):
+        normalize_strategy({"trial_route_select": "invalid"})
+
+    b_a = Board("a", [Footprint("U1", "", "", 5.0, 5.0, 0)])
+    b_b = Board("b", [Footprint("U1", "", "", 8.0, 5.0, 0)])
+    b_c = Board("c", [Footprint("U1", "", "", 11.0, 5.0, 0)])
+
+    info_a = {"floorplan": {"selected_variant": "blocks_s2"}, "strict_violations": 0}
+    info_b = {"floorplan": {"selected_variant": "rooms"}, "strict_violations": 0}
+    info_c = {"floorplan": {"selected_variant": "rigid"}, "strict_violations": 0}
+    info_a["_trial_candidates"] = [
+        {"name": "blocks_s2", "family": "blocks", "board": b_a, "info": info_a, "rank": (0,)},
+        {"name": "rooms", "family": "rooms", "board": b_b, "info": info_b, "rank": (1,)},
+        {"name": "rigid", "family": "rigid", "board": b_c, "info": info_c, "rank": (2,)},
+    ]
+
+    outcomes = {
+        "blocks_s2": {"error": None, "sanitize_via_wipeout": False, "isolation_breaches": 0, "drc_router_caused": 0, "drc_new_non_routing": 0, "coverage": 0.66, "unrouted": 30, "lint_raw_score": 90.0, "domains_open_total": 10, "seconds": 5.0},
+        "rooms": {"error": None, "sanitize_via_wipeout": True, "isolation_breaches": 0, "drc_router_caused": 0, "drc_new_non_routing": 0, "coverage": 0.99, "unrouted": 1, "lint_raw_score": 95.0, "domains_open_total": 0, "seconds": 5.0},  # wipeout disqualified!
+        "rigid": {"error": None, "sanitize_via_wipeout": False, "isolation_breaches": 0, "drc_router_caused": 0, "drc_new_non_routing": 0, "coverage": 0.85, "unrouted": 12, "lint_raw_score": 82.0, "domains_open_total": 3, "seconds": 5.0},
+    }
+
+    def fake_trial(_src, _cand, *, out_root, **_kw):
+        tag = Path(out_root).name.split("_", 1)[1]
+        return outcomes[tag]
+
+    win_b, win_info, rep = select_best_by_trial_route(
+        tmp_path / "src.kicad_pcb", b_a, info_a, intent={}, strategy=normalize_strategy({"trial_route_select": "auto"}),
+        out_root=tmp_path / "tr", board_name="x", trial_fn=fake_trial,
+    )
+    assert win_b is b_c
+    assert rep["selected_variant"] == "rigid"
+    assert rep["changed"] is True
+    assert rep["evaluated"] == 3
+    assert "_trial_candidates" not in win_info
+
+    # Early exit when Slot 0 is 100% routed, 0 DRC, lint >= 75
+    calls = []
+    info_fast = {"floorplan": {"selected_variant": "blocks_s2"}, "strict_violations": 0}
+    info_fast["_trial_candidates"] = [
+        {"name": "blocks_s2", "family": "blocks", "board": b_a, "info": info_fast, "rank": (0,)},
+        {"name": "rigid", "family": "rigid", "board": b_c, "info": info_c, "rank": (1,)},
+    ]
+
+    def clean_trial(_src, _cand, *, out_root, **_kw):
+        calls.append(Path(out_root).name)
+        return {"error": None, "sanitize_via_wipeout": False, "isolation_breaches": 0, "drc_router_caused": 0, "drc_new_non_routing": 0, "coverage": 1.0, "unrouted": 0, "lint_raw_score": 88.0, "domains_open_total": 0, "seconds": 2.0}
+
+    win_b2, _win_i2, rep2 = select_best_by_trial_route(
+        tmp_path / "src.kicad_pcb", b_a, info_fast, intent={}, strategy=normalize_strategy({"trial_route_select": "auto"}),
+        out_root=tmp_path / "tr2", board_name="x", trial_fn=clean_trial,
+    )
+    assert win_b2 is b_a
+    assert rep2["status"] == "early_exit_clean"
+    assert len(calls) == 1
