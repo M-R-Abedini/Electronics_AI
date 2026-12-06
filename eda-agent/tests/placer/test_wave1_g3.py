@@ -75,6 +75,7 @@ def test_resolve_sa_flags_defaults_and_validation() -> None:
         "front_ic_mutual_scale": 1.0,
         "via_gap_3site": False,
         "via_gap_weight": 2.0,
+        "exempt_critical_reg_groups": False,
     }
     with pytest.raises(ValueError, match="unknown sa_flags"):
         problem.resolve_sa_flags({"not_a_real_flag": True})
