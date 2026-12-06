@@ -142,11 +142,11 @@ def local_sub_boxes(fp: Footprint) -> list[tuple[float, float, float, float]]:
     return []
 
 
-def local_box(fp: Footprint) -> tuple[float, float, float, float]:
+def local_box(fp: Footprint, *, pad_margin_mm: float = 0.08) -> tuple[float, float, float, float]:
     pts = [p for poly in fp.courtyard.polygons for p in poly]
-    # Always enclose pads (even when a connector's shield/tab pad protrudes beyond its file courtyard).
+    # Always enclose pads (even when a connector/IC pad protrudes beyond its file courtyard).
     for pad in fp.pads:
-        w, h = pad.size[0] + 0.08, pad.size[1] + 0.08
+        w, h = pad.size[0] + pad_margin_mm, pad.size[1] + pad_margin_mm
         rad = math.radians(pad.rotation)
         c, s = math.cos(rad), math.sin(rad)
         for dx, dy in ((-w / 2, -h / 2), (w / 2, -h / 2), (w / 2, h / 2), (-w / 2, h / 2)):
@@ -1121,7 +1121,8 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
             merged_inf[r] = max(merged_inf.get(r, 0.0), v)
         inflations = merged_inf
 
-    boxes = {fp.ref: local_box(fp) for fp in board.footprints}
+    pad_margin_mm = max(0.08, default_nc_clr + 0.04)
+    boxes = {fp.ref: local_box(fp, pad_margin_mm=pad_margin_mm) for fp in board.footprints}
     mechanics = (intent or {}).get("mechanical", {})
     edge_clear = float(board.rules.get("copper_edge_clearance") or 0.0)
     silk_clear = float(board.rules.get("silk_clearance") or 0.0)
