@@ -7,10 +7,10 @@ import math
 from dataclasses import replace
 
 from shapely import STRtree
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString
 from shapely.ops import unary_union
 
-from ..eval.legality import board_polygon, check, courtyard_polygon
+from ..eval.legality import board_polygon, check, courtyard_polygon, rule_area_polygons
 from ..eval.metrics import critical_loops_intent, crossings
 from ..geometry import box_overlap_area, rotate, rotated_box, transform
 from ..ir import Board, is_ground_net
@@ -186,7 +186,15 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
         )
         r_idx = indexes[root]
         parts[r_idx] = (*bounds, *pb.parts[root][4:])
-        sub_rects[r_idx] = []
+        # PR 2B: preserve exact member sub_rects so L/T-shaped floating macros do not inflate into
+        # bloated solid rectangles (allows concave neighbor nesting and L-shaped board-corner fitting).
+        macro_subs: list[tuple[float, float, float, float]] = []
+        for p in macro.parts:
+            m_i = by_ref[p.ref]
+            m_subs = pb.sub_rects[m_i] if m_i < len(pb.sub_rects) and pb.sub_rects[m_i] else [pb.parts[m_i][:4]]
+            for sr in m_subs:
+                macro_subs.append(rotated_box(sr, (p.x, p.y), p.rotation))
+        sub_rects[r_idx] = macro_subs
         outline_locals[r_idx] = out_bounds
         obstacle_locals[r_idx] = obs_bounds
         cavity_eligible[r_idx] = all(
@@ -217,10 +225,9 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
     reg_groups = [pb.reg_groups[i] if i < len(pb.reg_groups) else 0 for i in retained]
     reg_axis_exempt = [pb.reg_axis_exempt[i] if i < len(pb.reg_axis_exempt) else False for i in retained]
     front_blockers = [pb.front_blockers[i] if i < len(pb.front_blockers) else False for i in retained]
-    for root, macro in macros.items():
-        r_idx = indexes[root]
-        if any(pb.front_blockers[by_ref[p.ref]] for p in macro.parts if by_ref[p.ref] < len(pb.front_blockers)):
-            front_blockers[r_idx] = True
+    # Keep each macro's anchor front_blocker status (False for IC/Buck/LDO/Crystal anchors):
+    # inheriting True from an absorbed 0402 load cap or feedback resistor would make the entire
+    # multi-part macro penalized by every neighboring IC's escape front zones.
 
     polarity_terms = []
     for part_i, sig_p, gnd_p, targets, w in pb.polarity_terms:
@@ -293,8 +300,37 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
             domain_terms.append((indexes[part_i], rings, t_pins, inc_center, w))
             domain_hard.append(pb.domain_hard[dt_idx] if dt_idx < len(pb.domain_hard) else False)
 
+    rep_merged: dict[tuple[int, int], tuple[float, float]] = {}
+    for pa_i, pb_i, min_d, w in pb.repulsions:
+        na, nb = _remap(pa_i), _remap(pb_i)
+        if na == nb:
+            continue
+        key = (na, nb) if na < nb else (nb, na)
+        prev = rep_merged.get(key)
+        if prev is None:
+            rep_merged[key] = (float(min_d), float(w))
+        else:
+            rep_merged[key] = (max(prev[0], float(min_d)), max(prev[1], float(w)))
+    repulsions = [(a, b, d, w) for (a, b), (d, w) in sorted(rep_merged.items())]
+
+    seen_clusters: set[tuple[int, ...]] = set()
+    clusters: list[list[int]] = []
+    for grp in pb.clusters:
+        mapped = list(dict.fromkeys(_remap(i) for i in grp))
+        if len(mapped) < 2:
+            continue
+        ckey = tuple(mapped)
+        if ckey not in seen_clusters:
+            seen_clusters.add(ckey)
+            clusters.append(mapped)
+
+    affinities = [
+        (grp, w) for grp, w in pb.affinities
+        if len({pins[p][0] for p in grp}) >= 2
+    ]
+
     return replace(
-        pb, parts=parts, pins=pins, refs=[pb.refs[i] for i in retained],
+        pb, parts=parts, pins=pins, affinities=affinities, refs=[pb.refs[i] for i in retained],
         sub_rects=sub_rects, cavity_eligible=cavity_eligible,
         outline_locals=outline_locals, obstacle_locals=obstacle_locals, opp_locals=opp_locals,
         reg_groups=reg_groups, reg_axis_exempt=reg_axis_exempt,
@@ -302,7 +338,7 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
         matched_pairs=matched_pairs, front_zones=front_zones,
         front_blockers=front_blockers, via_gap_terms=via_gap_terms,
         part_heights=part_heights, domain_terms=domain_terms, domain_hard=domain_hard,
-        clusters=[], repulsions=[],
+        clusters=clusters, repulsions=repulsions,
     ), retained
 
 
@@ -325,10 +361,10 @@ def corridors(board: Board, macros: dict[int, Macro]) -> dict:
     tree = STRtree([shape for _, shape in shapes])
     outline = board_polygon(board)
     layer_names = {layer.name: layer.canonical for layer in board.copper_layers}
-    keepouts = {side: unary_union([Polygon(ring).buffer(0) for area in board.rule_areas
+    keepouts = {side: unary_union([poly for area in board.rule_areas
                                   if area["keepout"].get("tracks") and any(
                                       layer_names.get(layer, layer) == f"{side}.Cu" for layer in area["layers"])
-                                  for ring in area["polygons"] if len(ring) >= 3]) for side in ("F", "B")}
+                                  for poly in rule_area_polygons(area)]) for side in ("F", "B")}
     by_net = {}
     for macro in macros.values():
         anchor = board.fp(macro.parts[0].ref)

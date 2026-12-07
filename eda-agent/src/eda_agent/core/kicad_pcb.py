@@ -11,6 +11,7 @@ auto-placement/routing is a later refinement.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Callable, Optional
 
 from .kicad_symbol import _esc, _num
@@ -49,6 +50,108 @@ def _pad(number: str, dx: float, dy: float, net_num: int, net_name: str,
         f'\t\t\t(at {_num(dx)} {_num(dy)})\n\t\t\t(size 1 1)\n'
         f'\t\t\t(layers "F.Cu" "F.Paste" "F.Mask"){net}\n'
         f'\t\t\t(uuid "{uid()}")\n\t\t)')
+
+
+
+# Where a new board's outline starts (top-left corner, mm) and the gap between packed parts.
+_ORIGIN_MM = 20.0
+_PACK_GAP_MM = 0.2  # courtyards already carry their clearance
+
+
+def _part_extent(ref: str, pins: list[str], mod_texts: dict[str, str]) -> dict[str, Any]:
+    """Local box / pads / pitch of one part: its real footprint, else the generated pad row."""
+    from .kicad_footprint import footprint_extent
+
+    ext = footprint_extent(mod_texts[ref]) if mod_texts.get(ref) else None
+    if ext is not None:
+        return ext
+    half = (len(pins) - 1) / 2 * 2.54 + 0.5 + 0.25
+    return {"box": (-half, -0.75, half, 0.75), "pads": len(pins), "pitch": 2.54}
+
+
+def _sized_layout(ordered: list[dict[str, Any]], part_pins: dict[str, list[str]],
+                  mod_texts: dict[str, str]) -> tuple[tuple[float, float, float, float] | None,
+                                                      list[tuple[float, float]]]:
+    """Outline sized by ``recommend`` and shelf-packed start positions inside its edge band.
+
+    The board area comes from the parts (courtyards, fine-pitch aprons, the measured routing
+    factor), not from a fixed grid pitch; parts are skyline-packed, tallest first. If they overflow the recommended height the outline grows to hold them (the placer then has a
+    legal start, and inspect reports the board as tight).
+    """
+    from ..placer.place.sizing import EDGE_BAND_MM, PartBox, recommend
+
+    if not ordered:
+        return None, []
+    exts = [_part_extent(p.get("refdes", ""), part_pins.get(p.get("refdes", ""), ["1", "2"]), mod_texts)
+            for p in ordered]
+    boxes = [PartBox(w=e["box"][2] - e["box"][0], h=e["box"][3] - e["box"][1], pads=e["pads"],
+                     pitch=e["pitch"]) for e in exts]
+    rec = recommend(boxes)
+    width, height = rec["recommended_size_mm"]
+    x0 = y0 = _ORIGIN_MM
+    inner_w = width - 2 * EDGE_BAND_MM
+    sizes = [(e["box"][2] - e["box"][0] + _PACK_GAP_MM, e["box"][3] - e["box"][1] + _PACK_GAP_MM) for e in exts]
+    spots = _skyline_pack(sizes, inner_w)
+    starts = [(round(x0 + EDGE_BAND_MM + sx - e["box"][0], 3), round(y0 + EDGE_BAND_MM + sy - e["box"][1], 3))
+              for (sx, sy), e in zip(spots, exts)]
+    used_h = max(sy + h for (_sx, sy), (_w, h) in zip(spots, sizes)) + 2 * EDGE_BAND_MM
+    used_w = max(sx + w for (sx, _sy), (w, _h) in zip(spots, sizes)) + 2 * EDGE_BAND_MM
+    height = max(height, math.ceil(used_h * 2 - 1e-9) / 2)
+    width = max(width, math.ceil(used_w * 2 - 1e-9) / 2)  # a part wider than the strip widens the board
+    return (x0, y0, x0 + width, y0 + height), starts
+
+
+def _skyline_pack(sizes: list[tuple[float, float]], width: float) -> list[tuple[float, float]]:
+    """Bottom-left skyline packing of ``sizes`` (w, h) into a strip ``width`` wide.
+
+    Tallest first (connectivity order among equal heights); each part goes where its top edge is
+    lowest, then leftmost. Returns each part's lower-left corner, in input order.
+    """
+    sky = [[0.0, 0.0, width]]  # segments: x, y, w
+    out: list[tuple[float, float]] = [(0.0, 0.0)] * len(sizes)
+    order = sorted(range(len(sizes)), key=lambda k: (-round(sizes[k][1], 1), -sizes[k][0], k))
+    for k in order:
+        w, h = sizes[k]
+        best = None
+        for i, (sx, _sy, _sw) in enumerate(sky):
+            if sx + w > width + 1e-6 and sx > 0.0:
+                break
+            top, span, j = 0.0, 0.0, i
+            while span < w - 1e-9 and j < len(sky):
+                top = max(top, sky[j][1])
+                span += sky[j][2]
+                j += 1
+            if span < w - 1e-9 and sx + w <= width + 1e-6:
+                continue
+            key = (top + h, sx)
+            if best is None or key < best[0]:
+                best = (key, sx, top)
+        if best is None:  # wider than the strip: start a new level above everything
+            sx, top = 0.0, max(seg[1] for seg in sky)
+        else:
+            _key, sx, top = best
+        out[k] = (sx, top)
+        # Raise the skyline under the part to its top edge.
+        new_sky, x_end = [], sx + w
+        for seg_x, seg_y, seg_w in sky:
+            seg_end = seg_x + seg_w
+            if seg_end <= sx + 1e-9 or seg_x >= x_end - 1e-9:
+                new_sky.append([seg_x, seg_y, seg_w])
+                continue
+            if seg_x < sx:
+                new_sky.append([seg_x, seg_y, sx - seg_x])
+            if seg_end > x_end:
+                new_sky.append([x_end, seg_y, seg_end - x_end])
+        new_sky.append([sx, top + h, min(w, width - sx) if sx < width else w])
+        new_sky.sort(key=lambda s: s[0])
+        merged: list[list[float]] = []
+        for seg in new_sky:
+            if merged and abs(merged[-1][1] - seg[1]) < 1e-9 and abs(merged[-1][0] + merged[-1][2] - seg[0]) < 1e-6:
+                merged[-1][2] += seg[2]
+            else:
+                merged.append(seg)
+        sky = merged
+    return out
 
 
 def build_pcb(parts: list[dict[str, Any]], nets: list[dict[str, Any]],
@@ -94,17 +197,14 @@ def build_pcb(parts: list[dict[str, Any]], nets: list[dict[str, Any]],
     for name, num in net_num.items():
         lines.append(f'\t(net {num} "{_esc(name)}")')
 
-    # Cluster connected parts so the ratsnest is shorter than a raw grid.
+    # Cluster connected parts so the ratsnest is shorter than a raw grid, size the outline from the
+    # real parts (placer/place/sizing.py) and pack the starting positions inside it.
     ordered = order_by_connectivity(parts, nets)
-    xs: list[float] = []
-    ys: list[float] = []
+    outline, starts = _sized_layout(ordered, part_pins, mod_texts or {})
     for i, p in enumerate(ordered):
         ref = p.get("refdes", "")
         pins = part_pins.get(ref, ["1", "2"])
-        x = 25.4 + (i % 8) * 20.32
-        y = 25.4 + (i // 8) * 20.32
-        xs.append(x)
-        ys.append(y)
+        x, y = starts[i]
         value = p.get("value", "") or ""
 
         # Use the real footprint when one was resolved; else a generated box.
@@ -137,12 +237,9 @@ def build_pcb(parts: list[dict[str, Any]], nets: list[dict[str, Any]],
             '\t\t\t(effects (font (size 1 1) (thickness 0.15)))\n\t\t)\n'
             + "\n".join(pad_lines) + "\n\t)")
 
-    # A board outline on Edge.Cuts, enclosing the placement with a margin, so
-    # the generated board is fab-ready (a PCB needs an outline).
-    if xs and ys:
-        m = 10.0
-        x1, y1 = _num(min(xs) - m), _num(min(ys) - m)
-        x2, y2 = _num(max(xs) + m), _num(max(ys) + m)
+    # A board outline on Edge.Cuts, sized for the parts, so the generated board is fab-ready.
+    if outline is not None:
+        x1, y1, x2, y2 = (_num(v) for v in outline)
         lines.append(
             f'\t(gr_rect\n\t\t(start {x1} {y1})\n\t\t(end {x2} {y2})\n'
             '\t\t(stroke (width 0.1) (type default))\n\t\t(fill no)\n'

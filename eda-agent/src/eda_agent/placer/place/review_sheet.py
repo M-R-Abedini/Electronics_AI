@@ -1,0 +1,662 @@
+# SPDX-License-Identifier: MIT
+"""Read-only 1-page KiCad collaboration review sheet with Safe ECO suggestions (Milestone 3).
+
+Inspects any placed or routed KiCad board (without modifying the board file) and synthesizes:
+- Board sizing & utilization verdict (``sizing.board_sizing_report``)
+- Real-copper electrical & return-path lint (``eval.lint.audit``)
+- Per-interface diff-pair and power/ground domain status (``eval.interfaces.report``)
+- Blocked IC perimeter fanout audit (``eval.senior_scorecard.audit_blocked_ic_fronts``)
+- Top-3 prioritized, concrete Safe ECO suggestions formatted with exact copy-paste
+  ``placer__place_cluster(board_path=..., refs=[...], preserve_routing="outside_cluster", route=True)``
+  parameters matching ``placer/mcp.py``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+
+from ..eval import interfaces, lint, senior_scorecard
+from ..intent import infer, model
+from ..io.kicad import read_board
+from ..ir import Board, Footprint, is_power_net
+from . import sizing
+
+REVIEW_SHEET_VERSION = 1
+CRYSTAL_MAX_DIST_MM = 10.0
+BUCK_INDUCTOR_MAX_DIST_MM = 8.0
+MAX_CLUSTER_REFS = 12
+
+_EXCLUDED_ECO_ROLES = frozenset({"connector", "mechanical", "mounting_hole", "test_point", "switch"})
+_EXCLUDED_ECO_PREFIXES = ("H", "MH", "HOLE", "FID", "TP")
+
+
+def _is_eco_eligible(fp: Footprint, parts_meta: dict[str, Any]) -> bool:
+    if fp.locked:
+        return False
+    if fp.prefix in _EXCLUDED_ECO_PREFIXES:
+        return False
+    role_v = str(((parts_meta.get(fp.ref) or {}).get("role") or {}).get("value") or "").lower()
+    return role_v not in _EXCLUDED_ECO_ROLES
+
+
+def _fp_distance_mm(a: Footprint, b: Footprint) -> float:
+    return math.hypot(a.x - b.x, a.y - b.y)
+
+
+def _index_blocks(intent: dict | None) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+    """Return active intent blocks and a mapping from member ref -> full block member list."""
+    blocks: list[dict[str, Any]] = []
+    ref_to_block: dict[str, list[str]] = {}
+    parts_meta = (intent or {}).get("parts") or {}
+    for claim in (intent or {}).get("blocks") or ():
+        if model.is_uncertain(claim):
+            continue
+        val = claim.get("value") or {}
+        kind = str(val.get("kind") or "")
+        members = [str(r) for r in (val.get("members") or ()) if r]
+        anchor = str(val.get("anchor") or "")
+        if anchor and anchor not in members:
+            members = [anchor, *members]
+        if len(members) < 2:
+            continue
+        entry = {"kind": kind, "anchor": anchor, "members": members}
+        blocks.append(entry)
+        # Do not bind a host MCU into a crystal cluster (moving the MCU would rip up all its routes).
+        if kind == "crystal":
+            anc_role = str(((parts_meta.get(anchor) or {}).get("role") or {}).get("value") or "").lower()
+            if anc_role != "crystal":
+                continue
+        for ref in members:
+            prev = ref_to_block.get(ref)
+            if prev is None or len(members) < len(prev):
+                ref_to_block[ref] = members
+    return blocks, ref_to_block
+
+
+def _expand_eco_refs(
+    seed_refs: list[str],
+    board: Board,
+    parts_meta: dict[str, Any],
+    ref_to_block: dict[str, list[str]],
+    *,
+    max_refs: int = MAX_CLUSTER_REFS,
+) -> list[str]:
+    """Expand seed refs into a clean, bounded Safe ECO cluster (non-locked, non-mechanical)."""
+    by_ref = {fp.ref: fp for fp in board.footprints}
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(ref: str) -> None:
+        if ref in seen or ref not in by_ref:
+            return
+        if not _is_eco_eligible(by_ref[ref], parts_meta):
+            return
+        seen.add(ref)
+        ordered.append(ref)
+
+    for ref in seed_refs:
+        _add(ref)
+    for ref in tuple(ordered):
+        for memb in ref_to_block.get(ref, ()):
+            if len(ordered) >= max_refs:
+                break
+            _add(memb)
+        if len(ordered) >= max_refs:
+            break
+    return ordered[:max_refs]
+
+
+def _refs_for_net(board: Board, net: str, parts_meta: dict[str, Any]) -> list[str]:
+    if not net:
+        return []
+    refs = [
+        fp.ref for fp in sorted(board.footprints, key=lambda f: f.ref)
+        if net in fp.nets and _is_eco_eligible(fp, parts_meta)
+    ]
+    return refs
+
+
+def _audit_critical_distances(board: Board, intent: dict | None, blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Measure key physical placement distances: crystal->MCU and buck inductor->converter IC."""
+    by_ref = {fp.ref: fp for fp in board.footprints}
+    parts_meta = (intent or {}).get("parts") or {}
+
+    crystals: list[dict[str, Any]] = []
+    seen_xtal: set[tuple[str, str]] = set()
+    for ref, meta in sorted(parts_meta.items()):
+        role_v = str(((meta.get("role") or {}).get("value")) or "").lower()
+        if role_v != "crystal" or ref not in by_ref:
+            continue
+        tgt = ((meta.get("target") or {}).get("value") or {}).get("ref")
+        if tgt and tgt in by_ref and tgt != ref:
+            dist = _fp_distance_mm(by_ref[ref], by_ref[tgt])
+            seen_xtal.add((ref, tgt))
+            crystals.append({
+                "crystal": ref,
+                "host": tgt,
+                "distance_mm": round(dist, 2),
+                "limit_mm": CRYSTAL_MAX_DIST_MM,
+                "exceeds": dist > CRYSTAL_MAX_DIST_MM,
+            })
+        else:
+            # Fallback: find nearest multi-pin IC sharing a non-power net with this crystal
+            sig_nets = {n for n in by_ref[ref].nets if not is_power_net(n)}
+            hosts = [
+                fp for fp in board.footprints
+                if fp.ref != ref and len(fp.pads) >= 8 and (fp.nets & sig_nets)
+            ]
+            if hosts:
+                host = min(hosts, key=lambda fp: _fp_distance_mm(by_ref[ref], fp))
+                if (ref, host.ref) not in seen_xtal:
+                    dist = _fp_distance_mm(by_ref[ref], host)
+                    seen_xtal.add((ref, host.ref))
+                    crystals.append({
+                        "crystal": ref,
+                        "host": host.ref,
+                        "distance_mm": round(dist, 2),
+                        "limit_mm": CRYSTAL_MAX_DIST_MM,
+                        "exceeds": dist > CRYSTAL_MAX_DIST_MM,
+                    })
+
+    inductors: list[dict[str, Any]] = []
+    seen_ind: set[tuple[str, str]] = set()
+    for blk in blocks:
+        if blk["kind"] != "converter":
+            continue
+        conv_ref = blk["anchor"]
+        if conv_ref not in by_ref:
+            continue
+        for memb in blk["members"]:
+            if memb == conv_ref or memb not in by_ref:
+                continue
+            m_role = str(((parts_meta.get(memb) or {}).get("role") or {}).get("value") or "").lower()
+            if m_role == "converter_inductor" or by_ref[memb].prefix == "L":
+                if (memb, conv_ref) in seen_ind:
+                    continue
+                seen_ind.add((memb, conv_ref))
+                dist = _fp_distance_mm(by_ref[memb], by_ref[conv_ref])
+                inductors.append({
+                    "inductor": memb,
+                    "converter": conv_ref,
+                    "distance_mm": round(dist, 2),
+                    "limit_mm": BUCK_INDUCTOR_MAX_DIST_MM,
+                    "exceeds": dist > BUCK_INDUCTOR_MAX_DIST_MM,
+                    "members": list(blk["members"]),
+                })
+    # Also pick up standalone converter_inductor claims if not in a block
+    for ref, meta in sorted(parts_meta.items()):
+        role_v = str(((meta.get("role") or {}).get("value")) or "").lower()
+        if role_v != "converter_inductor" or ref not in by_ref:
+            continue
+        tgt = ((meta.get("target") or {}).get("value") or {}).get("ref")
+        if tgt and tgt in by_ref and (ref, tgt) not in seen_ind:
+            seen_ind.add((ref, tgt))
+            dist = _fp_distance_mm(by_ref[ref], by_ref[tgt])
+            inductors.append({
+                "inductor": ref,
+                "converter": tgt,
+                "distance_mm": round(dist, 2),
+                "limit_mm": BUCK_INDUCTOR_MAX_DIST_MM,
+                "exceeds": dist > BUCK_INDUCTOR_MAX_DIST_MM,
+                "members": [tgt, ref],
+            })
+
+    crystals.sort(key=lambda r: (-r["distance_mm"], r["crystal"]))
+    inductors.sort(key=lambda r: (-r["distance_mm"], r["inductor"]))
+    return {"crystals": crystals, "buck_inductors": inductors}
+
+
+def _format_mcp_call(board_path: str, refs: list[str]) -> tuple[dict[str, Any], str]:
+    args = {
+        "board_path": board_path,
+        "refs": refs,
+        "preserve_routing": "outside_cluster",
+        "route": True,
+    }
+    preview = (
+        "placer__place_cluster("
+        f"board_path={json.dumps(board_path)}, "
+        f"refs={json.dumps(refs)}, "
+        'preserve_routing="outside_cluster", '
+        "route=True)"
+    )
+    return {"tool": "placer__place_cluster", "arguments": args}, preview
+
+
+def _extract_drc_and_route_metrics(
+    route_report: dict | None,
+    drc_report: dict | None,
+) -> tuple[dict | None, dict[str, Any]]:
+    drc_data = drc_report
+    route_summary: dict[str, Any] = {}
+    if not isinstance(route_report, dict):
+        return drc_data, route_summary
+    if drc_data is None:
+        stages = route_report.get("stages") or {}
+        drc_stage = stages.get("drc")
+        if isinstance(drc_stage, dict):
+            if "unconnected_items" in drc_stage or "violations" in drc_stage:
+                drc_data = drc_stage
+            elif isinstance(drc_stage.get("raw"), dict):
+                drc_data = drc_stage["raw"]
+    rm = route_report.get("metrics") or {}
+    if isinstance(rm.get("route"), dict):
+        rm = rm["route"]
+    if isinstance(rm, dict):
+        for key in ("coverage_pct", "unrouted", "vias", "track_length_mm", "router_stop"):
+            if key in rm and rm[key] is not None:
+                route_summary[key] = rm[key]
+    stages = route_report.get("stages") or {}
+    drc_stage = stages.get("drc") or {}
+    if isinstance(drc_stage, dict):
+        for key in ("router_caused", "new_non_routing", "unconnected"):
+            if key in drc_stage and drc_stage[key] is not None:
+                route_summary[key] = drc_stage[key]
+    return drc_data, route_summary
+
+
+def build_review_sheet(
+    board_path: str | Path,
+    *,
+    board: Board | None = None,
+    intent: dict | None = None,
+    route_report: dict | None = None,
+    drc_report: dict | None = None,
+    sizing_info: dict | None = None,
+    max_suggestions: int = 3,
+) -> dict[str, Any]:
+    """Build a read-only structured review sheet and top-N Safe ECO suggestions for *board_path*."""
+    bpath = Path(board_path)
+    bpath_str = str(bpath)
+    if board is None:
+        board = read_board(bpath, include_fill=True)
+    if intent is None:
+        intent = infer.draft(board)
+
+    parts_meta = (intent or {}).get("parts") or {}
+    blocks, ref_to_block = _index_blocks(intent)
+    sizing_rep = sizing_info if sizing_info is not None else sizing.board_sizing_report(board)
+    lint_rep = lint.audit(board, intent)
+    drc_data, route_summary = _extract_drc_and_route_metrics(route_report, drc_report)
+    iface_rep = (
+        interfaces.report(
+            board,
+            intent,
+            drc_data,
+            unconnected_truncated=len(drc_data.get("unconnected_items") or ()) >= 499,
+        )
+        if isinstance(drc_data, dict)
+        else None
+    )
+    fronts_rep = senior_scorecard.audit_blocked_ic_fronts(board)
+    distances = _audit_critical_distances(board, intent, blocks)
+
+    # Collect ranked ECO suggestion candidates: (sort_key, dedup_key, payload)
+    candidates: list[tuple[tuple[int, float, str], str, dict[str, Any]]] = []
+    _CRIT_LINT_PRIORITY = {
+        "fb_near_sw": 0,
+        "fb_under_inductor": 0,
+        "reference_split_crossing": 1,
+        "signal_under_crystal": 2,
+        "analog_thermal_proximity": 3,
+        "buck_hot_loop": 4,
+    }
+
+    # 1. Critical lint findings (highest priority)
+    for f in lint_rep.get("findings") or ():
+        if f.get("severity") != "critical":
+            continue
+        rule = str(f.get("rule") or "lint_critical")
+        seed_refs = list(f.get("refs") or ())
+        if not seed_refs and f.get("net"):
+            seed_refs = _refs_for_net(board, str(f["net"]), parts_meta)
+        eco_refs = _expand_eco_refs(seed_refs, board, parts_meta, ref_to_block)
+        if not eco_refs:
+            continue
+        sub_rank = _CRIT_LINT_PRIORITY.get(rule, 5)
+        # Keep Top-3 actionable by avoiding multiple slots for the same rule on overlapping nets/ICs.
+        dedup_key = f"rule:{rule}" if rule == "reference_split_crossing" else f"cluster:{','.join(sorted(eco_refs[:4]))}"
+        candidates.append((
+            (0, float(sub_rank), rule),
+            dedup_key,
+            {
+                "priority": "critical",
+                "category": f"lint:{rule}",
+                "title": f"Resolve critical `{rule}` around {', '.join(eco_refs[:3])}",
+                "evidence": str(f.get("detail") or f.get("message") or rule),
+                "refs": eco_refs,
+            },
+        ))
+
+    # 2. Open or shorted differential pairs
+    if iface_rep:
+        for pair in iface_rep.get("pairs") or ():
+            if pair.get("status") not in ("open", "short"):
+                continue
+            seed_refs: list[str] = []
+            for leg_key in ("positive", "negative"):
+                leg = (pair.get("legs") or {}).get(leg_key) or {}
+                for pad_id in leg.get("open_pads") or leg.get("pads") or ():
+                    ref = str(pad_id).split(".", 1)[0]
+                    if ref not in seed_refs:
+                        seed_refs.append(ref)
+            eco_refs = _expand_eco_refs(seed_refs, board, parts_meta, ref_to_block)
+            if not eco_refs:
+                continue
+            dedup_key = f"pair:{pair['name']}"
+            candidates.append((
+                (1, 0.0 if pair["status"] == "short" else 1.0, str(pair["name"])),
+                dedup_key,
+                {
+                    "priority": "critical" if pair["status"] == "short" else "high",
+                    "category": "open_diff_pair",
+                    "title": f"Close {pair['status']} differential pair `{pair['name']}`",
+                    "evidence": (
+                        f"Pair {pair['name']} status={pair['status']}; "
+                        f"open pads: {pair['legs']['positive']['open_pads'] + pair['legs']['negative']['open_pads']}"
+                    ),
+                    "refs": eco_refs,
+                },
+            ))
+
+    # 3. Buck converter inductors > 8 mm from converter IC
+    for row in distances["buck_inductors"]:
+        if not row["exceeds"]:
+            continue
+        eco_refs = _expand_eco_refs(row["members"], board, parts_meta, ref_to_block)
+        if not eco_refs:
+            continue
+        dedup_key = f"cluster:{','.join(sorted(eco_refs[:4]))}"
+        candidates.append((
+            (2, -float(row["distance_mm"]), row["converter"]),
+            dedup_key,
+            {
+                "priority": "high",
+                "category": "buck_loop",
+                "title": f"Tighten switching converter `{row['converter']}` / `{row['inductor']}` hot loop",
+                "evidence": (
+                    f"Inductor {row['inductor']} is {row['distance_mm']:.2f} mm from {row['converter']} "
+                    f"(> {BUCK_INDUCTOR_MAX_DIST_MM:.1f} mm limit)"
+                ),
+                "refs": eco_refs,
+            },
+        ))
+
+    # 4. Crystal > 10 mm from host MCU/IC
+    for row in distances["crystals"]:
+        if not row["exceeds"]:
+            continue
+        xtal_ref = row["crystal"]
+        xtal_seeds = [xtal_ref] + [
+            r for r, m in sorted(parts_meta.items())
+            if str(((m.get("role") or {}).get("value")) or "").lower() in ("crystal_load_cap", "crystal_aux")
+            and (((m.get("target") or {}).get("value") or {}).get("ref") == xtal_ref)
+        ]
+        eco_refs = [
+            r for r in _expand_eco_refs(xtal_seeds, board, parts_meta, ref_to_block)
+            if r != row["host"]
+        ]
+        if not eco_refs:
+            continue
+        dedup_key = f"xtal:{row['crystal']}"
+        candidates.append((
+            (3, -float(row["distance_mm"]), row["crystal"]),
+            dedup_key,
+            {
+                "priority": "high",
+                "category": "crystal_placement",
+                "title": f"Move crystal cluster `{row['crystal']}` closer to host `{row['host']}`",
+                "evidence": (
+                    f"Crystal {row['crystal']} is {row['distance_mm']:.2f} mm from {row['host']} "
+                    f"(> {CRYSTAL_MAX_DIST_MM:.1f} mm limit)"
+                ),
+                "refs": eco_refs,
+            },
+        ))
+
+    # 5. Open power/ground domains (when interface report available)
+    if iface_rep:
+        for dom in sorted(
+            (d for d in iface_rep.get("domains") or () if d.get("status") == "open" and d.get("open_pads")),
+            key=lambda d: (-len(d["open_pads"]), d["net"]),
+        ):
+            seed_refs = list(dict.fromkeys(str(p).split(".", 1)[0] for p in dom["open_pads"]))
+            eco_refs = _expand_eco_refs(seed_refs, board, parts_meta, ref_to_block)
+            if not eco_refs:
+                continue
+            dedup_key = f"domain:{dom['net']}"
+            candidates.append((
+                (4, -float(len(dom["open_pads"])), dom["net"]),
+                dedup_key,
+                {
+                    "priority": "medium",
+                    "category": "open_power_domain",
+                    "title": f"Stitch {len(dom['open_pads'])} open `{dom['net']}` pads",
+                    "evidence": f"Open {dom['kind']} pads on {dom['net']}: {', '.join(dom['open_pads'][:6])}",
+                    "refs": eco_refs,
+                },
+            ))
+
+    # 6. Top blocked-front IC (passives blocking 0/+45/-45 deg fanout corridors)
+    blocked_by_ic: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in fronts_rep.get("blocked") or ():
+        blocked_by_ic[str(row["ic"])].append(row)
+    for ic_ref, rows in sorted(blocked_by_ic.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        blocker_counts = Counter(b for r in rows for b in r.get("blockers") or ())
+        top_blockers = [ref for ref, _cnt in blocker_counts.most_common(MAX_CLUSTER_REFS - 1)]
+        eco_refs = _expand_eco_refs(top_blockers, board, parts_meta, ref_to_block)
+        if not eco_refs:
+            continue
+        dedup_key = f"blocked:{ic_ref}"
+        candidates.append((
+            (5, -float(len(rows)), ic_ref),
+            dedup_key,
+            {
+                "priority": "medium",
+                "category": "blocked_ic_front",
+                "title": f"Unblock {len(rows)} fanout pin(s) on `{ic_ref}`",
+                "evidence": (
+                    f"{len(rows)} perimeter pins on {ic_ref} have all 3 escape corridors blocked by "
+                    f"{', '.join(top_blockers[:5])}"
+                ),
+                "refs": eco_refs,
+            },
+        ))
+
+    # 7. Warning-level lint fallback if fewer than max_suggestions
+    for f in lint_rep.get("findings") or ():
+        if f.get("severity") != "warning":
+            continue
+        rule = str(f.get("rule") or "lint_warning")
+        seed_refs = list(f.get("refs") or ())
+        if not seed_refs and f.get("net"):
+            seed_refs = _refs_for_net(board, str(f["net"]), parts_meta)
+        eco_refs = _expand_eco_refs(seed_refs, board, parts_meta, ref_to_block)
+        if not eco_refs:
+            continue
+        dedup_key = f"warn:{rule}:{','.join(sorted(eco_refs[:3]))}"
+        candidates.append((
+            (6, 0.0, rule),
+            dedup_key,
+            {
+                "priority": "medium",
+                "category": f"lint:{rule}",
+                "title": f"Improve `{rule}` around {', '.join(eco_refs[:3])}",
+                "evidence": str(f.get("detail") or f.get("message") or rule),
+                "refs": eco_refs,
+            },
+        ))
+
+    candidates.sort(key=lambda item: item[0])
+    suggestions: list[dict[str, Any]] = []
+    seen_dedup: set[str] = set()
+    seen_ref_sets: set[frozenset[str]] = set()
+    for _sort_key, dedup_key, payload in candidates:
+        if len(suggestions) >= max_suggestions:
+            break
+        rset = frozenset(payload["refs"])
+        if dedup_key in seen_dedup or rset in seen_ref_sets:
+            continue
+        seen_dedup.add(dedup_key)
+        seen_ref_sets.add(rset)
+        mcp_call, cmd_preview = _format_mcp_call(bpath_str, payload["refs"])
+        suggestions.append({
+            "rank": len(suggestions) + 1,
+            **payload,
+            "mcp_call": mcp_call,
+            "command_preview": cmd_preview,
+        })
+
+    unrouted_count = route_summary.get("unrouted")
+    if unrouted_count is None and isinstance(drc_data, dict):
+        unrouted_count = len(drc_data.get("unconnected_items") or ())
+
+    iface_summary = (iface_rep or {}).get("summary") or {}
+    summary: dict[str, Any] = {
+        "board_name": board.name or bpath.stem,
+        "board_path": bpath_str,
+        "layers": len(board.copper_layers),
+        "footprints": len(board.footprints),
+        "has_copper": bool(lint_rep.get("has_copper")),
+        "sizing_status": sizing_rep.get("status") if sizing_rep.get("available") else None,
+        "current_size_mm": sizing_rep.get("current_size_mm"),
+        "recommended_size_mm": sizing_rep.get("recommended_size_mm"),
+        "lint_score": lint_rep.get("score"),
+        "lint_raw_score": lint_rep.get("raw_score"),
+        "lint_critical": int(lint_rep.get("critical_errors") or 0),
+        "lint_warnings": int(lint_rep.get("warnings") or 0),
+        "route_coverage_pct": route_summary.get("coverage_pct"),
+        "unrouted_count": unrouted_count,
+        "router_drc_errors": route_summary.get("router_caused"),
+        "pairs_connected": iface_summary.get("pairs_connected"),
+        "pairs_total": iface_summary.get("pairs"),
+        "domains_open": iface_summary.get("domains_open") or {},
+        "isolation_breaches": iface_summary.get("isolation_breaches"),
+        "blocked_ic_pins": int(fronts_rep.get("blocked_count") or 0),
+    }
+
+    return {
+        "version": REVIEW_SHEET_VERSION,
+        "read_only": True,
+        "summary": summary,
+        "sizing": sizing_rep,
+        "lint": {
+            "has_copper": lint_rep.get("has_copper"),
+            "score": lint_rep.get("score"),
+            "raw_score": lint_rep.get("raw_score"),
+            "critical_errors": lint_rep.get("critical_errors"),
+            "warnings": lint_rep.get("warnings"),
+            "top_findings": (lint_rep.get("findings") or [])[:8],
+        },
+        "interfaces": iface_rep,
+        "blocked_fronts": {
+            "checked_pins": fronts_rep.get("checked_pins", 0),
+            "blocked_count": fronts_rep.get("blocked_count", 0),
+            "blocked_rate": fronts_rep.get("blocked_rate", 0.0),
+        },
+        "critical_distances": distances,
+        "suggestions": suggestions,
+    }
+
+
+def render_markdown(sheet: dict[str, Any]) -> str:
+    """Render a structured review sheet dict as a concise 1-page KiCad collaboration Markdown report."""
+    s = sheet["summary"]
+    lines: list[str] = [
+        f"# KiCad Review Sheet: {s['board_name']}",
+        "",
+        (
+            f"- **Board:** `{s['board_path']}` ({s['layers']}L, {s['footprints']} parts, "
+            f"{'routed copper' if s['has_copper'] else 'placement only'})"
+        ),
+        "",
+        "## Health Snapshot",
+        "",
+        "| Check | Status / Value |",
+        "|---|---|",
+    ]
+    if s.get("sizing_status"):
+        cur = s.get("current_size_mm")
+        rec = s.get("recommended_size_mm")
+        sz_txt = f"{s['sizing_status']} (current {cur[0]}×{cur[1]} mm, recommended {rec[0]}×{rec[1]} mm)" if cur and rec else str(s["sizing_status"])
+    else:
+        sz_txt = "n/a"
+    lines.append(f"| Board Sizing | {sz_txt} |")
+
+    if s.get("route_coverage_pct") is not None or s.get("unrouted_count") is not None:
+        cov_s = f"{s['route_coverage_pct']}%" if s.get("route_coverage_pct") is not None else "n/a"
+        unr_s = str(s["unrouted_count"]) if s.get("unrouted_count") is not None else "n/a"
+        drc_s = str(s["router_drc_errors"]) if s.get("router_drc_errors") is not None else "n/a"
+        lines.append(f"| Routing & DRC | coverage {cov_s}, unrouted {unr_s}, router DRC {drc_s} |")
+
+    if s.get("pairs_total") is not None:
+        open_dom = s.get("domains_open") or {}
+        dom_s = ", ".join(f"{k}:{v}" if v else f"{k}:open" for k, v in sorted(open_dom.items())) if open_dom else "all closed"
+        lines.append(
+            f"| Interfaces | diff pairs {s['pairs_connected']}/{s['pairs_total']} connected; "
+            f"domains open: {dom_s}; isolation breaches: {s.get('isolation_breaches', 0)} |"
+        )
+
+    lint_val = f"{s['lint_score']} (raw {s['lint_raw_score']})" if s.get("lint_score") is not None else "unrouted"
+    lines.append(f"| Electrical Lint | {lint_val} ({s['lint_critical']} critical, {s['lint_warnings']} warnings) |")
+    lines.append(f"| IC Fanout | {s['blocked_ic_pins']} blocked perimeter pin(s) |")
+
+    # Key physical distances (only show if any crystals or buck inductors exist)
+    dists = sheet.get("critical_distances") or {}
+    dist_bullets: list[str] = []
+    for c in dists.get("crystals") or ():
+        flag = " **[OVER LIMIT]**" if c["exceeds"] else ""
+        dist_bullets.append(f"- Crystal `{c['crystal']}` → `{c['host']}`: {c['distance_mm']:.2f} mm (limit {c['limit_mm']:.0f} mm){flag}")
+    for b in dists.get("buck_inductors") or ():
+        flag = " **[OVER LIMIT]**" if b["exceeds"] else ""
+        dist_bullets.append(f"- Inductor `{b['inductor']}` → `{b['converter']}`: {b['distance_mm']:.2f} mm (limit {b['limit_mm']:.0f} mm){flag}")
+    if dist_bullets:
+        lines.extend(["", "## Critical Placement Distances", "", *dist_bullets[:6]])
+
+    top_findings = (sheet.get("lint") or {}).get("top_findings") or []
+    if top_findings:
+        lines.extend(["", "## Key Lint Findings", ""])
+        for f in top_findings[:6]:
+            sev = str(f.get("severity") or "info").upper()
+            lines.append(f"- **[{sev}]** `{f.get('rule')}`: {f.get('detail') or f.get('message') or ''}")
+
+    suggestions = sheet.get("suggestions") or []
+    lines.extend(["", f"## Top {len(suggestions)} Next Safe ECO Action(s)", ""])
+    if not suggestions:
+        lines.append("No blocking ECO issues detected; board is clean for final visual QA and fabrication sign-off.")
+    else:
+        for sug in suggestions:
+            lines.extend([
+                f"### {sug['rank']}. [{sug['priority'].upper()}] {sug['title']}",
+                f"- **Evidence:** {sug['evidence']}",
+                f"- **Cluster refs ({len(sug['refs'])}):** `{', '.join(sug['refs'])}`",
+                "```python",
+                sug["command_preview"],
+                "```",
+                "",
+            ])
+
+    lines.extend([
+        "---",
+        "*Read-only report: no board copper or placement was modified. Run any ECO command above to re-place only the named cluster while preserving all outside copper.*",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def write_review_sheet(
+    board_path: str | Path,
+    out_path: str | Path,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Build the 1-page review sheet for *board_path*, write Markdown to *out_path*, and return the dict."""
+    sheet = build_review_sheet(board_path, **kwargs)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(render_markdown(sheet), encoding="utf-8")
+    sheet["markdown_path"] = str(out)
+    return sheet

@@ -23,6 +23,7 @@ from shapely.ops import unary_union
 
 from .. import quality
 from .. import report as run_report
+from ..eval import interfaces as interfaces_mod
 from ..eval import legality
 from ..io.kicad import KiCadAdapterError, read_board, run_helper
 from ..ir import Board, is_ground_net, plane_zone_layers, power_layers
@@ -489,13 +490,23 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 reroute_after_sanitize: bool = True, prune_dangling: bool = True,
                 inject_gnd_return_vias: bool = True, restrict_hv_power_outer: bool = True,
                 fast_net_layer_lock: str = "auto", closed_loop_repair: str = "auto",
-                postprocess=None) -> dict:
+                postprocess=None, trial_mode: bool = False) -> dict:
     """Route-check ``board``.  ``reference_board`` is the original input whose DRC
     findings count as pre-existing (architecture 8.1.3); it defaults to ``board``
     itself, which is right only when ``board`` *is* the designer's file.  A
     candidate placement must pass its original board here, or violations it
     created would be excused as pre-existing."""
     started = time.monotonic()
+    if trial_mode:
+        # Fast trial-route mode (PR 2A): prepare -> Freerouting (2 passes default) -> finish ->
+        # drc_routed -> 1-pass sanitize_drc + wipeout check; skip heavy repair/heal stages.
+        reroute_after_sanitize = False
+        heal_thermals = False
+        heal_mask_bridges = False
+        prune_dangling = False
+        inject_gnd_return_vias = False
+        closed_loop_repair = "off"
+    max_sanitize_passes = 1 if trial_mode else MAX_SANITIZE_PASSES
     board = Path(board)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     run_dir = (Path(out_dir) if out_dir else RUNTIME_DIR / "route_check" / board.stem / stamp).resolve()
@@ -625,7 +636,12 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     t = tick("prepare", t)
 
     neck = neck_width_um if neck_width_um is not None else round(prepared["min_track_width_mm"] * 1000, 3)
-    cfg = replace(config, neck_width_um=neck) if config else RouterConfig(neck_width_um=neck)
+    if config is not None:
+        cfg = replace(config, neck_width_um=neck)
+    elif trial_mode:
+        cfg = RouterConfig(neck_width_um=neck, max_passes=2, deterministic=True)
+    else:
+        cfg = RouterConfig(neck_width_um=neck)
     if router_timeout_s is not None:
         cfg = replace(cfg, timeout_s=router_timeout_s)
     if cfg.copper_to_edge_clearance_um is None and edge_clr_mm > 0.0:
@@ -671,7 +687,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     vias_before_sanitize = int((finished.get("routing") or {}).get("vias") or 0)
     reroute_budget_s = 0
     if sanitize_drc and initial_router_drc > 0:
-        for pass_idx in range(1, MAX_SANITIZE_PASSES + 1):
+        for pass_idx in range(1, max_sanitize_passes + 1):
             sanitized_violations.extend(attribution.router)
             uuids = _router_item_uuids(attribution.router)
             if not uuids:
@@ -762,9 +778,13 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                 rr_keepouts, _ = keepouts_from(rr_prep["obstacles"]) if obstacle_keepouts else ([], [])
                 rr_dsn = rr_dir / "route.dsn"
                 rr_dsn.write_text(dsn.add_keepouts(rr_text, rr_keepouts), encoding="utf-8", newline="\n")
-                rr_timeout = min(60, max(20, cfg.timeout_s // 4))
+                if cfg.deterministic:
+                    rr_timeout = cfg.timeout_s
+                    rr_cfg = replace(cfg, timeout_s=rr_timeout, max_passes=cfg.max_passes)
+                else:
+                    rr_timeout = min(60, max(20, cfg.timeout_s // 4))
+                    rr_cfg = replace(cfg, timeout_s=rr_timeout)
                 reroute_budget_s = rr_timeout + 45
-                rr_cfg = replace(cfg, timeout_s=rr_timeout)
                 rr_ses = rr_dir / "route.ses"
                 rr_routed = route(rr_dsn, rr_ses, rr_dir / "freerouting", rr_cfg)
                 if rr_routed.session is not None:
@@ -968,7 +988,12 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
             )
             cl_dsn = cl_dir / "route.dsn"
             cl_dsn.write_text(dsn.add_keepouts(cl_text, keepouts), encoding="utf-8", newline="\n")
-            cl_timeout = min(60, max(20, cfg.timeout_s // 3))
+            if cfg.deterministic:
+                cl_timeout = cfg.timeout_s
+                cl_max_passes = cfg.max_passes
+            else:
+                cl_timeout = min(60, max(20, cfg.timeout_s // 3))
+                cl_max_passes = max(cfg.max_passes, 150)
             reroute_budget_s += cl_timeout + 30
             cl_ses = cl_dir / "route.ses"
             cl_cfg = (
@@ -977,7 +1002,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                     timeout_s=cl_timeout,
                     automatic_neckdown=False,
                     fanout=True,
-                    max_passes=max(cfg.max_passes, 150),
+                    max_passes=cl_max_passes,
                 )
                 if straggler_closure
                 else replace(cfg, timeout_s=cl_timeout)
@@ -1209,8 +1234,19 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     if postprocess is not None:
         postprocess(out_board)
     final_drc_path = work / "drc_final_saved.json"
-    result = drc.run(out_board, final_drc_path, refill=False)
-    attribution = drc.attribute(result, reference, exclusions=ref_exclusions)
+    if trial_mode and postprocess is None:
+        latest_drc = (
+            work / f"drc_sanitized_{sanitize_info['passes']}.json"
+            if sanitize_info["passes"] > 0
+            else work / "drc_routed.json"
+        )
+        if latest_drc.is_file():
+            shutil.copyfile(latest_drc, final_drc_path)
+        else:
+            final_drc_path.write_text(json.dumps(result, indent=1), encoding="utf-8")
+    else:
+        result = drc.run(out_board, final_drc_path, refill=False)
+        attribution = drc.attribute(result, reference, exclusions=ref_exclusions)
     final_board = read_board(out_board, include_fill=True)
     final_copper = quality.fill_state(final_board)
     generated = [row["uuid"] for row in mask_heal_info.get("added", [])]
@@ -1257,9 +1293,14 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
         "router_run": final_router_run,
         "router_passes": final_router.passes,
         "router_stop": final_router.stop_reason,
+        "initial_router_passes": routed.passes,
+        "initial_router_stop": routed.stop_reason,
         # pass_limit too: a pass-count budget is load-independent (same board twice, 163 s and 227 s
         # wall: byte-identical session); only a wall-clock stop (timeout/killed) depends on the CPU.
-        "deterministic": final_router.stop_reason in ("converged", "completed", "pass_limit"),
+        "deterministic": (
+            routed.stop_reason in ("converged", "completed", "pass_limit")
+            and final_router.stop_reason in ("converged", "completed", "pass_limit")
+        ),
         "pass_unrouted": final_router.pass_unrouted,
         "settled": freerouting_settled(final_router.stop_reason, final_router.pass_unrouted, unrouted),
         "router_internal_violations": final_router.internal_violations,
@@ -1293,10 +1334,17 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     verification = quality.routing_status(metrics, gates, final_copper)
     verification.update(artifact=quality.identity(out_board), drc_report=str(final_drc_path), changed_zones=final_issues,
                         changed_poses=pose_errors, generated_rule_areas=generated)
+    # What broke, per interface and per supply domain, on the saved board (coverage alone hides it).
+    interfaces = interfaces_mod.report(final_board, intent, result,
+                                       unconnected_truncated=unrouted > KICAD_DRC_UNCONNECTED_CAP)
     report = run_report.build(
         kind="route_check",
         inputs=inputs,
-        config={"router": asdict(cfg), "obstacle_keepouts": obstacle_keepouts},
+        config={
+            "router": asdict(cfg),
+            "obstacle_keepouts": obstacle_keepouts,
+            **({"trial_mode": True} if trial_mode else {}),
+        },
         stages={
             "prepare": {k: v for k, v in prepared.items() if k != "obstacles"},
             "layer_roles": [asdict(r) for r in ir.stackup.roles],
@@ -1335,6 +1383,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
              "input_pin_violations_seen_by_router": routed.pre_existing_violations},
         timings=timings,
         warnings=warnings,
+        interfaces=interfaces,
         artifacts={"run_dir": str(run_dir), "routed_board": str(out_board), "session": str(ses),
                    "final_drc": str(final_drc_path),
                    "dsn": str(final_dsn), "dsn_initial": str(route_dsn)},

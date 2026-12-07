@@ -199,8 +199,10 @@ def _route_pairs(board: Board, pairs: list[tuple[str, str]], *, fixed: list[dict
     """Route the pairs one after another; a pair that fails goes to the front of the next round.
 
     Measured on StickHub: 6 of 8 pairs route alone but only 4 in netlist order, because an earlier pair
-    takes the channel a later one needs.  Rounds stop when a round routes everything, repeats an order
-    already tried, or after ``PAIR_ROUNDS``.  The best round wins (most pairs, then least copper).
+    takes the channel a later one needs.  Rounds stop when a round routes everything, routes no more
+    pairs than the best round so far, repeats an order already tried, or after ``PAIR_ROUNDS``.  The best
+    round wins (most pairs, then least copper).  Every stop is a count, never a clock, so S6a stays
+    deterministic.
     """
     reservations = list(reservations or [])
     pair_claims = pair_claims or {}
@@ -216,7 +218,7 @@ def _route_pairs(board: Board, pairs: list[tuple[str, str]], *, fixed: list[dict
             )
             relaxed = None
             res = route_pair(board, pos, neg, rule, fixed=fixed + copper + reservations, retry_coarse=retry_coarse)
-            if res.failed is not None and reservations:
+            if res.failed is not None and reservations and "fewer than two terminals" not in str(res.failed):
                 pts = _pair_pad_xy(board, pos, neg)
                 far = [r for r in reservations
                        if not pts or min(math.dist(r["origin"], q) for q in pts) > 1.5]
@@ -240,9 +242,12 @@ def _route_pairs(board: Board, pairs: list[tuple[str, str]], *, fixed: list[dict
         length = sum(sum(r["length_mm"].values()) for r in rows.values())
         rounds.append({"order": [p for p, _n in order], "routed": len(ok)})
         key = (len(ok), -length)
+        gained = best is None or len(ok) > best["key"][0]
         if best is None or key > best["key"]:
             best = {"key": key, "copper": copper, "rows": [rows[p] for p in pairs]}
-        if not failed:
+        if not failed or not gained:
+            # A reordering that routes no more pairs than the best so far will not improve;
+            # stop deterministically by count instead of repeating full pair passes.
             break
         order = failed + ok
     if best is None:
@@ -791,29 +796,56 @@ def _prune_drc_items_from_s6a(
     return kept_copper, kept_taps, len(copper) - len(kept_copper)
 
 
-def _drop_nets_from_s6a(copper: list[dict], report: dict, live_taps: list, bad_nets: set[str]) -> tuple[list[dict], list]:
-    """Remove S6a copper and mark report rows for any net implicated in a pre-route DRC violation."""
+def _drop_nets_from_s6a(copper: list[dict], report: dict, live_taps: list, bad_nets: set[str],
+                        reason: str = "pruned: s6a DRC violation") -> tuple[list[dict], list]:
+    """Remove S6a copper and mark report rows for every net in ``bad_nets`` (``reason`` says why)."""
     kept_copper = [c for c in copper if c.get("net") not in bad_nets]
     kept_taps = []
     for item in live_taps:
         row, _track, _via = item
         if row.get("net") in bad_nets:
-            row.update(routed=False, failed="pruned: s6a DRC violation")
+            row.update(routed=False, failed=reason)
         else:
             kept_taps.append(item)
     for row in report.get("pairs", []):
         if row.get("routed") and set(row.get("pair") or ()) & bad_nets:
-            row.update(routed=False, failed="pruned: s6a DRC violation")
+            row.update(routed=False, failed=reason)
     for row in report.get("links", []):
         if row.get("routed") and row.get("net") in bad_nets:
-            row.update(routed=False, failed="pruned: s6a DRC violation")
+            row.update(routed=False, failed=reason)
     for row in report.get("escapes", []):
         if row.get("routed") and row.get("net") in bad_nets:
-            row.update(routed=False, failed="pruned: s6a DRC violation")
+            row.update(routed=False, failed=reason)
     for row in report.get("mains_highways", []):
         if row.get("routed") and row.get("net") in bad_nets:
-            row.update(routed=False, failed="pruned: s6a DRC violation")
+            row.update(routed=False, failed=reason)
+    for row in report.get("rf_traces", []):
+        if row.get("routed") and row.get("net") in bad_nets:
+            row.update(routed=False, failed=reason)
     return kept_copper, kept_taps
+
+
+RETURN_PATH_RULES = frozenset({"reference_split_crossing"})
+
+
+def _return_path_offenders(board_file: Path, intent: dict, report: dict) -> set[str]:
+    """All nets of every routed S6a pair or RF trace whose copper crosses a reference-plane gap.
+
+    Reads ``board_file`` with ``include_fill=True`` (matching the finished-board lint scorer;
+    ``macro_apply`` refills every board zone before saving ``out``) so return-path judgment runs
+    on real KiCad copper fill rather than an outline approximation.
+    """
+    from ..eval import lint
+
+    routed_pairs = [tuple(r.get("pair") or ()) for r in report.get("pairs", ()) if r.get("routed")]
+    routed_rf = {r.get("net") for r in report.get("rf_traces", ()) if r.get("routed") and r.get("net")}
+    if not routed_pairs and not routed_rf:
+        return set()
+    findings = lint.audit(read_board(board_file, include_fill=True), intent).get("findings", ())
+    flagged = {f.get("net") for f in findings if f.get("rule") in RETURN_PATH_RULES}
+    bad = {n for pair in routed_pairs if flagged & set(pair) for n in pair}
+    bad |= flagged & routed_rf
+    return bad
 
 
 def _write_and_verify_taps(src: Path, out: Path, copper: list[dict], live_taps: list,
@@ -871,8 +903,14 @@ def apply_to_board(
     retry_coarse: bool = False,
     prune_drc: bool = True,
     mains_highways: bool = True,
+    rf_traces: bool = True,
+    bus_match: bool = True,
+    return_path_guard: bool = True,
 ) -> dict:
     """Plan, write, refill-verify, and DRC-guard S6a critical copper on a placed board.
+
+    With ``return_path_guard`` (default) any routed pair or RF trace that crosses a gap or split
+    in its reference plane is removed whole and left to the router (``return_path_pruned``).
 
     Returns ``applied=True`` with ``s6a_board`` only when at least one S6a track or via
     survives refill verification with zero DRC violations touching S6a copper.  Otherwise
@@ -886,7 +924,7 @@ def apply_to_board(
     planned = plan(board, intent, pairs=pairs, links=links, taps=taps, escapes=escapes,
                    escape_signals=escape_signals, microvia=microvia,
                    power_first=power_first, retry_coarse=retry_coarse, dru_eff=dru_eff,
-                   mains_highways=mains_highways)
+                   mains_highways=mains_highways, rf_traces=rf_traces, bus_match=bus_match)
     copper, report = list(planned["copper"]), planned["report"]
     live_taps = list(planned["taps"])
     pruned_nets: list[str] = []
@@ -907,6 +945,7 @@ def apply_to_board(
             "copper": {"tracks": 0, "vias": 0},
             "drc_touching_s6a": [],
             "pruned_nets": pruned_nets,
+            "return_path_pruned": [],
             "hdi_rule_conflicts": conflicts,
             "report": report,
             "live_taps": [],
@@ -923,6 +962,7 @@ def apply_to_board(
             "copper": {"tracks": 0, "vias": 0},
             "drc_touching_s6a": [],
             "pruned_nets": pruned_nets,
+            "return_path_pruned": [],
             "report": report,
             "live_taps": [],
         }
@@ -962,6 +1002,21 @@ def apply_to_board(
                 else:
                     touching = []
 
+    return_path_pruned: list[str] = []
+    if copper and not touching and return_path_guard:
+        bad = _return_path_offenders(out, intent, report)
+        if bad:
+            return_path_pruned = sorted(bad)
+            copper, live_taps = _drop_nets_from_s6a(
+                copper, report, live_taps, bad,
+                reason="pruned: s6a copper crosses a reference-plane gap",
+            )
+            if copper:
+                copper, live_taps = _write_and_verify_taps(
+                    src, out, copper, live_taps, report, planned["plane_links"], board=board,
+                )
+    report["return_path_pruned"] = return_path_pruned
+
     drc_rows = [{"type": v["type"], "items": [i.get("description", "") for i in v.get("items", [])]} for v in touching]
     if not copper:
         return {
@@ -972,6 +1027,7 @@ def apply_to_board(
             "copper": {"tracks": 0, "vias": 0},
             "drc_touching_s6a": drc_rows,
             "pruned_nets": pruned_nets,
+            "return_path_pruned": return_path_pruned,
             "report": report,
             "live_taps": [],
         }
@@ -984,6 +1040,7 @@ def apply_to_board(
             "copper": {"tracks": sum("points" in c for c in copper), "vias": sum("points" not in c for c in copper)},
             "drc_touching_s6a": drc_rows,
             "pruned_nets": pruned_nets,
+            "return_path_pruned": return_path_pruned,
             "report": report,
             "live_taps": [],
         }
@@ -995,6 +1052,7 @@ def apply_to_board(
         "copper": {"tracks": sum("points" in c for c in copper), "vias": sum("points" not in c for c in copper)},
         "drc_touching_s6a": [],
         "pruned_nets": pruned_nets,
+        "return_path_pruned": return_path_pruned,
         "report": report,
         "live_taps": live_taps,
     }

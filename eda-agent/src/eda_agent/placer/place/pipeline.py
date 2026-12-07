@@ -27,9 +27,8 @@ from ..eval import congestion, legality
 from ..eval.metrics import critical_loops_intent, crossings, hpwl, regularity, rudy
 from ..eval.score import DECAP_BAD_MM, DECAP_GOOD_MM, evaluate
 from ..intent import model
-from ..io.kicad import read_board, write_board
+from ..io.kicad import read_board
 from ..render import Panel, gallery
-from ..route.check import RouteCheckError, route_check
 from ..toolchain import RUNTIME_DIR
 from . import (
     analytical,
@@ -43,6 +42,8 @@ from . import (
     rigid,
     rooms,
 )
+from . import route_chain as route_chain_mod
+from . import sizing as sizing_mod
 
 SA_MOVES_PER_PART = 2500  # declared: adaptive annealing budget scales cleanly across small and >=300-part boards
 SA_MIN_MOVES = 200_000
@@ -75,8 +76,18 @@ DEFAULT_STRATEGY: dict = {
     "closed_loop_repair": "auto",
     "stackup_policy": "locked",
     "compact_outline": False,
+    "auto_size_outline": False,
     "center_on_sheet": False,
     "floorplan_rooms": "auto",
+    # PR 2: move one end of a differential pair that cannot route and keep the move only if a real
+    # trial route closes the pair without collateral damage (place/interface_fit.py)
+    "interface_fit": "off",
+    # PR 5: answer route failures (open pair, supply pads cut off) with local placement changes that a
+    # real trial route must confirm (place/route_repair.py)
+    "route_repair": "off",
+    # PR 2A: select the winning floorplan variant by running a fast deterministic 2-pass trial route
+    # on a diverse Top-K pool (K determined from Board IR, P7) instead of pre-route pro_score alone.
+    "trial_route_select": "off",
 }
 
 
@@ -120,16 +131,22 @@ def normalize_strategy(strategy: dict | None) -> dict:
         raise ValueError(f"unsupported strategy.closed_loop_repair: {out['closed_loop_repair']!r}")
     if out["stackup_policy"] not in ("locked", "propose"):
         raise ValueError(f"unsupported strategy.stackup_policy: {out['stackup_policy']!r}")
+    if out["route_repair"] not in ("auto", "off"):
+        raise ValueError(f"unsupported strategy.route_repair: {out['route_repair']!r}")
+    if out["trial_route_select"] not in ("auto", "off"):
+        raise ValueError(f"unsupported strategy.trial_route_select: {out['trial_route_select']!r}")
+    if out["interface_fit"] not in ("auto", "off"):
+        raise ValueError(f"unsupported strategy.interface_fit: {out['interface_fit']!r}")
     if out["floorplan_rooms"] not in ("auto", "on", "off"):
         raise ValueError(f"unsupported strategy.floorplan_rooms: {out['floorplan_rooms']!r}")
     for bkey in ("soft_overlap_phase", "s6a_mains_highways", "s6a_power_first",
-                 "s6a_escape_signals", "compact_outline", "center_on_sheet"):
+                 "s6a_escape_signals", "compact_outline", "auto_size_outline", "center_on_sheet"):
         out[bkey] = bool(out[bkey])
     if out["compact_outline"]:
         # mechanical.compact_outline only edits the in-memory outline; nothing writes Edge.Cuts back,
         # so accepting the flag would record a strategy the delivered board does not have.
         raise ValueError("strategy.compact_outline is not supported by place_board (the outline is never "
-                         "written back); resize Edge.Cuts in KiCad and re-run")
+                         "written back); use strategy.auto_size_outline, or resize Edge.Cuts in KiCad and re-run")
     return out
 
 
@@ -209,7 +226,10 @@ def _solve_one(board, *, side_policy: str, mode: str, seed: int, intent: dict | 
         macros.update(rigid.compile_array_macros(pb, intent))
     if rigid_blocks and intent:
         groups = {}
-        seeded_poses, _, _ = blocks.seed(pb, intent, _greedy_start(pb), groups=groups)
+        seeded_poses, _, _ = blocks.seed(
+            pb, intent, _greedy_start(pb), groups=groups,
+            allowed_kinds=blocks.RIGID_MACRO_KINDS, density_adaptive_gap=True,
+        )
         block_macros = rigid.compile_macros(pb, seeded_poses, groups)
         used_by_arrays = {p.ref for m in macros.values() for p in m.parts}
         for root, bm in block_macros.items():
@@ -773,7 +793,8 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
           restarts: int | None = None, w_reg: float | None = None,
           w_cross_override: float | None = None, soft_overlap_phase: bool = True,
           precision_terms: bool = True, sa_flags: dict | None = None,
-          floorplan_rooms: str = "auto") -> tuple:
+          floorplan_rooms: str = "auto", return_trial_pool: bool = False,
+          trial_pool_k: int | None = None) -> tuple:
     """Place the board, comparing independent floorplan candidates when requested."""
     t0 = time.monotonic()
     original = board
@@ -815,7 +836,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
     modes = []
     if use_floorplan:
         modes.append(("blocks", True, False))
-        if intent.get("blocks"):
+        if blocks.has_rigid_macro_candidates(intent):
             modes.append(("rigid", True, False))
         if selected:
             modes.extend([("reserve", False, True), ("combined", True, True)])
@@ -826,7 +847,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
     # Phase 1A: Never starve SA on large (>= 175 movable) boards by dividing SA budget by 4;
     # instead drop redundant variants and keep full/high SA depth.
     if len(modes) >= 3 and movable_est >= 175:
-        keep_names = {"blocks", "combined", "rooms", "aprons"} if selected else {"blocks", "rigid", "rooms", "aprons"}
+        keep_names = {"blocks", "rigid", "combined", "rooms", "aprons"} if selected else {"blocks", "rigid", "rooms", "aprons"}
         modes = [m for m in modes if m[0] in keep_names]
         divisor = 2 if movable_est >= 400 else 1
     else:
@@ -850,7 +871,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
         if not use_floorplan:
             return cand, cand_audit, None
         rm = cand_info.get("rigid_macros") or {}
-        if rm.get("corridors", {}).get("total") or any(_legality_key(cand_info)):
+        if any(_legality_key(cand_info)):
             return cand, cand_audit, None
         rigid_members = {r for group in rm.get("members", []) for r in group}
         refine_fixed = set(cand_info["fixed"]) | rigid_members
@@ -940,11 +961,21 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
     audit = measure(placed)
     comparisons = {}
     tail_refinement = None
+    all_candidates: list[dict] = []
     if use_floorplan:
         placed, audit, tail_refinement = refine_decap(placed, info, audit)
         baseline, baseline_info = placed, info
         base_metrics = _floorplan_metrics(baseline, intent)
         rank = _floorplan_rank(baseline_info, base_metrics, audit, baseline_metrics=base_metrics)
+        all_candidates.append({
+            "name": "baseline",
+            "board": baseline,
+            "info": baseline_info,
+            "audit": audit,
+            "metrics": base_metrics,
+            "rank": rank,
+            "tail_refinement": tail_refinement,
+        })
         force_rooms = floorplan_rooms == "on" and active_room_plan is not None
         for name, _use_blocks, _reserve in list(modes) + extra_mode_names:
             other, other_info = solved_by_name[name]
@@ -966,6 +997,15 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
                 comparisons[name]["rigid_macros"] = other_info.get("rigid_macros")
                 if not other_info.get("rigid_macros"):
                     continue
+            all_candidates.append({
+                "name": name,
+                "board": other,
+                "info": other_info,
+                "audit": other_audit,
+                "metrics": guard["candidate"],
+                "rank": other_rank,
+                "tail_refinement": other_refinement,
+            })
             if force_rooms and name.startswith("rooms"):
                 if _legality_key(other_info) <= _legality_key(baseline_info) and (
                     not variant.startswith("rooms") or other_rank < rank
@@ -977,123 +1017,351 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
                 variant, placed, info, audit, rank, tail_refinement = (
                     name, other, other_info, other_audit, other_rank, other_refinement
                 )
-    reservations_used = variant in ("reserve", "combined", "combined_s2")
-    winner_room_plan = _plan_for_variant(variant)
-    congestion_refinement = None
-    passive_alignment = None
-    orderliness_polish = None
-    rigid_macros = info.get("rigid_macros") or {}
-    if use_floorplan and not rigid_macros.get("corridors", {}).get("total") and not any(_legality_key(info)):
-        placed, audit, congestion_refinement = _refine_congestion(
-            placed, info, audit, intent=intent, variant=variant,
-            reservations_used=reservations_used, seed=seed, measure=measure, t0=t0,
-            sa_flags=sa_flags, room_plan=winner_room_plan,
-        )
-        if congestion_refinement and congestion_refinement["accepted_rounds"] > 0:
-            info.setdefault("cost_final_stage", "before_congestion_refinement")
-        rigid_members = {r for group in rigid_macros.get("members", []) for r in group}
-        refine_fixed = set(info["fixed"]) | rigid_members
-        blocked = blocked_exits(audit)
-        # Precompute world-space exit corridor bounding boxes so align_passives only runs escape.audit
-        # when a moved passive's old or new box actually enters an IC's escape zone.
-        from ..geometry import transform as _xf
 
-        flipped_ic = {fp.ref for fp in placed.footprints if fp.side != board.fp(fp.ref).side}
-        exit_boxes = []
-        for ic_ref, row in exits.items():
-            ic_fp = placed.fp(ic_ref)
-            if not row:
-                continue
-            mirror = -1.0 if ic_ref in flipped_ic else 1.0
-            pts = [_xf((pt[0], pt[1] * mirror), ic_fp.position, ic_fp.rotation) for e in row for pt in (e.start, e.end)]
-            pad_m = max(max(e.width, e.via_space) for e in row) + 0.5
-            exit_boxes.append((
-                min(p[0] for p in pts) - pad_m,
-                min(p[1] for p in pts) - pad_m,
-                max(p[0] for p in pts) + pad_m,
-                max(p[1] for p in pts) + pad_m,
-                ic_fp.side,
-            ))
-
-        def preserve_align(board_state, moved_boxes=None):
-            if moved_boxes is not None and exit_boxes:
-                touches_exit = False
-                for mx0, my0, mx1, my1, mside in moved_boxes:
-                    for ex0, ey0, ex1, ey1, eside in exit_boxes:
-                        if mside == eside and mx0 <= ex1 and mx1 >= ex0 and my0 <= ey1 and my1 >= ey0:
-                            touches_exit = True
-                            break
-                    if touches_exit:
-                        break
-                if not touches_exit:
-                    return True
-            return blocked_exits(measure(board_state)) <= blocked
-
-        placed, passive_alignment = decap.align_passives(
-            placed, intent, refine_fixed, preserve_escapes=preserve_align,
-            max_trials=max(700, 5 * movable_est), extend=True, room_plan=winner_room_plan,
-        )
-        if passive_alignment["moved"]:
-            audit = measure(placed)
-            blocked = blocked_exits(audit)
-            pol_cand, pol_decap = decap.refine(
-                placed, intent, refine_fixed, preserve_escapes=preserve_align, room_plan=winner_room_plan,
+    def _finalize_candidate(cand_variant: str, cand_placed, cand_info: dict, cand_audit: dict, cand_tail):
+        cand_res_used = cand_variant in ("reserve", "combined", "combined_s2")
+        cand_room_plan = _plan_for_variant(cand_variant)
+        congestion_refinement = None
+        passive_alignment = None
+        orderliness_polish = None
+        rigid_macros = cand_info.get("rigid_macros") or {}
+        if use_floorplan and not any(_legality_key(cand_info)):
+            cand_placed, cand_audit, congestion_refinement = _refine_congestion(
+                cand_placed, cand_info, cand_audit, intent=intent, variant=cand_variant,
+                reservations_used=cand_res_used, seed=seed, measure=measure, t0=t0,
+                sa_flags=sa_flags, room_plan=cand_room_plan,
             )
-            if pol_decap["moved"]:
-                pol_cand, pol_align = decap.align_passives(
-                    pol_cand, intent, refine_fixed, preserve_escapes=preserve_align,
-                    max_trials=200, extend=True, seed_moved=set(pol_decap["moved"]),
-                    room_plan=winner_room_plan,
+            if congestion_refinement and congestion_refinement["accepted_rounds"] > 0:
+                cand_info.setdefault("cost_final_stage", "before_congestion_refinement")
+            rigid_members = {r for group in rigid_macros.get("members", []) for r in group}
+            refine_fixed = set(cand_info["fixed"]) | rigid_members
+            blocked = blocked_exits(cand_audit)
+            # Precompute world-space exit corridor bounding boxes so align_passives only runs escape.audit
+            # when a moved passive's old or new box actually enters an IC's escape zone.
+            from ..geometry import transform as _xf
+
+            flipped_ic = {fp.ref for fp in cand_placed.footprints if fp.side != board.fp(fp.ref).side}
+            exit_boxes = []
+            for ic_ref, row in exits.items():
+                ic_fp = cand_placed.fp(ic_ref)
+                if not row:
+                    continue
+                mirror = -1.0 if ic_ref in flipped_ic else 1.0
+                pts = [_xf((pt[0], pt[1] * mirror), ic_fp.position, ic_fp.rotation) for e in row for pt in (e.start, e.end)]
+                pad_m = max(max(e.width, e.via_space) for e in row) + 0.5
+                exit_boxes.append((
+                    min(p[0] for p in pts) - pad_m,
+                    min(p[1] for p in pts) - pad_m,
+                    max(p[0] for p in pts) + pad_m,
+                    max(p[1] for p in pts) + pad_m,
+                    ic_fp.side,
+                ))
+
+            def preserve_align(board_state, moved_boxes=None):
+                if moved_boxes is not None and exit_boxes:
+                    touches_exit = False
+                    for mx0, my0, mx1, my1, mside in moved_boxes:
+                        for ex0, ey0, ex1, ey1, eside in exit_boxes:
+                            if mside == eside and mx0 <= ex1 and mx1 >= ex0 and my0 <= ey1 and my1 >= ey0:
+                                touches_exit = True
+                                break
+                        if touches_exit:
+                            break
+                    if not touches_exit:
+                        return True
+                return blocked_exits(measure(board_state)) <= blocked
+
+            cand_placed, passive_alignment = decap.align_passives(
+                cand_placed, intent, refine_fixed, preserve_escapes=preserve_align,
+                max_trials=max(700, 5 * movable_est), extend=True, room_plan=cand_room_plan,
+            )
+            if passive_alignment["moved"]:
+                cand_audit = measure(cand_placed)
+                blocked = blocked_exits(cand_audit)
+                pol_cand, pol_decap = decap.refine(
+                    cand_placed, intent, refine_fixed, preserve_escapes=preserve_align, room_plan=cand_room_plan,
                 )
-                pol_metrics = _floorplan_metrics(pol_cand, intent)
-                cur_metrics = _floorplan_metrics(placed, intent)
-                if (pol_metrics["crossings"] <= cur_metrics["crossings"]
-                        and (pol_metrics["decap_median_mm"] or 0.0) <= (cur_metrics["decap_median_mm"] or math.inf)
-                        and (pol_metrics["all_decap_p90_mm"] or 0.0) <= (cur_metrics["all_decap_p90_mm"] or math.inf)):
-                    placed = pol_cand
-                    audit = measure(placed)
-                    passive_alignment["post_decap_polish"] = {
-                        "decap_moved": pol_decap["moved"],
-                        "align_moved": pol_align["moved"],
-                    }
-            info.setdefault("cost_final_stage", "before_passive_alignment")
-            passive_alignment["output_metrics"] = _floorplan_metrics(placed, intent)
-        blocked = blocked_exits(audit)
-        placed, orderliness_polish = decap.polish_orderliness(
-            placed, intent, refine_fixed, preserve_escapes=preserve_align, room_plan=winner_room_plan,
-        )
-        if orderliness_polish["moved"]:
-            audit = measure(placed)
-            info.setdefault("cost_final_stage", "before_orderliness_polish")
-            orderliness_polish["output_metrics"] = _floorplan_metrics(placed, intent)
-    info["pathfinder"] = congestion.summary(placed)
-    info["congestion_refinement"] = congestion_refinement
-    info["passive_alignment"] = passive_alignment
-    info["orderliness_polish"] = orderliness_polish
-    info["floorplan"] = {"requested": use_floorplan, "reservations_used": reservations_used,
-                         "reserved_pad_count": sum(map(len, selected.values())) if reservations_used else 0,
-                         "selected_variant": variant, "quality_guard": comparisons.get(variant),
-                         "comparisons": comparisons, "escape": audit, "iteration_budget_divisor": divisor,
-                         "parallel_workers": workers,
-                         "rooms_plan_available": bool(active_room_plan),
-                         "rooms": winner_room_plan.to_summary() if winner_room_plan is not None else None,
-                         "decap_refinement": tail_refinement, "congestion_refinement": congestion_refinement,
-                         "passive_alignment": passive_alignment,
-                         "orderliness_polish": orderliness_polish}
-    for row in anchors:
-        ref = row["ref"]
-        placed.fp(ref).locked = original.fp(ref).locked
-        info["fixed"][ref] = f"mechanical constraint ({row['mode']})"
-    info["mechanical_anchors"] = anchors
-    info["effective_restarts"] = eff_restarts
-    if restarts is not None and not use_floorplan:
-        info["restarts_ignored"] = "restarts only add seeded floorplan variants (floorplan=true with an intent)"
+                if pol_decap["moved"]:
+                    pol_cand, pol_align = decap.align_passives(
+                        pol_cand, intent, refine_fixed, preserve_escapes=preserve_align,
+                        max_trials=200, extend=True, seed_moved=set(pol_decap["moved"]),
+                        room_plan=cand_room_plan,
+                    )
+                    pol_metrics = _floorplan_metrics(pol_cand, intent)
+                    cur_metrics = _floorplan_metrics(cand_placed, intent)
+                    if (pol_metrics["crossings"] <= cur_metrics["crossings"]
+                            and (pol_metrics["decap_median_mm"] or 0.0) <= (cur_metrics["decap_median_mm"] or math.inf)
+                            and (pol_metrics["all_decap_p90_mm"] or 0.0) <= (cur_metrics["all_decap_p90_mm"] or math.inf)):
+                        cand_placed = pol_cand
+                        cand_audit = measure(cand_placed)
+                        passive_alignment["post_decap_polish"] = {
+                            "decap_moved": pol_decap["moved"],
+                            "align_moved": pol_align["moved"],
+                        }
+                cand_info.setdefault("cost_final_stage", "before_passive_alignment")
+                passive_alignment["output_metrics"] = _floorplan_metrics(cand_placed, intent)
+            blocked = blocked_exits(cand_audit)
+            cand_placed, orderliness_polish = decap.polish_orderliness(
+                cand_placed, intent, refine_fixed, preserve_escapes=preserve_align, room_plan=cand_room_plan,
+            )
+            if orderliness_polish["moved"]:
+                cand_audit = measure(cand_placed)
+                cand_info.setdefault("cost_final_stage", "before_orderliness_polish")
+                orderliness_polish["output_metrics"] = _floorplan_metrics(cand_placed, intent)
+        cand_info["pathfinder"] = congestion.summary(cand_placed)
+        cand_info["congestion_refinement"] = congestion_refinement
+        cand_info["passive_alignment"] = passive_alignment
+        cand_info["orderliness_polish"] = orderliness_polish
+        cand_info["floorplan"] = {
+            "requested": use_floorplan, "reservations_used": cand_res_used,
+            "reserved_pad_count": sum(map(len, selected.values())) if cand_res_used else 0,
+            "selected_variant": cand_variant, "quality_guard": comparisons.get(cand_variant),
+            "comparisons": comparisons, "escape": cand_audit, "iteration_budget_divisor": divisor,
+            "parallel_workers": workers,
+            "rooms_plan_available": bool(active_room_plan),
+            "rooms": cand_room_plan.to_summary() if cand_room_plan is not None else None,
+            "decap_refinement": cand_tail, "congestion_refinement": congestion_refinement,
+            "passive_alignment": passive_alignment,
+            "orderliness_polish": orderliness_polish,
+        }
+        for row in anchors:
+            ref = row["ref"]
+            cand_placed.fp(ref).locked = original.fp(ref).locked
+            cand_info["fixed"][ref] = f"mechanical constraint ({row['mode']})"
+        cand_info["mechanical_anchors"] = anchors
+        cand_info["effective_restarts"] = eff_restarts
+        if restarts is not None and not use_floorplan:
+            cand_info["restarts_ignored"] = "restarts only add seeded floorplan variants (floorplan=true with an intent)"
+        return cand_placed, cand_info
+
+    placed, info = _finalize_candidate(variant, placed, info, audit, tail_refinement)
+    if return_trial_pool and use_floorplan and all_candidates:
+        eff_k = int(trial_pool_k) if trial_pool_k is not None else trial_route_k(board, movable_est)
+        pool = select_trial_pool(all_candidates, k=eff_k, winner_name=variant)
+        finalized_pool: list[dict] = []
+        for entry in pool:
+            if entry["name"] == variant:
+                finalized_pool.append({
+                    "name": variant,
+                    "family": _variant_family(variant),
+                    "board": placed,
+                    "info": info,
+                    "rank": entry["rank"],
+                })
+            else:
+                fp_b, fp_i = _finalize_candidate(
+                    entry["name"], entry["board"], entry["info"], entry["audit"], entry["tail_refinement"],
+                )
+                fp_i["seconds_s0_s5"] = round(time.monotonic() - t0, 2)
+                finalized_pool.append({
+                    "name": entry["name"],
+                    "family": _variant_family(entry["name"]),
+                    "board": fp_b,
+                    "info": fp_i,
+                    "rank": entry["rank"],
+                })
+        info["_trial_candidates"] = finalized_pool
     info["seconds_s0_s5"] = round(time.monotonic() - t0, 2)
     return placed, info
 
 
 def _legality_key(info: dict) -> tuple:
     return info["strict_violations"], len(info["illegal_after_s5"]), len(info["s4_failed"])
+
+
+def trial_route_k(board, movable: int) -> int:
+    """Deterministic Top-K trial pool size from Board IR only (P7)."""
+    pins = sum(len(fp.pads) for fp in board.footprints)
+    if movable <= 100 and pins <= 450:
+        return 3
+    if movable <= 180 and pins <= 900:
+        return 2
+    return 1
+
+
+def _variant_family(name: str) -> str:
+    if name.startswith(("baseline", "blocks")):
+        return "blocks"
+    if name.startswith(("rooms", "aprons")):
+        return "rooms"
+    if name.startswith(("combined", "reserve")):
+        return "combined"
+    if name.startswith("rigid"):
+        return "rigid"
+    return name
+
+
+def _pose_signature(board) -> tuple:
+    return tuple(
+        (fp.ref, round(fp.x, 2), round(fp.y, 2), round(fp.rotation) % 360, fp.side)
+        for fp in sorted(board.footprints, key=lambda f: f.ref)
+    )
+
+
+def select_trial_pool(candidates: list[dict], *, k: int, winner_name: str | None = None) -> list[dict]:
+    """Assemble a diverse, pose-deduplicated Top-K pool bypassing ``_compare_floorplans`` veto."""
+    if not candidates or k <= 0:
+        return []
+    min_leg = min(_legality_key(c["info"]) for c in candidates)
+    eligible = [c for c in candidates if _legality_key(c["info"]) == min_leg]
+    if not eligible:
+        return []
+    ordered = sorted(eligible, key=lambda c: (c["rank"], c["name"]))
+    unique: list[dict] = []
+    seen_sig: set[tuple] = set()
+    # Keep heuristic winner first if present so Trial 1 can early-exit cleanly with zero overhead.
+    winner_entry = next((c for c in ordered if c["name"] == winner_name), None)
+    if winner_entry is not None:
+        unique.append(winner_entry)
+        seen_sig.add(_pose_signature(winner_entry["board"]))
+    for c in ordered:
+        sig = _pose_signature(c["board"])
+        if sig in seen_sig:
+            continue
+        seen_sig.add(sig)
+        unique.append(c)
+    if len(unique) <= k:
+        return unique
+    pool: list[dict] = [unique[0]]
+    used_names = {unique[0]["name"]}
+    seen_families = {_variant_family(unique[0]["name"])}
+    # Fill with best representative of each distinct family first.
+    for c in unique[1:]:
+        if len(pool) >= k:
+            break
+        fam = _variant_family(c["name"])
+        if fam not in seen_families:
+            pool.append(c)
+            used_names.add(c["name"])
+            seen_families.add(fam)
+    # Fill any remaining slots by heuristic rank.
+    for c in unique[1:]:
+        if len(pool) >= k:
+            break
+        if c["name"] not in used_names:
+            pool.append(c)
+            used_names.add(c["name"])
+    return pool
+
+
+def trial_is_clean_early_exit(trial: dict) -> bool:
+    """Deterministic early exit when Trial 1 is already 100% routed, DRC-clean, and high-lint."""
+    return (
+        not trial.get("error")
+        and not trial.get("sanitize_via_wipeout")
+        and int(trial.get("isolation_breaches") or 0) == 0
+        and int(trial.get("drc_router_caused") or 0) == 0
+        and int(trial.get("drc_new_non_routing") or 0) == 0
+        and int(trial.get("unrouted") or 0) == 0
+        and float(trial.get("lint_raw_score") or 0.0) >= 75.0
+    )
+
+
+def trial_rank_key(trial: dict, heuristic_rank: tuple) -> tuple:
+    """Compare trial-routed candidates: clean/zero-DRC -> coverage -> lint -> open domains -> heuristic."""
+    return (
+        bool(trial.get("error")),
+        bool(trial.get("sanitize_via_wipeout")),
+        int(trial.get("isolation_breaches") or 0),
+        int(trial.get("drc_router_caused") or 0),
+        int(trial.get("drc_new_non_routing") or 0),
+        -round(float(trial.get("coverage") or 0.0), 4),
+        -round(float(trial.get("lint_raw_score") or 0.0), 2),
+        int(trial.get("domains_open_total") or 0),
+        heuristic_rank,
+    )
+
+
+def select_best_by_trial_route(
+    src: str | Path,
+    placed,
+    info: dict,
+    *,
+    intent: dict,
+    strategy: dict,
+    out_root: str | Path,
+    board_name: str,
+    max_passes: int = 2,
+    timeout_s: int = 300,
+    trial_fn=None,
+) -> tuple[object, dict, dict]:
+    """Select the best placement from ``info['_trial_candidates']`` via fast deterministic 2-pass trial routing."""
+    t0 = time.monotonic()
+    pool = info.pop("_trial_candidates", None) or []
+    heuristic_variant = (info.get("floorplan") or {}).get("selected_variant", "baseline")
+    if len(pool) <= 1:
+        report = {
+            "status": "skipped",
+            "reason": "k<=1" if len(pool) == 1 else "no_pool",
+            "pool_size": len(pool),
+            "heuristic_variant": heuristic_variant,
+            "selected_variant": heuristic_variant,
+            "changed": False,
+            "trials": [],
+            "seconds": 0.0,
+        }
+        info["trial_route_select"] = report
+        return placed, info, report
+
+    runner = trial_fn or route_chain_mod.trial_route_candidate
+    root = Path(out_root)
+    scored: list[tuple[tuple, dict, dict]] = []
+    rows: list[dict] = []
+    early_exited = False
+    for idx, entry in enumerate(pool):
+        name = entry["name"]
+        trial = runner(
+            src,
+            entry["board"],
+            intent=intent,
+            strategy=strategy,
+            out_root=root / f"t{idx}_{name}",
+            board_name=board_name,
+            max_passes=max_passes,
+            timeout_s=timeout_s,
+        )
+        key = trial_rank_key(trial, entry["rank"])
+        scored.append((key, entry, trial))
+        rows.append({
+            "slot": idx,
+            "variant": name,
+            "family": entry.get("family") or _variant_family(name),
+            "coverage": trial.get("coverage"),
+            "unrouted": trial.get("unrouted"),
+            "drc_router_caused": trial.get("drc_router_caused"),
+            "drc_new_non_routing": trial.get("drc_new_non_routing"),
+            "sanitize_via_wipeout": trial.get("sanitize_via_wipeout"),
+            "lint_raw_score": trial.get("lint_raw_score"),
+            "domains_open_total": trial.get("domains_open_total"),
+            "s6a_mode": trial.get("s6a_mode"),
+            "router_passes": trial.get("router_passes"),
+            "router_stop": trial.get("router_stop"),
+            "deterministic": trial.get("deterministic"),
+            "seconds": trial.get("seconds"),
+            "error": trial.get("error"),
+        })
+        if idx == 0 and trial_is_clean_early_exit(trial):
+            early_exited = True
+            break
+
+    _best_key, best_entry, _best_trial = min(scored, key=lambda item: item[0])
+    chosen_variant = best_entry["name"]
+    changed = chosen_variant != heuristic_variant
+    best_board = best_entry["board"]
+    best_info = best_entry["info"]
+    best_info.pop("_trial_candidates", None)
+    report = {
+        "status": "early_exit_clean" if early_exited else "selected",
+        "pool_size": len(pool),
+        "evaluated": len(rows),
+        "heuristic_variant": heuristic_variant,
+        "selected_variant": chosen_variant,
+        "changed": changed,
+        "trials": rows,
+        "seconds": round(time.monotonic() - t0, 2),
+    }
+    best_info["trial_route_select"] = report
+    return best_board, best_info, report
 
 
 def _refine_congestion(placed, info: dict, audit: dict, *, intent: dict | None, variant: str,
@@ -1529,6 +1797,12 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
         side_policy = "expert"
     else:
         cluster_meta = None
+    outline_info = None
+    if eff_strategy["auto_size_outline"]:
+        if cluster_refs is not None or keep_placement or schematic_path is not None:
+            raise ValueError("strategy.auto_size_outline needs a full placement of the existing layout "
+                             "(not cluster_refs, keep_placement or schematic_path)")
+        board, outline_info = sizing_mod.auto_size_outline(board, intent, fixed=problem.fixed_parts(board, intent))
     outside = set(board.placement_anchors) if cluster_refs is not None else set()
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = (Path(out_dir) if out_dir else RUNTIME_DIR / "place" / f"{board.name}-{stamp}").resolve()
@@ -1569,7 +1843,29 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
             solve_kwargs["soft_overlap_phase"] = False
         if eff_strategy["floorplan_rooms"] != "auto":
             solve_kwargs["floorplan_rooms"] = eff_strategy["floorplan_rooms"]
+        use_trial_select = (
+            eff_strategy["trial_route_select"] == "auto"
+            and route
+            and floorplan
+            and cold is None
+            and cluster_refs is None
+            and bool(intent)
+        )
+        if use_trial_select:
+            solve_kwargs["return_trial_pool"] = True
         placed, info = solve(board, **solve_kwargs)
+        if use_trial_select:
+            placed, info, _trial_rep = select_best_by_trial_route(
+                src,
+                placed,
+                info,
+                intent=intent,
+                strategy=eff_strategy,
+                out_root=run_dir / "trial_select",
+                board_name=board.name,
+            )
+        else:
+            info.pop("_trial_candidates", None)
         if monotonic and cold is None and cluster_refs is None and intent:
             ref_fixed = set(info["fixed"])
             ref_viols = sum(not f.fixed for f in legality.check(board, fixed=ref_fixed))
@@ -1590,6 +1886,26 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
                         "reference_pro_score": ref_m["placement_pro_score"],
                         "candidate_pro_score": cand_m["placement_pro_score"],
                     }
+        if eff_strategy["interface_fit"] == "auto" and route and cold is None and cluster_refs is None and intent:
+            from . import interface_fit as fit_mod
+
+            fit_trial = fit_mod.make_route_trial(src, intent, eff_strategy, run_dir / "interface_fit",
+                                                 silkscreen_policy=silkscreen_policy, fab_profile=fab_profile)
+            placed, info, fit_report = fit_mod.improve(placed, info, intent=intent,
+                                                       resolve=lambda b: solve(b, **solve_kwargs),
+                                                       route_trial=fit_trial, fixed=set(info["fixed"]))
+            fit_report.pop("_accepted_trial", None)
+            info["interface_fit"] = fit_report
+        if eff_strategy["route_repair"] == "auto" and route and cold is None and cluster_refs is None and intent:
+            from . import interface_fit as fit_mod
+            from . import route_repair as repair_mod
+
+            repair_trial = fit_mod.make_route_trial(src, intent, eff_strategy, run_dir / "route_repair",
+                                                    silkscreen_policy=silkscreen_policy, fab_profile=fab_profile)
+            placed, info, repair_report = repair_mod.repair(placed, info, intent=intent,
+                                                            resolve=lambda b: solve(b, **solve_kwargs),
+                                                            route_trial=repair_trial, fixed=set(info["fixed"]))
+            info["route_repair"] = repair_report
     if cluster_refs is not None:
         relocates = any(row["mode"] == "region" for row in info["mechanical_anchors"])
         if info["movable"] == 0 and not relocates:
@@ -1638,21 +1954,24 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
     )
     def write_trial(candidate, target):
         stats: dict = {}
-        cfg = silk_mod.build_config(candidate, intent, policy=silkscreen_policy,
-                                    fab_profile=fab_profile, dru_rules=dru_rules)
-        path = write_board(src, candidate, target, strip_routing=not eco_preserve, strip_zones=cold is not None,
-                           unfill_zones=not eco_preserve, preserve_outside_routing=eco_preserve,
-                           # keep_placement routes around locked pre-route copper instead of deleting it
-                           keep_locked_routing=keep_placement,
-                           clean_silkscreen=silkscreen_policy != "off", silkscreen_config=cfg, result_out=stats)
+        path = route_chain_mod.write_placed(src, candidate, target, intent=intent, silkscreen_policy=silkscreen_policy,
+                                            fab_profile=fab_profile, dru_rules=dru_rules, eco_preserve=eco_preserve,
+                                            cold=cold is not None, keep_placement=keep_placement, result_out=stats)
         return path, stats
 
     out_board, write_stats = write_trial(placed, run_dir / f"{board.name}.placed.kicad_pcb")
     reviewer = placement_review = None
     time_gate_s = max(300, int(1.5 * int(info.get("movable") or 0)))
+    if outline_info is not None:
+        info["auto_size_outline"] = outline_info
     if reference.source.get("eda") == "kicad":
         reviewer = quality.PlacementReview(reference, intent, info["fixed"], info["mechanical_anchors"],
                                            cold=cold is not None, fab_profile=fab_profile)
+        if outline_info and outline_info.get("applied"):
+            # auto_size_outline moved these edge parts with their edge on purpose: hold them there.
+            for ref in outline_info["moved_with_edge"]:
+                if ref in reviewer.expected:
+                    reviewer.expected[ref] = board.fp(ref)
         out_board, placed, placement_review = review.run(
             out_board, reviewer, run_dir / "review", write_trial, allow_reference=False,
         )
@@ -1691,75 +2010,17 @@ def place_board(board_path: str | Path, *, out_dir: str | Path | None = None, si
             "unfilled_zones": write_stats.get("unfilled_zones"),
         }
     def run_route_trial(artifact, layout, cfg, root):
-        import json
-
-        from ..io.kicad import KiCadAdapterError, lock_routing_copy, run_helper
-        from ..route import s6a as s6a_mod
-
-        trial_silk = {}
-        stage = None
-        route_input = artifact
-
-        def finish_legend(routed_pcb):
-            if not routed_pcb.is_file():
-                return
-            with routed_pcb.open("rb") as artifact_file:
-                if not artifact_file.read(32).lstrip().startswith(b"(kicad_pcb"):
-                    return
-            pr_cfg = root / "post_route_silk_cfg.json"
-            pr_out = root / "post_route_silk_out.json"
-            pr_cfg.write_text(json.dumps(cfg), encoding="utf-8")
-            run_helper("clean_silkscreen", routed_pcb, pr_cfg, routed_pcb, pr_out)
-            result = json.loads(pr_out.read_text(encoding="utf-8"))
-            if isinstance(result, dict) and not result.get("skipped"):
-                texts = result.pop("post_texts", [])
-                trial_silk.update(result, post_route_via_fixup=True, density=cfg["density"],
-                                  audit=silk_mod.audit_texts(texts, fab_profile=fab_profile, rules=layout.rules,
-                                                             board=layout, dru_rules=dru_rules))
-
-        root.mkdir(parents=True, exist_ok=True)
-        from ..route import s6b as s6b_mod
-
-        try:
-            # One chain on files: S6b planes -> S6a copper on the S6b board -> route_check on the S6a board.
-            if not eco_preserve and eff_strategy["stackup_policy"] == "propose":
-                route_input, staged = s6b_mod.stage_planes(route_input, root / "s6b", intent)
-                s6b_state.update(staged)
-            if eco_preserve:
-                route_input = lock_routing_copy(artifact, root / f"{board.name}.eco_locked.kicad_pcb")
-            elif s6a:
-                stage = s6a_mod.apply_to_board(
-                    route_input,
-                    intent,
-                    root / "s6a",
-                    escape_signals=eff_strategy["s6a_escape_signals"],
-                    microvia=eff_strategy["s6a_microvia"],
-                    power_first=eff_strategy["s6a_power_first"],
-                    mains_highways=eff_strategy["s6a_mains_highways"],
-                )
-                if stage["applied"] and stage["s6a_board"]:
-                    route_input = Path(stage["s6a_board"])
-            result = route_check(route_input, out_dir=root / "route", reference_board=src,
-                                 router_timeout_s=router_timeout_s, intent=intent,
-                                 restrict_hv_power_outer=(eff_strategy["hv_outer_only"] != "off"),
-                                 fast_net_layer_lock=eff_strategy["fast_net_layer_lock"],
-                                 closed_loop_repair=eff_strategy["closed_loop_repair"],
-                                 **({"postprocess": finish_legend} if reviewer and silkscreen_policy != "off" else {}))
-            routed_path = Path(result["artifacts"]["routed_board"])
-            if reviewer is None and silkscreen_policy != "off":
-                finish_legend(routed_path)
-            saved = read_board(routed_path, **({"include_fill": True} if reviewer else {}))
-            summary = None
-            if stage is not None:
-                summary = {k: v for k, v in stage.items() if k not in ("live_taps", "report")}
-                if stage["applied"] and stage["live_taps"]:
-                    summary["tap_fill_after_ses"] = s6a_mod.verify_taps_after_route(routed_path, stage["live_taps"])
-            return result, saved, summary, trial_silk, None
-        except s6b_mod.S6bError as exc:
-            s6b_state["error"] = str(exc)
-            return None, None, None, {}, f"S6b: {exc}"
-        except (RouteCheckError, KiCadAdapterError) as exc:
-            return None, None, None, {}, str(exc)
+        # The same chain the benchmarks run (route_chain): S6b -> S6a -> route_check -> legend.
+        chain = route_chain_mod.route_chain(
+            artifact, src=src, intent=intent, strategy=eff_strategy, out_root=root, board_name=board.name,
+            router_timeout_s=router_timeout_s, s6a=s6a, eco_preserve=eco_preserve,
+            legend=({"cfg": cfg, "layout": layout, "fab_profile": fab_profile, "dru_rules": dru_rules}
+                    if silkscreen_policy != "off" else None),
+            legend_in_route=reviewer is not None, include_fill=reviewer is not None,
+        )
+        s6b_state.update(chain["s6b_state"])
+        info["route_chain"] = {"stages": chain["stages"], "settings": chain["settings"]}
+        return chain["result"], chain["saved"], chain["s6a_summary"], chain["silk"], chain["error"]
 
     s6b_state: dict = {}
     routed = routed_board = s6a_summary = route_problem = None

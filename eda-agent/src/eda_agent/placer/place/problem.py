@@ -27,6 +27,7 @@ from ..eval.legality import (
     has_opposite_side_copper,
     is_shield_cavity_eligible,
     placement_obstacle_holes,
+    rule_area_rects,
 )
 from ..eval.metrics import PASSIVE_PREFIXES, zone_nets
 from ..geometry import box_union, rotated_box
@@ -49,7 +50,19 @@ DEFAULT_SA_FLAGS: dict[str, object] = {
     "front_ic_mutual_scale": 1.0,
     "via_gap_3site": False,
     "via_gap_weight": 2.0,
+    "exempt_critical_reg_groups": False,
 }
+CRITICAL_REG_EXEMPT_ROLES: frozenset[str] = frozenset({
+    "decap",
+    "esd",
+    "crystal_load_cap",
+    "crystal_aux",
+    "converter_inductor",
+    "converter_diode",
+    "converter_control",
+    "regulator_input_cap",
+    "regulator_output_cap",
+})
 
 
 def resolve_sa_flags(sa_flags: dict | None = None) -> dict[str, object]:
@@ -67,6 +80,7 @@ def resolve_sa_flags(sa_flags: dict | None = None) -> dict[str, object]:
     out["front_ic_mutual_scale"] = float(out["front_ic_mutual_scale"])
     out["via_gap_3site"] = bool(out["via_gap_3site"])
     out["via_gap_weight"] = float(out["via_gap_weight"])
+    out["exempt_critical_reg_groups"] = bool(out["exempt_critical_reg_groups"])
     return out
 
 
@@ -128,11 +142,11 @@ def local_sub_boxes(fp: Footprint) -> list[tuple[float, float, float, float]]:
     return []
 
 
-def local_box(fp: Footprint) -> tuple[float, float, float, float]:
+def local_box(fp: Footprint, *, pad_margin_mm: float = 0.08) -> tuple[float, float, float, float]:
     pts = [p for poly in fp.courtyard.polygons for p in poly]
-    # Always enclose pads (even when a connector's shield/tab pad protrudes beyond its file courtyard).
+    # Always enclose pads (even when a connector/IC pad protrudes beyond its file courtyard).
     for pad in fp.pads:
-        w, h = pad.size[0] + 0.08, pad.size[1] + 0.08
+        w, h = pad.size[0] + pad_margin_mm, pad.size[1] + pad_margin_mm
         rad = math.radians(pad.rotation)
         c, s = math.cos(rad), math.sin(rad)
         for dx, dy in ((-w / 2, -h / 2), (w / 2, -h / 2), (w / 2, h / 2), (-w / 2, h / 2)):
@@ -442,7 +456,6 @@ def side_obstacle_rects(board: Board, fixed: set[str]) -> list[tuple[float, floa
         out.append((bx0 - 0.04, by0 - 0.04, bx1 + 0.04, by1 + 0.04, 2 if side == "F" else 3))
     # Fixed fiducials require a >= 1.016 mm copper/mask optical keepout on their own side only
     # (blocks same-side parts and opposite-side TH pads without blocking opposite-side SMD parts).
-    existing = {fp.ref for fp in board.footprints}
     lmap = copper_layer_map(board)
     for ra in board.rule_areas:
         ko = ra.get("keepout") or {}
@@ -461,20 +474,14 @@ def side_obstacle_rects(board: Board, fixed: set[str]) -> list[tuple[float, floa
             side_codes.append(3)
         if not side_codes:
             continue
-        for ring in ra.get("polygons") or ():
-            if len(ring) < 3:
-                continue
-            xs = [float(p[0]) for p in ring]
-            ys = [float(p[1]) for p in ring]
-            bx0, by0, bx1, by1 = min(xs), min(ys), max(xs), max(ys)
+        for bx0, by0, bx1, by1 in rule_area_rects(ra, pad_mm=0.05):
             if bx1 <= bx0 or by1 <= by0:
                 continue
             for sc in side_codes:
-                out.append((bx0 - 0.05, by0 - 0.05, bx1 + 0.05, by1 + 0.05, sc))
-    for ref in sorted(fixed):
-        if ref not in existing:
+                out.append((bx0, by0, bx1, by1, sc))
+    for fp_fix in board.footprints:
+        if fp_fix.ref not in fixed:
             continue
-        fp_fix = board.fp(ref)
         if fp_fix.prefix == "FID" or "fiducial" in fp_fix.lib_id.lower():
             side_idx = 2 if fp_fix.side == "F" else 3
             for pad in fp_fix.pads:
@@ -1112,7 +1119,9 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
             merged_inf[r] = max(merged_inf.get(r, 0.0), v)
         inflations = merged_inf
 
-    boxes = {fp.ref: local_box(fp) for fp in board.footprints}
+    pad_margin_mm = max(0.08, default_nc_clr + 0.04)
+    boxes_by_idx = [local_box(fp, pad_margin_mm=pad_margin_mm) for fp in board.footprints]
+    boxes = {fp.ref: boxes_by_idx[i] for i, fp in enumerate(board.footprints)}
     mechanics = (intent or {}).get("mechanical", {})
     edge_clear = float(board.rules.get("copper_edge_clearance") or 0.0)
     silk_clear = float(board.rules.get("silk_clearance") or 0.0)
@@ -1128,8 +1137,9 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
         inflations = merged_ap
     for i, fp in enumerate(board.footprints):
         is_fixed = fp.ref in fixed
-        flip = sides[fp.ref] != fp.side
-        x0, y0, x1, y1 = boxes[fp.ref]
+        part_side = fp.side if is_fixed else sides[fp.ref]
+        flip = part_side != fp.side
+        x0, y0, x1, y1 = boxes_by_idx[i]
         subs = local_sub_boxes(fp)
         access = (mechanics.get(fp.ref) or {}).get("value", {}).get("access") if is_fixed else None
         if fp.ref in pb.exits:
@@ -1189,7 +1199,7 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
             r = 0
         else:
             r = _quarter(fp.rotation) if on_grid else 0
-        pb.parts.append((x0, y0, x1, y1, 0 if sides[fp.ref] == "F" else 1, is_fixed, not is_fixed,
+        pb.parts.append((x0, y0, x1, y1, 0 if part_side == "F" else 1, is_fixed, not is_fixed,
                          fp.x, fp.y, r))
         pb.sub_rects.append(subs)
         pb.cavity_eligible.append(not access and is_shield_cavity_eligible(fp))
@@ -1579,7 +1589,13 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
         pb.height_zones.append((min(xs_h), min(ys_h), max(xs_h), max(ys_h), sc_h, float(hzv.get("max_height_mm", 0.0))))
     # Build unified physical package-size regularity groups (mixing R/C/L/FB and small signal D
     # of matching body size on the same side, plus a dedicated indicator LED bar group).
+    exempt_crit_reg = bool(resolve_sa_flags(sa_flags)["exempt_critical_reg_groups"])
+
     def _reg_group_key(fp: Footprint, side_str: str) -> tuple[str, str] | None:
+        if exempt_crit_reg:
+            role_v = ((parts_meta_h.get(fp.ref) or {}).get("role") or {}).get("value")
+            if role_v in CRITICAL_REG_EXEMPT_ROLES:
+                return None
         lib_val = f"{fp.lib_id} {fp.value}".lower()
         if fp.prefix in ("D", "LED", "LD") and len(fp.pads) <= 4 and ("led" in lib_val or fp.prefix in ("LED", "LD")):
             return ("led_bar", side_str)

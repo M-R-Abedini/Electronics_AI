@@ -1,0 +1,401 @@
+{
+  "tag": "phase1_sizing",
+  "git_head": "4eeecb0",
+  "suite": "u1_u2_rp2040",
+  "router_timeout_s": 600,
+  "router_max_passes": 5,
+  "route_workers": 1,
+  "route_chain_version": 1,
+  "routing_determinism": {
+    "routed": 1,
+    "time_limited": [],
+    "sanitize_via_wipeout": []
+  },
+  "sa_flags": null,
+  "score_health": {
+    "note": "cross_board mixes board difficulty into coverage; paired (engine vs expert on the SAME board and router) does not. Decision rule (plan, Phase 3): keep the score only if it agrees with routing.",
+    "cross_board_spearman_vs_coverage": {
+      "pro_score_v2": {
+        "n": 0,
+        "r": null
+      },
+      "selector_placement_pro_score": {
+        "n": 0,
+        "r": null
+      },
+      "selector_pf_rcost": {
+        "n": 0,
+        "r": null
+      },
+      "components": {}
+    },
+    "paired_vs_expert": {
+      "pro_score_v2": {
+        "n": 0,
+        "agree": 0,
+        "disagree": 0,
+        "agreement": null
+      },
+      "selector_placement_pro_score": {
+        "n": 0,
+        "agree": 0,
+        "disagree": 0,
+        "agreement": null
+      },
+      "selector_low_pf_rcost": {
+        "n": 0,
+        "agree": 0,
+        "disagree": 0,
+        "agreement": null
+      }
+    }
+  },
+  "geometry_summary": {
+    "u1_u2_rp2040_median": {
+      "ic_edge_courtyard_min_mm": {
+        "eai": null,
+        "expert": null
+      },
+      "ic_edge_center_med_mm": {
+        "eai": null,
+        "expert": null
+      },
+      "movable_near_edge_3mm_pct": {
+        "eai": null,
+        "expert": null
+      },
+      "outer_quarter_pct": {
+        "eai": null,
+        "expert": null
+      },
+      "bbox_compactness": {
+        "eai": null,
+        "expert": null
+      },
+      "hull_over_board": {
+        "eai": null,
+        "expert": null
+      },
+      "nn_median_mm": {
+        "eai": null,
+        "expert": null
+      }
+    },
+    "ic_closer_to_edge_than_expert": 0,
+    "boards": 0
+  },
+  "summary_u1_u2": {
+    "n_boards": 0,
+    "mean_coverage_pct": null,
+    "median_coverage_pct": null,
+    "eai_median_lint_raw": null,
+    "expert_median_lint_raw": null
+  },
+  "lint_rule_decomposition_u1_u2": {},
+  "stop_rule_check": null,
+  "boards": [
+    {
+      "board_id": "greenfield_40p",
+      "split": "GF",
+      "domain": "greenfield_stm32_usb",
+      "pcb": "C:\\Users\\mamzi\\.electronics_ai\\bench_runs\\wave1_phase1_sizing\\greenfield_40p\\greenfield_40p.kicad_pcb",
+      "placement_sha256": "633a68a355983040",
+      "reused_identical_route": false,
+      "place_s": 47.6,
+      "selected_variant": "baseline_s2",
+      "clear_exits": 4,
+      "total_exits": 26,
+      "polish_fronts_after": 1,
+      "align_fronts_after": 1,
+      "movable_ic_edge_crowd": {
+        "ic_count": 2,
+        "crowded_count": 0,
+        "crowd_fraction": 0.0,
+        "min_margin_mm": 3.887,
+        "median_margin_mm": 5.447
+      },
+      "geometry": {
+        "eai": {
+          "available": true,
+          "movable": 36,
+          "ics": 2,
+          "board_area_mm2": 1170.0,
+          "inradius_mm": 15.0,
+          "movable_near_edge_1mm_pct": 11.11,
+          "movable_near_edge_2mm_pct": 25.0,
+          "movable_near_edge_3mm_pct": 38.89,
+          "outer_quarter_pct": 27.78,
+          "center_edge_median_norm": 0.416,
+          "bbox_compactness": 0.9051,
+          "hull_over_board": 0.726,
+          "nn_median_mm": 2.47,
+          "side_utilization": 0.4923,
+          "ic_edge_courtyard_min_mm": 3.887,
+          "ic_edge_courtyard_med_mm": 5.447,
+          "ic_edge_center_min_mm": 7.582,
+          "ic_edge_center_med_mm": 9.867,
+          "ic_near_edge_3mm": 0
+        },
+        "expert": {
+          "available": true,
+          "movable": 36,
+          "ics": 2,
+          "board_area_mm2": 1170.0,
+          "inradius_mm": 15.0,
+          "movable_near_edge_1mm_pct": 0.0,
+          "movable_near_edge_2mm_pct": 0.0,
+          "movable_near_edge_3mm_pct": 8.33,
+          "outer_quarter_pct": 0.0,
+          "center_edge_median_norm": 0.524,
+          "bbox_compactness": 0.5653,
+          "hull_over_board": 0.4897,
+          "nn_median_mm": 1.66,
+          "side_utilization": 0.4923,
+          "ic_edge_courtyard_min_mm": 2.505,
+          "ic_edge_courtyard_med_mm": 7.055,
+          "ic_edge_center_min_mm": 7.65,
+          "ic_edge_center_med_mm": 10.975,
+          "ic_near_edge_3mm": 1
+        },
+        "utilization": {
+          "available": true,
+          "board_size_mm": [
+            39.0,
+            30.0
+          ],
+          "board_area_mm2": 1170.0,
+          "front_courtyard_mm2": 575.94,
+          "back_courtyard_mm2": 0,
+          "total_courtyard_mm2": 575.94,
+          "front_utilization": 0.4923,
+          "back_utilization": 0.0,
+          "max_side_utilization": 0.4923,
+          "can_compact": false,
+          "est_compact_scale": 1.0
+        }
+      },
+      "interface_fit": null,
+      "route_repair": null,
+      "selector": {
+        "eai": {
+          "placement_pro_score": 83.86,
+          "pf_rcost": 134.87,
+          "pf_overflow": 0.0,
+          "hpwl_mm": 395.99,
+          "crossings": 40,
+          "ic_fronts_blocked": 1,
+          "decap_median_mm": 2.121
+        },
+        "expert": {
+          "placement_pro_score": 55.78,
+          "pf_rcost": 217.31,
+          "pf_overflow": 0.0,
+          "hpwl_mm": 704.64,
+          "crossings": 261,
+          "ic_fronts_blocked": 0,
+          "decap_median_mm": 12.109
+        }
+      },
+      "expert": {
+        "board": "greenfield_40p",
+        "footprints": 42,
+        "copper_layers": 2,
+        "legal": true,
+        "hard_violations": 0,
+        "legality_by_kind": {},
+        "pro_score_v1": 55.78,
+        "pro_score_v1_routed": null,
+        "pro_score_v2": 60.74,
+        "pro_score_v2_routed": null,
+        "routed_quality_v2": null,
+        "pro_score_v2_components": {
+          "routability": 100.0,
+          "critical_loops": 0.0,
+          "ratsnest": 9.69,
+          "regularity": 91.66,
+          "lint": null,
+          "pin_polarity": 55.56,
+          "via_gap": 40.0,
+          "escape_fronts": 100.0,
+          "chain_monotonicity": null,
+          "symmetry": null
+        },
+        "hpwl_mm": 704.64,
+        "hpwl_all_mm": 704.64,
+        "crossings": 261,
+        "crossings_per_edge": 2.3304,
+        "regularity_pct": 91.66,
+        "decap_n": 12,
+        "decap_p50_mm": 12.109,
+        "decap_p90_mm": 19.504,
+        "pad_polarity_checked": 9,
+        "pad_polarity_backwards": 4,
+        "via_gap_checked": 20,
+        "via_gap_failed": 0,
+        "via_gap_max_mm": 0.74,
+        "ic_fronts_checked": 3,
+        "ic_fronts_blocked": 0,
+        "lint_score": null,
+        "lint_raw_score": null,
+        "lint_critical_errors": 0,
+        "blocked_front_rate_pct": 0.0,
+        "via_gap_pass_rate_pct": 100.0,
+        "pad_polarity_pass_rate_pct": 55.56
+      },
+      "expert_lint_breakdown": {
+        "score": null,
+        "raw_score": null,
+        "critical_count": 0,
+        "warning_count": 0,
+        "by_rule": {}
+      },
+      "s4_failed": [],
+      "eai": {
+        "board": "greenfield_40p.phase1_sizing.placed",
+        "footprints": 42,
+        "copper_layers": 2,
+        "legal": true,
+        "hard_violations": 0,
+        "legality_by_kind": {},
+        "pro_score_v1": 84.7,
+        "pro_score_v1_routed": 83.74,
+        "pro_score_v2": 90.77,
+        "pro_score_v2_routed": 90.11,
+        "routed_quality_v2": 85.39,
+        "pro_score_v2_components": {
+          "routability": 100.0,
+          "critical_loops": 86.2,
+          "ratsnest": 41.18,
+          "regularity": 85.0,
+          "lint": 92.22,
+          "pin_polarity": 100.0,
+          "via_gap": 100.0,
+          "escape_fronts": 96.55,
+          "chain_monotonicity": null,
+          "symmetry": null
+        },
+        "hpwl_mm": 395.99,
+        "hpwl_all_mm": 395.99,
+        "crossings": 40,
+        "crossings_per_edge": 0.3571,
+        "regularity_pct": 85.0,
+        "decap_n": 12,
+        "decap_p50_mm": 2.121,
+        "decap_p90_mm": 2.96,
+        "pad_polarity_checked": 15,
+        "pad_polarity_backwards": 0,
+        "via_gap_checked": 20,
+        "via_gap_failed": 0,
+        "via_gap_max_mm": 0.74,
+        "ic_fronts_checked": 29,
+        "ic_fronts_blocked": 1,
+        "lint_score": 92.22,
+        "lint_raw_score": 92.22,
+        "lint_critical_errors": 0,
+        "route_coverage": 0.9727,
+        "route_unrouted": 3,
+        "route_vias": 40,
+        "route_length_mm": 563.724,
+        "route_seconds": 63.73,
+        "timing_summary": {
+          "helper_overhead_s": 14.44,
+          "freerouting_s": 29.97,
+          "reroute_passes_s": 0.0,
+          "drc_s": 10.03,
+          "other_s": 9.29,
+          "total_s": 63.73,
+          "helper_share_pct": 22.7,
+          "worker_warranted": true
+        },
+        "drc_router_caused": 0,
+        "drc_new_non_routing": 0,
+        "drc_new_total": 0,
+        "route_wall_s": 72.4,
+        "s6a_used": true,
+        "route_chain_stages": [
+          {
+            "stage": "s6b",
+            "status": "skipped",
+            "reason": "stackup_policy=locked"
+          },
+          {
+            "stage": "s6a",
+            "status": "ran",
+            "reason": "",
+            "seconds": 7.17,
+            "diff_pairs": 1
+          },
+          {
+            "stage": "route_check",
+            "status": "ran",
+            "reason": "",
+            "seconds": 63.75,
+            "router_stop": "pass_limit",
+            "router_passes": 5,
+            "deterministic": true
+          },
+          {
+            "stage": "silk_legend",
+            "status": "ran",
+            "reason": "inside route_check, before the final DRC"
+          }
+        ],
+        "interfaces": {
+          "pairs": 1,
+          "pairs_connected": 1,
+          "pairs_open": [],
+          "pairs_short": [],
+          "domains_open": {
+            "GND": 2
+          },
+          "isolation_breaches": 0
+        },
+        "route_chain_settings": {
+          "route_chain_version": 1,
+          "stackup_policy": "locked",
+          "s6a": true,
+          "s6a_escape_signals": false,
+          "s6a_microvia": "auto",
+          "s6a_power_first": false,
+          "s6a_mains_highways": true,
+          "eco_preserve": false,
+          "restrict_hv_power_outer": true,
+          "fast_net_layer_lock": "auto",
+          "closed_loop_repair": "auto",
+          "router_timeout_s": 600,
+          "router_max_passes": 5,
+          "legend": "in_route"
+        },
+        "router_passes": 5,
+        "router_stop": "pass_limit",
+        "deterministic": true,
+        "sanitize_via_wipeout": false,
+        "place_s": 47.6,
+        "total_s": 120.0,
+        "blocked_front_rate_pct": 3.45,
+        "via_gap_pass_rate_pct": 100.0,
+        "pad_polarity_pass_rate_pct": 100.0
+      },
+      "eai_lint_breakdown": {
+        "score": 92.22,
+        "raw_score": 92.22,
+        "critical_count": 0,
+        "warning_count": 0,
+        "by_rule": {
+          "esd_to_connector": {
+            "count": 1,
+            "critical": 0,
+            "warning": 1,
+            "info": 0
+          },
+          "ground_tie_missing": {
+            "count": 1,
+            "critical": 0,
+            "warning": 1,
+            "info": 0
+          }
+        }
+      }
+    }
+  ]
+}

@@ -21,7 +21,7 @@ from typing import Any
 from shapely.geometry import Point, Polygon
 
 from .. import quality
-from ..eval.legality import board_polygon
+from ..eval.legality import board_polygon, rule_area_rects
 from ..io.kicad import read_board
 from ..ir import Board, is_ground_net, is_power_net, plane_zone_layers
 from ..macro import Instance, MTrack, MVia
@@ -31,6 +31,9 @@ from .copper import pad_layers
 _PROJECT_SIDECARS = (".kicad_pro", ".kicad_dru")
 
 _NET_IN_DESC = re.compile(r"\[([^\]]+)\]")
+_LAYER_IN_DESC = re.compile(r"\bon\s+([A-Za-z0-9._-]+)")
+_TWO_LAYER_RETURN_RULES = frozenset({"two_layer_return_gap", "reference_split_crossing"})
+_MIN_POUR_POLY_AREA_MM2 = 0.25
 
 
 def _pad_drill_max(drill: Any) -> float:
@@ -66,12 +69,221 @@ def _extract_unconnected_pairs(drc_result: dict) -> list[tuple[str, tuple[float,
     return out
 
 
+def _item_layer_idx(
+    desc: str,
+    by_canon: dict[str, str],
+    layer_to_idx: dict[str, int],
+) -> int | None:
+    """Parse canonical copper layer index from a KiCad DRC item description, if present."""
+    m = _LAYER_IN_DESC.search(desc or "")
+    if not m:
+        return None
+    raw = m.group(1).rstrip(",;.")
+    canon = by_canon.get(raw, raw)
+    return layer_to_idx.get(canon)
+
+
+def _extract_unconnected_entries(
+    drc_result: dict,
+    by_canon: dict[str, str],
+    layer_to_idx: dict[str, int],
+) -> list[tuple[str, tuple[float, float], tuple[float, float], int | None, int | None]]:
+    """Extract (net_name, pt_a, pt_b, hint_li_a, hint_li_b) tuples from KiCad DRC unconnected_items."""
+    out: list[tuple[str, tuple[float, float], tuple[float, float], int | None, int | None]] = []
+    for entry in drc_result.get("unconnected_items", ()):
+        items = entry.get("items") or []
+        if len(items) < 2:
+            continue
+        p0 = items[0].get("pos") or {}
+        p1 = items[1].get("pos") or {}
+        if "x" not in p0 or "y" not in p0 or "x" not in p1 or "y" not in p1:
+            continue
+        net_name = ""
+        for it in items:
+            m = _NET_IN_DESC.search(str(it.get("description") or ""))
+            if m and m.group(1):
+                net_name = m.group(1).strip()
+                break
+        if not net_name:
+            continue
+        li_a = _item_layer_idx(str(items[0].get("description") or ""), by_canon, layer_to_idx)
+        li_b = _item_layer_idx(str(items[1].get("description") or ""), by_canon, layer_to_idx)
+        out.append((net_name, (float(p0["x"]), float(p0["y"])), (float(p1["x"]), float(p1["y"])), li_a, li_b))
+    return out
+
+
+def _extract_two_layer_pour_polygons(
+    board: Board,
+    ordered_layers: list[str],
+    layer_to_idx: dict[str, int],
+    by_canon: dict[str, str],
+) -> dict[tuple[str, int], list[Polygon]]:
+    """Return individual connected filled power/GND pour polygons keyed strictly by (exact_net, layer_idx).
+
+    Active ONLY on 2-layer boards (where ``plane_zone_layers`` is empty because no inner layers exist).
+    Dead isolated fill islands (``row["island"] == True``) are ignored, and exact net-name keying
+    prevents ever bridging distinct ground domains (e.g. ``GND`` vs ``GNDA``).
+    """
+    if len(ordered_layers) != 2:
+        return {}
+    out: dict[tuple[str, int], list[Polygon]] = defaultdict(list)
+    for z in board.zones:
+        znet = str(z.get("net") or "")
+        if not znet or not (is_power_net(znet) or is_ground_net(znet)):
+            continue
+        fill_geom = z.get("fill_geometry")
+        if not isinstance(fill_geom, dict):
+            continue
+        for lname, rows in fill_geom.items():
+            canon = by_canon.get(lname, lname)
+            li = layer_to_idx.get(canon)
+            if li is None:
+                continue
+            for row in rows or ():
+                if row.get("island"):
+                    continue
+                outer = row.get("outer") or ()
+                if len(outer) < 3:
+                    continue
+                poly = Polygon(outer, row.get("holes") or [])
+                if not poly.is_valid:
+                    poly = poly.buffer(0)
+                if poly.is_empty:
+                    continue
+                pieces = (
+                    [poly] if poly.geom_type == "Polygon"
+                    else [g for g in getattr(poly, "geoms", ()) if g.geom_type == "Polygon"]
+                )
+                for p in pieces:
+                    if not p.is_empty and p.area >= _MIN_POUR_POLY_AREA_MM2:
+                        out[(znet, li)].append(p)
+    return dict(out)
+
+
+def _island_touches_pour(
+    island: list[tuple[float, float, int]],
+    poly: Polygon,
+    layer_idx: int,
+    *,
+    tol_mm: float = 0.35,
+) -> bool:
+    """True if any node in *island* on *layer_idx* touches or lies within thermal-spoke tolerance of *poly*."""
+    for x, y, li in island:
+        if li == layer_idx and poly.distance(Point(x, y)) <= tol_mm:
+            return True
+    return False
+
+
+def _seed_two_layer_pour_goals(
+    net: str,
+    pt_a: tuple[float, float],
+    pt_b: tuple[float, float],
+    isl_a: list[tuple[float, float, int]],
+    isl_b: list[tuple[float, float, int]],
+    outer_pour_polys: dict[tuple[str, int], list[Polygon]],
+    lmask: int,
+    vd: float,
+    clr: float,
+    to_cell: Any,
+    start_map: dict[tuple[int, int, int], tuple[float, float]],
+    goal_map: dict[tuple[int, int, int], tuple[float, float]],
+) -> dict[int, list[Polygon]]:
+    """Seed safe interior via-landing goals onto connected 2-layer filled pour polygons.
+
+    Matches polygons strictly by exact *net* name and individual connected polygon identity:
+    if *isl_b* touches pour polygon ``P`` on layer ``pli`` while *isl_a* does not, seeds goals
+    inside ``P`` around *pt_a* (and symmetrically for *isl_a* around *pt_b*). Every candidate
+    point must lie strictly inside ``P`` with boundary clearance ``>= 0.5 * vd + clr``.
+    Returns targeted pour polygons per layer index for post-route redundant copper stripping.
+    """
+    safe_margin = 0.5 * vd + clr
+    target_pours: dict[int, list[Polygon]] = defaultdict(list)
+
+    def _seed_ring(anchor: tuple[float, float], poly: Polygon, pli: int, dest: dict) -> bool:
+        added = False
+        for rad in (0.45, 0.75, 1.1, 1.6, 2.2, 3.0, 4.0):
+            for ang_deg in range(0, 360, 45):
+                rad_ang = math.radians(ang_deg)
+                gx = round(anchor[0] + rad * math.cos(rad_ang), 4)
+                gy = round(anchor[1] + rad * math.sin(rad_ang), 4)
+                gpt = Point(gx, gy)
+                if poly.covers(gpt) and poly.boundary.distance(gpt) >= safe_margin:
+                    ix, iy = to_cell(gx, gy)
+                    dest.setdefault((ix, iy, pli), (gx, gy))
+                    added = True
+        return added
+
+    for pli in (0, 1):
+        if not (lmask & (1 << pli)):
+            continue
+        polys = outer_pour_polys.get((net, pli))
+        if not polys:
+            continue
+        a_polys = {i for i, p in enumerate(polys) if _island_touches_pour(isl_a, p, pli)}
+        b_polys = {i for i, p in enumerate(polys) if _island_touches_pour(isl_b, p, pli)}
+        only_b = b_polys - a_polys
+        only_a = a_polys - b_polys
+        for idx in sorted(only_b):
+            p = polys[idx]
+            if _seed_ring(pt_a, p, pli, goal_map):
+                target_pours[pli].append(p)
+        for idx in sorted(only_a):
+            p = polys[idx]
+            if _seed_ring(pt_b, p, pli, start_map):
+                target_pours[pli].append(p)
+
+    return dict(target_pours)
+
+
+def _strip_redundant_pour_tracks(
+    tracks: list[MTrack],
+    vias: list[MVia],
+    ordered_layers: list[str],
+    target_pours: dict[int, list[Polygon]],
+    vd: float,
+) -> list[MTrack]:
+    """Remove redundant tracks fully inside a 2L filled pour polygon already hit by a new via."""
+    if not tracks or not vias or not target_pours:
+        return tracks
+    hit_pours_by_layer: dict[str, list[Polygon]] = {}
+    via_margin = 0.5 * vd
+    for pli, polys in target_pours.items():
+        lname = ordered_layers[pli]
+        hit: list[Polygon] = []
+        for p in polys:
+            if any(p.covers(Point(vi.x, vi.y)) and p.boundary.distance(Point(vi.x, vi.y)) >= via_margin for vi in vias):
+                hit.append(p)
+        if hit:
+            hit_pours_by_layer[lname] = hit
+    if not hit_pours_by_layer:
+        return tracks
+
+    kept: list[MTrack] = []
+    for tr in tracks:
+        polys = hit_pours_by_layer.get(tr.layer)
+        if polys and tr.points and any(
+            all(p.covers(Point(px, py)) for px, py in tr.points) for p in polys
+        ):
+            continue
+        kept.append(tr)
+    return kept
+
+
+def _two_layer_return_gap_count(board: Board, intent: dict | None) -> int:
+    """Count 2-layer return-path gap/split findings via real-copper lint."""
+    from ..eval import lint
+
+    rep = lint.audit(board, intent)
+    return sum(1 for f in rep.get("findings", ()) if f.get("rule") in _TWO_LAYER_RETURN_RULES)
+
+
 def _net_islands(
     board: Board,
     net: str,
     ordered_layers: list[str],
     layer_to_idx: dict[str, int],
     plane_lyrs: set[str],
+    outer_pour_polys: dict[tuple[str, int], list[Polygon]] | None = None,
 ) -> list[list[tuple[float, float, int]]]:
     """Partition existing same-net pads, track endpoints, and vias into connected islands."""
     nodes: list[tuple[float, float, int]] = []
@@ -177,6 +389,22 @@ def _net_islands(
             x2, y2, li2, id2 = track_nodes[j]
             if li1 == li2 and math.hypot(x1 - x2, y1 - y2) <= 0.08:
                 _union(id1, id2)
+
+    # 5. On 2-layer boards, union same-net nodes touching the same connected filled outer pour polygon.
+    if outer_pour_polys:
+        pour_hub: dict[tuple[int, int], int] = {}
+        for idx, (nx_pt, ny_pt, nli) in enumerate(nodes):
+            polys = outer_pour_polys.get((net, nli))
+            if not polys:
+                continue
+            npt = Point(nx_pt, ny_pt)
+            for p_idx, p in enumerate(polys):
+                if p.distance(npt) <= 0.35:
+                    key = (nli, p_idx)
+                    if key in pour_hub:
+                        _union(pour_hub[key], idx)
+                    else:
+                        pour_hub[key] = idx
 
     groups: dict[int, list[tuple[float, float, int]]] = defaultdict(list)
     for idx, nd in enumerate(nodes):
@@ -307,11 +535,8 @@ def _build_tiled_router(
                 mask |= 1 << layer_to_idx[ly]
         if not mask:
             mask = all_mask
-        for ring in area.get("polygons") or ():
-            if len(ring) >= 3:
-                xs = [pt[0] for pt in ring]
-                ys = [pt[1] for pt in ring]
-                router.add_rect(float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys)), mask, -1)
+        for rx0, ry0, rx1, ry1 in rule_area_rects(area):
+            router.add_rect(float(rx0), float(ry0), float(rx1), float(ry1), mask, -1)
 
     return router, ox, oy, nx, ny, net_to_id
 
@@ -521,6 +746,9 @@ def close_stragglers(
                     plane_polys[key] = plane_polys[key].union(zpoly) if key in plane_polys else zpoly
     outer_set = {ordered_layers[0], ordered_layers[-1]}
     all_plane_layers = {ly for lyrs in pours.values() for ly in lyrs} - outer_set
+    is_two_layer = len(ordered_layers) == 2
+    outer_pour_polys = _extract_two_layer_pour_polygons(routed_ir, ordered_layers, layer_to_idx, by_canon)
+    entries = _extract_unconnected_entries(cur_drc, by_canon, layer_to_idx)
 
     eff = dru_eff or {}
     edge_clr = max(
@@ -570,11 +798,11 @@ def close_stragglers(
         return ix, iy
 
     # Group unconnected pairs by net and route shortest pairs first.
-    pairs_sorted = sorted(pairs, key=lambda row: (math.dist(row[1], row[2]), row[0]))
+    pairs_sorted = sorted(entries, key=lambda row: (math.dist(row[1], row[2]), row[0]))
     by_net_tracks: dict[str, list[MTrack]] = defaultdict(list)
     by_net_vias: dict[str, list[MVia]] = defaultdict(list)
 
-    for net, pt_a, pt_b in pairs_sorted:
+    for net, pt_a, pt_b, hint_li_a, hint_li_b in pairs_sorted:
         nid = net_to_id.get(net)
         if nid is None:
             continue
@@ -593,11 +821,16 @@ def close_stragglers(
             routed_ir, net, ordered_layers, layer_to_idx, all_plane_layers, pours, intent,
             restrict_hv_power_outer=restrict_hv_power_outer,
         )
-        islands = _net_islands(routed_ir, net, ordered_layers, layer_to_idx, pours.get(net, set()))
+        islands = _net_islands(
+            routed_ir, net, ordered_layers, layer_to_idx, pours.get(net, set()),
+            outer_pour_polys=outer_pour_polys if is_two_layer else None,
+        )
 
         def _pick_island(
             pt: tuple[float, float],
+            hint_li: int | None,
             cur_islands: list[list[tuple[float, float, int]]] = islands,
+            cur_net: str = net,
         ) -> list[tuple[float, float, int]]:
             best_isl: list[tuple[float, float, int]] | None = None
             best_d = 0.75
@@ -606,13 +839,22 @@ def close_stragglers(
                 if d < best_d:
                     best_d = d
                     best_isl = isl
-            return best_isl if best_isl is not None else [(pt[0], pt[1], 0)]
+            if best_isl is not None:
+                return best_isl
+            if hint_li is not None:
+                return [(pt[0], pt[1], hint_li)]
+            if is_two_layer:
+                qpt = Point(pt[0], pt[1])
+                for pli in (1, 0):
+                    if any(p.distance(qpt) <= 0.35 for p in outer_pour_polys.get((cur_net, pli), ())):
+                        return [(pt[0], pt[1], pli)]
+            return [(pt[0], pt[1], 0)]
 
-        isl_a = _pick_island(pt_a)
-        isl_b = _pick_island(pt_b)
+        isl_a = _pick_island(pt_a, hint_li_a)
+        isl_b = _pick_island(pt_b, hint_li_b)
         if isl_a is isl_b:
-            isl_a = [(pt_a[0], pt_a[1], isl_a[0][2])]
-            isl_b = [(pt_b[0], pt_b[1], isl_b[0][2])]
+            isl_a = [(pt_a[0], pt_a[1], hint_li_a if hint_li_a is not None else isl_a[0][2])]
+            isl_b = [(pt_b[0], pt_b[1], hint_li_b if hint_li_b is not None else isl_b[0][2])]
 
         # Take up to 12 closest points per island on allowed layers.
         cand_a = sorted(
@@ -640,6 +882,7 @@ def close_stragglers(
             layer_to_idx[ly] for ly in (pours.get(net, set()) - outer_set)
             if ly in layer_to_idx and (lmask & (1 << layer_to_idx[ly]))
         ]
+        target_2l_pours: dict[int, list[Polygon]] = {}
         if inner_plane_idxs:
             a_on_plane = any(nd[2] in inner_plane_idxs for nd in isl_a)
             b_on_plane = any(nd[2] in inner_plane_idxs for nd in isl_b)
@@ -658,6 +901,11 @@ def close_stragglers(
                             if ppoly.covers(Point(gx, gy)):
                                 ix, iy = _to_cell(gx, gy)
                                 target_map.setdefault((ix, iy, pli), (gx, gy))
+        elif is_two_layer and outer_pour_polys:
+            target_2l_pours = _seed_two_layer_pour_goals(
+                net, pt_a, pt_b, isl_a, isl_b, outer_pour_polys, lmask, vd, clr,
+                _to_cell, start_map, goal_map,
+            )
 
         starts = list(start_map.keys())
         goals = list(goal_map.keys())
@@ -700,6 +948,8 @@ def close_stragglers(
         if inner_plane_idxs and new_v:
             own_plane_names = {ordered_layers[pli] for pli in inner_plane_idxs}
             new_t = [tr for tr in new_t if tr.layer not in own_plane_names]
+        elif target_2l_pours and new_v:
+            new_t = _strip_redundant_pour_tracks(new_t, new_v, ordered_layers, target_2l_pours, vd)
         by_net_tracks[net].extend(new_t)
         by_net_vias[net].extend(new_v)
 
@@ -838,15 +1088,23 @@ def close_stragglers(
         and cl_dangling <= cur_dangling
         and cl_unrouted < cur_unrouted
     ):
-        tracks_final = [t for n in active for t in by_net_tracks.get(n, ())]
-        vias_final = [v for n in active for v in by_net_vias.get(n, ())]
-        info.update(
-            accepted=True,
-            unrouted_after=cl_unrouted,
-            tracks_added=len(tracks_final),
-            vias_added=len(vias_final),
-            board_path=cand_board,
-            drc=cl_drc,
-            attribution=cl_attr,
-        )
+        return_path_ok = True
+        if is_two_layer:
+            gaps_before = _two_layer_return_gap_count(routed_ir, intent)
+            gaps_after = _two_layer_return_gap_count(read_board(cand_board, include_fill=True), intent)
+            info["two_layer_return_gaps_before"] = gaps_before
+            info["two_layer_return_gaps_after"] = gaps_after
+            return_path_ok = gaps_after <= gaps_before
+        if return_path_ok:
+            tracks_final = [t for n in active for t in by_net_tracks.get(n, ())]
+            vias_final = [v for n in active for v in by_net_vias.get(n, ())]
+            info.update(
+                accepted=True,
+                unrouted_after=cl_unrouted,
+                tracks_added=len(tracks_final),
+                vias_added=len(vias_final),
+                board_path=cand_board,
+                drc=cl_drc,
+                attribution=cl_attr,
+            )
     return info

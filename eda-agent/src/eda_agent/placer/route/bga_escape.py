@@ -18,7 +18,7 @@ from shapely.ops import unary_union
 from shapely.prepared import prep
 from shapely.strtree import STRtree
 
-from ..eval.legality import board_polygon
+from ..eval.legality import board_polygon, rule_area_polygons
 from ..geometry import transform
 from ..ir import Board, Footprint, Pad, plane_zone_layers
 from .copper import (
@@ -353,9 +353,9 @@ class _BgaContext:
         self.pad_tree = STRtree(self.pad_geoms) if self.pad_geoms else None
 
         keepouts = [
-            (area["layers"], area["keepout"], Polygon(area["polygons"][0], area["polygons"][1:]))
+            (area["layers"], area["keepout"], poly)
             for area in board.rule_areas
-            if area.get("polygons")
+            for poly in rule_area_polygons(area)
         ]
         via_ko_polys = [g for _, flags, g in keepouts if flags.get("vias")]
         self.via_keepout = prep(unary_union(via_ko_polys)) if via_ko_polys else None
