@@ -45,10 +45,10 @@ A provider that cannot answer reports **why** instead of returning nothing.
 only one of them is a reason to stop looking.
 
 Select a subset with `EDA_AGENT_PART_PROVIDERS=kicad_local,altium_local` (the
-variable selects, it never ranks). `PARTS_REGISTRY_URL` names the registry the
-`partreel` client queries; there is no default, so that source stays off until
-you choose one. Call `part_search` with an empty query to list the providers
-and who operates them.
+variable selects, it never ranks). `PARTS_REGISTRY_URL` overrides the registry
+the `partreel` client queries (unset, it defaults to `https://partreel.com`).
+Call `part_search` with an empty query to list the providers and who operates
+them.
 
 **Four of the ten answer on a fresh install**, none of them needing a
 credential: `altium_local` and `kicad_local` read libraries already on disk,

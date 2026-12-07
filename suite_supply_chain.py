@@ -40,6 +40,20 @@ except ImportError:  # pragma: no cover - fallback when run outside eda-agent ed
 TTL_SECONDS = 6 * 60 * 60
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 PROVIDERS = ("nexar", "digikey", "mouser", "oemsecrets")
+
+
+def _suite_version() -> str:
+    try:
+        data = json.loads((Path(__file__).resolve().parent / "plugin.json").read_text(encoding="utf-8"))
+        ver = str(data.get("version") or "").strip()
+        if ver:
+            return ver
+    except (OSError, ValueError):
+        pass
+    return "2.0"
+
+
+_SUITE_VERSION = _suite_version()
 HOSTS = {"isee.sisoog.com", "lionelectronic.ir", "javanelec.com", "www.javanelec.com",
          "jlcpcb.com", "www.lcsc.com", "api.nexar.com",
          "identity.nexar.com", "api.digikey.com", "api.mouser.com", "beta.api.oemsecrets.com"}
@@ -406,7 +420,7 @@ class SupplyChain:
         parsed = urllib.parse.urlsplit(url)
         if parsed.scheme != "https" or parsed.hostname not in HOSTS or parsed.port not in {None, 443} or parsed.username or parsed.password:
             raise ValueError("Request is outside supported HTTPS provider origins")
-        hdr = {"User-Agent": "Electronics_AI/0.3 sourcing (read-only)", "Accept": "application/json,text/html"}
+        hdr = {"User-Agent": f"Electronics_AI/{_SUITE_VERSION} sourcing (read-only)", "Accept": "application/json,text/html"}
         hdr.update(headers or {})
         body = None
         if data is not None:

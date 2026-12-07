@@ -367,11 +367,13 @@ class PlacerService:
             ("diagnose",
              ("Review a placement or route-check run with localized findings, numeric evidence, suggested actions, "
               "and PNG crops. Reads existing artifacts only. Supports filtering by kinds, pagination via offset, "
-              "and priority-based blocker attribution + local escape witness via conflicts=true."),
+              "priority-based blocker attribution + local escape witness via conflicts=true, and a 1-page read-only "
+              "KiCad collaboration review sheet with top-3 Safe ECO cluster suggestions via include_review_sheet=true."),
              {"run": _STRING, "limit": {"type": "integer", "minimum": 1, "maximum": 24},
               "kinds": {"type": "array", "items": _STRING},
               "offset": {"type": "integer", "minimum": 0, "default": 0},
               "conflicts": {"type": "boolean", "default": False},
+              "include_review_sheet": {"type": "boolean", "default": False},
               "include_images": {"type": "boolean", "default": True}}, ["run"], True),
             ("refine",
              ("Experimentally test one local placement proposal ('change') or an atomic multi-part batch ('changes', "
@@ -826,10 +828,18 @@ class PlacerService:
         kinds: list[str] | None = None,
         offset: int = 0,
         conflicts: bool = False,
+        include_review_sheet: bool = False,
     ) -> dict[str, Any] | types.CallToolResult:
         from .diagnose import diagnose
 
-        value, boards = diagnose(run, limit, kinds=kinds, offset=offset, conflicts=conflicts)
+        value, boards = diagnose(
+            run,
+            limit,
+            kinds=kinds,
+            offset=offset,
+            conflicts=conflicts,
+            include_review_sheet=include_review_sheet,
+        )
         if not include_images:
             return value
         images = []

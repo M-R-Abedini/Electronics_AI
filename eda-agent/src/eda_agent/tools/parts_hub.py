@@ -99,8 +99,15 @@ def default_iran_index_path() -> Path:
         os.environ.get("ELECTRONICS_AI_RUNTIME")
         or os.environ.get("ELECTRONICS_AI_PLUGIN_DATA")
     )
-    root = Path(base) if base else (Path.home() / ".electronics-ai")
-    return root / "parts_hub" / "iran_slugs.db"
+    if base:
+        return Path(base) / "parts_hub" / "iran_slugs.db"
+    primary = Path.home() / ".electronics-ai" / "parts_hub" / "iran_slugs.db"
+    if primary.is_file():
+        return primary
+    legacy = Path.home() / ".electronics_ai" / "parts_hub" / "iran_slugs.db"
+    if legacy.is_file():
+        return legacy
+    return primary
 
 
 def _resolve_db_path(db_path: str) -> Path:

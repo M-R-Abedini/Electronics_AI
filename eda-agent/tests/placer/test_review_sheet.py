@@ -186,3 +186,86 @@ def test_build_review_sheet_ranks_critical_lint_pair_and_crystal(tmp_path: Path)
     assert "fb_near_sw" in md
     assert "USB_DP/USB_DM" in md
     assert "Y1" in md
+
+
+def test_diagnose_service_include_review_sheet_opt_in(tmp_path: Path, monkeypatch) -> None:
+    import json
+
+    from eda_agent.placer.mcp import PlacerService
+
+    board, intent = _synthetic_board()
+    pcb = tmp_path / "demo_board.kicad_pcb"
+    pcb.write_text("(kicad_pcb)", encoding="utf-8")
+    before_bytes = pcb.read_bytes()
+
+    intent_path = tmp_path / "demo_board.design_intent.json"
+    intent_path.write_text(json.dumps(intent), encoding="utf-8")
+
+    drc_path = tmp_path / "demo_board.drc.json"
+    drc_path.write_text(
+        json.dumps({
+            "coordinate_units": "mm",
+            "unconnected_items": [{
+                "items": [
+                    {"description": "Pad 1 [USB_DP] of J1 on F.Cu", "pos": {"x": 2.0, "y": 9.6}},
+                    {"description": "Pad 1 [USB_DP] of U1 on F.Cu", "pos": {"x": 9.2, "y": 10.0}},
+                ]
+            }],
+            "violations": [],
+        }),
+        encoding="utf-8",
+    )
+    report_path = tmp_path / "run_report.json"
+    report_path.write_text(
+        json.dumps({
+            "kind": "route_check",
+            "inputs": {"board": {"path": str(pcb)}, "intent": {"path": str(intent_path)}},
+            "artifacts": {"routed_board": str(pcb)},
+            "metrics": {"coverage_pct": 88.5, "unrouted": 1, "vias": 4, "router_stop": "completed"},
+            "stages": {"drc": {"router_caused": 0, "new_non_routing": 0}},
+            "failures": [],
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("eda_agent.placer.diagnose.read_board", lambda *_a, **_kw: board)
+    monkeypatch.setattr("eda_agent.placer.diagnose.resolve", lambda *_a, **_kw: (intent, {"sha256": ""}))
+
+    svc = PlacerService(data_dir=tmp_path / "runs")
+    tools = {t["name"]: t for t in svc.list_tools()}
+    assert len(tools) == 11
+    assert "include_review_sheet" in tools["diagnose"]["inputSchema"]["properties"]
+
+    res_default = svc.diagnose(str(report_path), include_images=False)
+    assert isinstance(res_default, dict)
+    assert "review_sheet" not in res_default
+
+    res_with_rs = svc.diagnose(str(report_path), include_images=False, include_review_sheet=True)
+    assert isinstance(res_with_rs, dict)
+    rs = res_with_rs["review_sheet"]
+    assert rs["read_only"] is True
+    assert rs["summary"]["board_name"] == "demo_board"
+    assert len(rs["suggestions"]) == 3
+    assert "# KiCad Review Sheet: demo_board" in rs["markdown"]
+    assert pcb.read_bytes() == before_bytes
+
+
+def test_review_sheet_cli_writes_markdown_and_json(tmp_path: Path, monkeypatch, capsys) -> None:
+    import json
+
+    board, intent = _synthetic_board()
+    pcb = tmp_path / "cli_board.kicad_pcb"
+    pcb.write_text("(kicad_pcb)", encoding="utf-8")
+    intent_path = tmp_path / "intent.json"
+    intent_path.write_text(json.dumps(intent), encoding="utf-8")
+    out_md = tmp_path / "review.md"
+
+    monkeypatch.setattr(review_sheet, "read_board", lambda *_a, **_kw: board)
+
+    rc = review_sheet.main([str(pcb), "--intent", str(intent_path), "--out", str(out_md), "--json"])
+    assert rc == 0
+    assert out_md.is_file()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["read_only"] is True
+    assert payload["markdown_path"] == str(out_md)
+    assert payload["suggestions"]

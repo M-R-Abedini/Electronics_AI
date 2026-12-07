@@ -660,3 +660,51 @@ def write_review_sheet(
     out.write_text(render_markdown(sheet), encoding="utf-8")
     sheet["markdown_path"] = str(out)
     return sheet
+
+
+def _load_optional_json(path: str | None) -> dict[str, Any] | None:
+    if not path:
+        return None
+    p = Path(path).expanduser()
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint: ``python -m eda_agent.placer.place.review_sheet <board.kicad_pcb>``."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="python -m eda_agent.placer.place.review_sheet",
+        description="Build a read-only 1-page KiCad collaboration review sheet with top Safe ECO suggestions.",
+    )
+    parser.add_argument("board", help="Path to a .kicad_pcb file (read-only).")
+    parser.add_argument("--out", help="Optional path to write the rendered Markdown review sheet.")
+    parser.add_argument("--intent", help="Optional path to a design_intent.json file.")
+    parser.add_argument("--route-report", help="Optional path to a route_check or place_board run_report.json.")
+    parser.add_argument("--drc-report", help="Optional path to a native KiCad DRC JSON file.")
+    parser.add_argument("--max-suggestions", type=int, default=3, help="Maximum Safe ECO suggestions (default: 3).")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Print structured JSON to stdout.")
+    args = parser.parse_args(argv)
+
+    kwargs: dict[str, Any] = {
+        "intent": _load_optional_json(args.intent),
+        "route_report": _load_optional_json(args.route_report),
+        "drc_report": _load_optional_json(args.drc_report),
+        "max_suggestions": max(1, int(args.max_suggestions)),
+    }
+    if args.out:
+        sheet = write_review_sheet(args.board, args.out, **kwargs)
+    else:
+        sheet = build_review_sheet(args.board, **kwargs)
+
+    if args.as_json:
+        print(json.dumps(sheet, indent=2, ensure_ascii=False))
+    elif args.out:
+        print(f"Wrote review sheet to {sheet['markdown_path']} ({len(sheet['suggestions'])} suggestion(s)).")
+    else:
+        print(render_markdown(sheet))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -6,7 +6,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from eda_agent.tools.parts_hub import build_configured_parts_hub
+from eda_agent.tools.parts_hub import (
+    build_configured_parts_hub,
+    default_iran_index_path,
+)
 
 
 def test_build_configured_parts_hub_unconfigured_stays_none(monkeypatch, tmp_path: Path):
@@ -72,3 +75,25 @@ def test_build_configured_parts_hub_env_overrides_config(monkeypatch, tmp_path: 
     assert hub.mouser._key() == "env-mouser-key"
     assert hub.digikey is not None
     assert hub.digikey._creds() == ("env-dk-id", "env-dk-sec")
+
+
+def test_default_iran_index_path_legacy_underscore_fallback(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("ELECTRONICS_AI_RUNTIME", raising=False)
+    monkeypatch.delenv("ELECTRONICS_AI_PLUGIN_DATA", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    primary = tmp_path / ".electronics-ai" / "parts_hub" / "iran_slugs.db"
+    legacy = tmp_path / ".electronics_ai" / "parts_hub" / "iran_slugs.db"
+
+    # Neither exists -> returns canonical hyphenated primary path
+    assert default_iran_index_path() == primary
+
+    # Only legacy underscore path exists -> falls back cleanly
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"sqlite")
+    assert default_iran_index_path() == legacy
+
+    # Primary exists -> prefers primary
+    primary.parent.mkdir(parents=True, exist_ok=True)
+    primary.write_bytes(b"sqlite")
+    assert default_iran_index_path() == primary
