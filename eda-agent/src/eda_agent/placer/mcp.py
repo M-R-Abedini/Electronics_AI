@@ -296,7 +296,7 @@ class PlacerService:
               "seed": {"type": "integer", "minimum": 0, "default": 0}, "route": {"type": "boolean", "default": True},
               "s6a": {"type": "boolean", "default": True},
               "silkscreen_policy": {"type": "string",
-                                    "enum": ["auto", "ipc_standard", "dense", "assembly_only", "off"],
+                                    "enum": ["auto", "ipc_standard", "dense", "serviceable_fab", "assembly_only", "off"],
                                     "default": "assembly_only"},
               "fab_profile": {"type": "string",
                               "enum": ["ipc_standard", "jlcpcb", "pcbway", "high_precision_lpi"],
@@ -351,7 +351,7 @@ class PlacerService:
               "router_timeout_s": {"type": "integer", "minimum": 15, "maximum": 1800},
               "preserve_routing": {"type": "string", "enum": ["none", "outside_cluster"], "default": "none"},
               "silkscreen_policy": {"type": "string",
-                                    "enum": ["auto", "ipc_standard", "dense", "assembly_only", "off"],
+                                    "enum": ["auto", "ipc_standard", "dense", "serviceable_fab", "assembly_only", "off"],
                                     "default": "assembly_only"},
               "fab_profile": {"type": "string",
                               "enum": ["ipc_standard", "jlcpcb", "pcbway", "high_precision_lpi"],
@@ -611,6 +611,8 @@ class PlacerService:
         panels = []
         sources = []
         silk_qa = []
+        visual_qa_gates = []
+        from .place.review_sheet import build_visual_qa_gate
         for index, run in enumerate(runs, 1):
             path = Path(run)
             report = path / "run_report.json" if path.is_dir() else path
@@ -659,11 +661,26 @@ class PlacerService:
                 resolved_intent = None
             copper_b = board if route_metrics is not None else None
             ev = evaluate(board, route_metrics, intent=resolved_intent, copper_board=copper_b)
+            qa_gate = build_visual_qa_gate(
+                shown,
+                board=board,
+                intent=resolved_intent,
+                silk_audit=sa,
+                lint_report=(ev.get("metrics") or {}).get("lint"),
+                route_metrics=route_metrics,
+            )
+            visual_qa_gates.append({"panel": index, "board": board.name, **qa_gate})
             panels.append(Panel(f"{board.name} ({rep['kind']})", board, ev, route_metrics))
             sources.append((Path(shown), board.name, rep["kind"], board, sa))
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         out = gallery(panels, self.runs / f"gallery-{stamp}.html", title=title)
-        value = {"gallery": str(out), "panels": len(panels), "silkscreen_visual_qa": silk_qa}
+        value = {
+            "gallery": str(out),
+            "panels": len(panels),
+            "silkscreen_visual_qa": silk_qa,
+            "visual_qa_gate": visual_qa_gates[0] if len(visual_qa_gates) == 1 else visual_qa_gates,
+            "visual_qa_gates": visual_qa_gates,
+        }
         if not include_images:
             return value
 

@@ -300,7 +300,10 @@ def build_review_sheet(
     _CRIT_LINT_PRIORITY = {
         "fb_near_sw": 0,
         "fb_under_inductor": 0,
+        "prefuse_mains_trace_undersized": 1,
         "reference_split_crossing": 1,
+        "tvs_surge_trace_width": 2,
+        "power_rail_trace_width": 2,
         "signal_under_crystal": 2,
         "analog_thermal_proximity": 3,
         "buck_hot_loop": 4,
@@ -560,6 +563,225 @@ def build_review_sheet(
         },
         "critical_distances": distances,
         "suggestions": suggestions,
+    }
+
+
+def build_visual_qa_gate(
+    board_path: str | Path,
+    *,
+    board: Board | None = None,
+    intent: dict | None = None,
+    silk_audit: dict[str, Any] | None = None,
+    lint_report: dict[str, Any] | None = None,
+    route_metrics: dict[str, Any] | None = None,
+    max_repairs: int = 5,
+) -> dict[str, Any]:
+    """Build a structured closed-loop P9 Visual QA gate with exact repair actions.
+
+    Returned by ``placer__gallery`` so LLM clients receive explicit pass/fail status,
+    categorized visual/DFM defects, and copy-paste MCP repair calls instead of stopping
+    at ``DRC == 0``.
+    """
+    from .. import silkscreen as silk_mod
+
+    bpath = Path(board_path)
+    bpath_str = str(bpath)
+    if board is None:
+        board = read_board(bpath, include_fill=True)
+    if intent is None:
+        intent = infer.draft(board)
+    sa = silk_audit if silk_audit is not None else silk_mod.audit_board(board)
+    lint_rep = lint_report if lint_report is not None else lint.audit(board, intent)
+    sheet = build_review_sheet(bpath, board=board, intent=intent, max_suggestions=3)
+
+    blocking: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    repairs: list[dict[str, Any]] = []
+    seen_repairs: set[str] = set()
+
+    def _add_repair(key: str, tool: str, reason: str, arguments: dict[str, Any]) -> None:
+        if key in seen_repairs:
+            return
+        seen_repairs.add(key)
+        repairs.append({
+            "tool": tool,
+            "reason": reason,
+            "arguments": arguments,
+        })
+
+    # 1. Routing & DRC blockers from route_metrics
+    if isinstance(route_metrics, dict):
+        unrouted = int(route_metrics.get("unrouted") or 0)
+        drc_rc = int(route_metrics.get("drc_router_caused") or 0)
+        drc_nr = int(route_metrics.get("drc_new_non_routing") or 0)
+        if unrouted > 0:
+            blocking.append({
+                "severity": "blocking",
+                "category": "routing_unrouted",
+                "message": f"{unrouted} unconnected pad pair(s) remain after routing.",
+            })
+            _add_repair(
+                "route_repair",
+                "placer__place_board",
+                f"Close {unrouted} unrouted connection(s) with route_repair='auto'.",
+                {"board_path": bpath_str, "route": True, "s6a": True, "strategy": {"route_repair": "auto"}},
+            )
+        if drc_rc > 0 or drc_nr > 0:
+            blocking.append({
+                "severity": "blocking",
+                "category": "drc_errors",
+                "message": f"DRC errors present (router_caused={drc_rc}, new_non_routing={drc_nr}).",
+            })
+            _add_repair(
+                "diagnose_drc",
+                "placer__diagnose",
+                "Inspect exact DRC coordinates and crops before targeted ECO repair.",
+                {"run": bpath_str, "include_images": True, "include_review_sheet": True},
+            )
+
+    # 2. Silkscreen & assembly DFM blockers / serviceable legend gap
+    cnt = sa.get("counts") or {}
+    silk_blockers = (
+        int(cnt.get("fab_outside_board") or 0)
+        + int(cnt.get("fab_overlaps") or 0)
+        + int(cnt.get("silk_outside_board") or 0)
+        + int(cnt.get("under_body") or 0)
+        + int(cnt.get("mirror_mismatches") or 0)
+    )
+    if silk_blockers > 0:
+        blocking.append({
+            "severity": "blocking",
+            "category": "silkscreen_dfm",
+            "message": (
+                f"Silkscreen/assembly DFM errors: fab_out={cnt.get('fab_outside_board', 0)}, "
+                f"fab_ovl={cnt.get('fab_overlaps', 0)}, silk_out={cnt.get('silk_outside_board', 0)}, "
+                f"under_body={cnt.get('under_body', 0)}, mir_err={cnt.get('mirror_mismatches', 0)}."
+            ),
+        })
+        _add_repair(
+            "silk_clean",
+            "placer__place_board",
+            "Re-run silkscreen/assembly normalization cleanly.",
+            {"board_path": bpath_str, "route": True, "s6a": True, "silkscreen_policy": "serviceable_fab"},
+        )
+
+    missing_uf = (sa.get("legend_coverage") or {}).get("missing_user_facing_silk_refs") or []
+    if len(missing_uf) >= 2:
+        warnings.append({
+            "severity": "warning",
+            "category": "blank_user_facing_silkscreen",
+            "refs": list(missing_uf[:12]),
+            "message": (
+                f"{len(missing_uf)} user-facing part(s) ({', '.join(missing_uf[:6])}) have no visible "
+                f"silkscreen designator (overlay_mode={sa.get('overlay_mode')}); switch to "
+                f"silkscreen_policy='serviceable_fab' to keep connectors/fuses/switches/headers/TPs labeled."
+            ),
+        })
+        _add_repair(
+            "serviceable_fab",
+            "placer__place_board",
+            "Switch to silkscreen_policy='serviceable_fab' so connectors/fuses/headers/TPs remain labeled on silkscreen while SMDs stay on F.Fab/B.Fab.",
+            {"board_path": bpath_str, "route": True, "s6a": True, "silkscreen_policy": "serviceable_fab"},
+        )
+
+    # 3. Electrical, thermal, HV, and mechanical usability lint findings (Rules 1-27)
+    _ROUTING_FIX_RULES = {
+        "tvs_surge_trace_width",
+        "power_rail_trace_width",
+        "thermal_pad_backside_cut",
+        "hv_sharp_bend",
+        "prefuse_mains_trace_undersized",
+        "hv_power_on_inner_layer",
+    }
+    _PLACEMENT_FIX_RULES = {
+        "hot_module_proximity",
+        "connector_mating_clearance",
+        "local_crowding_imbalance",
+        "analog_thermal_proximity",
+    }
+    for f in lint_rep.get("findings") or ():
+        sev = str(f.get("severity") or "info")
+        if sev not in ("critical", "warning"):
+            continue
+        rule = str(f.get("rule") or "lint")
+        entry = {
+            "severity": "blocking" if sev == "critical" else "warning",
+            "category": f"lint:{rule}",
+            "refs": list(f.get("refs") or ()),
+            "net": f.get("net"),
+            "message": str(f.get("detail") or f.get("message") or rule),
+        }
+        if sev == "critical":
+            blocking.append(entry)
+        else:
+            warnings.append(entry)
+
+        if rule in _ROUTING_FIX_RULES:
+            _add_repair(
+                f"reroute:{rule}",
+                "placer__place_board",
+                f"Re-route with S6a HV miter, backside thermal keepouts, and TVS/power width floors to fix '{rule}'.",
+                {"board_path": bpath_str, "route": True, "s6a": True, "silkscreen_policy": "serviceable_fab"},
+            )
+        elif rule in _PLACEMENT_FIX_RULES:
+            frefs = list(f.get("refs") or ())
+            if frefs:
+                _add_repair(
+                    f"cluster:{rule}:{','.join(frefs[:3])}",
+                    "placer__place_cluster",
+                    f"Locally re-place {frefs} with breathing margins to fix '{rule}' while preserving outside routing.",
+                    {"board_path": bpath_str, "refs": frefs, "preserve_routing": "outside_cluster", "route": True},
+                )
+            else:
+                _add_repair(
+                    f"rebalance:{rule}",
+                    "placer__place_board",
+                    f"Re-place with utilization-aware breathing margins to relieve '{rule}'.",
+                    {"board_path": bpath_str, "floorplan": True, "route": True, "s6a": True, "silkscreen_policy": "serviceable_fab"},
+                )
+        elif rule == "missing_mounting_holes":
+            _add_repair(
+                "mech_mounting_holes",
+                "user_mechanical_eco",
+                "Propose adding 4x M3/M4 NPTH corner mounting holes in the schematic/PCB before fabrication (requires user mechanical approval).",
+                {"board_path": bpath_str, "recommended_holes": 4, "hole_size": "M3_3.2mm_NPTH"},
+            )
+
+    # Also fold top Safe ECO cluster suggestions if room remains
+    for sug in sheet.get("suggestions") or ():
+        mc = sug.get("mcp_call") or {}
+        if mc.get("tool") and mc.get("arguments"):
+            _add_repair(
+                f"eco:{','.join(sug.get('refs') or ())}",
+                str(mc["tool"]),
+                str(sug.get("title") or "Safe ECO repair"),
+                dict(mc["arguments"]),
+            )
+
+    passed = len(blocking) == 0
+    clean = passed and len(warnings) == 0
+    if clean:
+        instruction = (
+            "P9-LOOP PASSED (0 blocking, 0 warnings): complete the 8-point visual critique table "
+            "on the rendered Top, Bottom, and assembly_fab PNGs before calling placer__apply."
+        )
+    else:
+        instruction = (
+            f"P9-LOOP ACTION REQUIRED ({len(blocking)} blocking, {len(warnings)} warning): "
+            "complete the 8-point visual critique table, dispatch the top recommended_repairs via "
+            "placer__place_cluster / placer__refine / placer__place_board (up to 3 rounds), and "
+            "re-verify side-by-side with placer__gallery(include_images=True) before calling placer__apply."
+        )
+
+    return {
+        "passed": passed,
+        "clean": clean,
+        "blocking_count": len(blocking),
+        "warning_count": len(warnings),
+        "defects": [*blocking, *warnings][:12],
+        "recommended_repairs": repairs[:max_repairs],
+        "top_eco_suggestions": (sheet.get("suggestions") or [])[:3],
+        "loop_instruction": instruction,
     }
 
 

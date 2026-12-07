@@ -2242,6 +2242,14 @@ def _clean_silkscreen(board, cfg=None):
 
     critical_refs = set(cfg.get("critical_refs") or ())
     non_critical_refs = set(cfg.get("non_critical_refs") or ())
+    user_facing_refs = set(cfg.get("user_facing_refs") or ())
+
+    def _should_offload_ref(ref_name):
+        if policy == "assembly_only":
+            return True
+        if policy == "serviceable_fab":
+            return ref_name not in user_facing_refs
+        return bool(proactive_offload and ref_name in non_critical_refs)
 
     def _stroke_for(h_nm):
         ideal = round(h_nm / 7.0)
@@ -2343,7 +2351,7 @@ def _clean_silkscreen(board, cfg=None):
                         g_raw = g.GetText()
                         g_shown = _item_text(g)
                         is_ref_gfx = g_raw in ("${REFERENCE}", "%R") or g_shown == ref
-                        if is_ref_gfx and (policy == "assembly_only" or (proactive_offload and ref in non_critical_refs)):
+                        if is_ref_gfx and _should_offload_ref(ref):
                             g.SetVisible(False)
                             if _ensure_fab_reference(board, fp):
                                 fab_created += 1
@@ -2366,7 +2374,7 @@ def _clean_silkscreen(board, cfg=None):
                 continue
             if not fld.IsVisible():
                 if is_ref_field and _item_text(fld):
-                    if policy == "assembly_only":
+                    if _should_offload_ref(ref):
                         if _ensure_fab_reference(board, fp):
                             fab_created += 1
                     elif populate_hidden_refs:
@@ -2377,7 +2385,7 @@ def _clean_silkscreen(board, cfg=None):
                 continue
             if is_ref_field:
                 visible_ref_count += 1
-            if is_ref_field and (policy == "assembly_only" or (proactive_offload and ref in non_critical_refs)):
+            if is_ref_field and _should_offload_ref(ref):
                 fld.SetVisible(False)
                 if _ensure_fab_reference(board, fp):
                     fab_created += 1
@@ -2386,8 +2394,8 @@ def _clean_silkscreen(board, cfg=None):
                 movable_texts.append((fp, fld, is_ref_field, False))
 
     # Only auto-populate hidden silkscreen references on boards where all refs start hidden
-    # (or when explicitly requested via policy="ipc_standard").
-    do_populate_hidden = bool(hidden_ref_candidates) and (policy == "ipc_standard" or visible_ref_count == 0)
+    # (or when explicitly requested via policy="ipc_standard" / "serviceable_fab").
+    do_populate_hidden = bool(hidden_ref_candidates) and (policy in ("ipc_standard", "serviceable_fab") or visible_ref_count == 0)
     if not do_populate_hidden:
         for fp, _fld, _is_ref, _was_hidden in hidden_ref_candidates:
             if _ensure_fab_reference(board, fp):
@@ -2686,7 +2694,7 @@ def _clean_silkscreen(board, cfg=None):
     mirrors_fixed = 0
     if normalize_fab_texts:
         ref_only_fab = bool(
-            policy == "assembly_only"
+            policy in ("assembly_only", "serviceable_fab")
             or (visible_ref_count == 0 and len(board.GetFootprints()) >= 40)
         )
         fab_texts_normalized, fab_values_hidden, mirrors_fixed = _normalize_fab_texts(

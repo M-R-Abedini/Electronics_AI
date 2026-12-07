@@ -23,7 +23,7 @@ from typing import Any
 
 from .ir import Board, Footprint
 
-SILKSCREEN_POLICIES = ("auto", "ipc_standard", "dense", "assembly_only", "off")
+SILKSCREEN_POLICIES = ("auto", "ipc_standard", "dense", "serviceable_fab", "assembly_only", "off")
 
 FAB_PROFILES: dict[str, dict[str, float | str]] = {
     "ipc_standard": {
@@ -148,6 +148,39 @@ _POLARIZED_HINTS = re.compile(
 )
 _CRITICAL_PREFIXES = ("U", "IC", "J", "CN", "CON", "P", "USB", "D", "LED", "Q", "Y", "X", "XTAL", "SW", "S", "JP", "TP", "BT", "F")
 _NON_CRITICAL_PREFIXES = ("R", "RN", "C", "L", "FB")
+USER_FACING_SILK_ROLES = frozenset({
+    "connector",
+    "switch",
+    "jumper",
+    "test_point",
+    "battery",
+    "led",
+    "fuse",
+})
+_USER_FACING_PREFIXES = ("J", "CN", "CON", "P", "USB", "F", "SW", "S", "JP", "TP", "BT", "LED")
+_USER_FACING_HINTS = re.compile(
+    r"(terminalblock|terminal_block|screw|pinheader|pinsocket|usb|rj45|fuse|switch|button|jumper|testpoint|battery|led)",
+    re.IGNORECASE,
+)
+
+
+def is_user_facing_silkscreen_part(
+    fp: Footprint,
+    role: str | None = None,
+) -> bool:
+    """Return True if a technician/operator interacts with this part on the finished PCB.
+
+    Covers connectors, terminal blocks, headers, fuses, switches, jumpers, test points,
+    batteries, and indicator LEDs that should retain crisp F.SilkS/B.SilkS legends under
+    ``silkscreen_policy="serviceable_fab"`` while dense SMD/IC refs offload to F.Fab/B.Fab.
+    """
+    if role and role in USER_FACING_SILK_ROLES:
+        return True
+    prefix = _ref_prefix(fp.ref)
+    if prefix in _USER_FACING_PREFIXES:
+        return True
+    lib_val = f"{fp.lib_id} {fp.value} {fp.description}"
+    return bool(_USER_FACING_HINTS.search(lib_val))
 
 
 def _ref_prefix(ref: str) -> str:
@@ -273,6 +306,8 @@ def build_config(
         if policy == "off"
         else "assembly_only"
         if policy == "assembly_only"
+        else "serviceable_fab"
+        if policy == "serviceable_fab"
         else "dense"
         if policy == "dense"
         else "ipc_standard"
@@ -298,8 +333,11 @@ def build_config(
     parts_intent = (intent or {}).get("parts") or {}
     critical_refs: list[str] = []
     non_critical_refs: list[str] = []
+    user_facing_refs: list[str] = []
     for fp in sorted(board.footprints, key=lambda f: f.ref):
         role = ((parts_intent.get(fp.ref) or {}).get("role") or {}).get("value")
+        if is_user_facing_silkscreen_part(fp, role):
+            user_facing_refs.append(fp.ref)
         if is_critical_silkscreen_part(fp, role):
             critical_refs.append(fp.ref)
         else:
@@ -308,7 +346,7 @@ def build_config(
     is_miniature = bool(density["is_miniature"])
     prefer_dense_size = (policy == "dense") or is_miniature
     populate_hidden_refs = (
-        policy == "ipc_standard"
+        policy in ("ipc_standard", "serviceable_fab")
         or (
             policy == "auto"
             and len(board.footprints) <= 16
@@ -335,17 +373,19 @@ def build_config(
         "condensed_width_ratio": float(prof["condensed_width_ratio"]),
         "min_pad_clearance_mm": round(min_pad_clr, 4),
         "avoid_bodies": True,
-        "enable_leader_lines": policy != "assembly_only",
+        "enable_leader_lines": policy not in ("assembly_only",),
         # In explicit "dense" policy, proactively offload non-critical passives to F.Fab/B.Fab;
-        # in "auto" and "ipc_standard", offload any part whose ref cannot fit cleanly outside bodies.
-        "proactive_offload_non_critical": policy == "dense",
-        "fallback_offload_non_critical": policy in ("auto", "ipc_standard", "dense"),
-        "fallback_offload_critical": policy in ("auto", "ipc_standard", "dense"),
+        # in "serviceable_fab", keep only user-facing connectors/fuses/switches/headers on SilkS
+        # and offload all other refs to F.Fab/B.Fab.
+        "proactive_offload_non_critical": policy in ("dense", "serviceable_fab"),
+        "fallback_offload_non_critical": policy in ("auto", "ipc_standard", "dense", "serviceable_fab"),
+        "fallback_offload_critical": policy in ("auto", "ipc_standard", "dense", "serviceable_fab"),
         "populate_hidden_refs": populate_hidden_refs,
         "hide_silk_values": policy != "off",
         "normalize_fab_texts": policy != "off",
         "critical_refs": critical_refs,
         "non_critical_refs": non_critical_refs,
+        "user_facing_refs": user_facing_refs,
         "cured_ink_spec_um": CURED_INK_SPEC_UM,
     }
 
@@ -599,11 +639,15 @@ def audit_texts(
         if t.get("ref") and (t.get("kind") == "field" or t.get("text") == t.get("ref"))
     }
     missing_refs: list[str] = []
+    missing_user_facing_silk: list[str] = []
     legend_coverage: dict[str, Any] | None = None
     if footprint_refs:
         on_overlay = sorted(footprint_refs & silk_ref_set)
         on_fab_only = sorted((footprint_refs - silk_ref_set) & fab_ref_set)
         missing_refs = sorted(footprint_refs - silk_ref_set - fab_ref_set)
+        if board is not None:
+            user_facing_set = {fp.ref for fp in board.footprints if fp.ref and is_user_facing_silkscreen_part(fp)}
+            missing_user_facing_silk = sorted(user_facing_set - silk_ref_set)
         legend_coverage = {
             "total_footprints": len(footprint_refs),
             "on_overlay": len(on_overlay),
@@ -612,6 +656,7 @@ def audit_texts(
             "on_overlay_refs": on_overlay[:40],
             "on_fab_only_refs": on_fab_only[:40],
             "missing_refs": missing_refs[:40],
+            "missing_user_facing_silk_refs": missing_user_facing_silk[:40],
         }
         if texts:
             fp_map = {fp.ref: fp for fp in board.footprints} if board is not None else {}
