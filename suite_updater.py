@@ -272,6 +272,8 @@ def check_for_updates(
         return cached
     if not allow_network:
         return cached
+    if fetcher is None and not force and os.environ.get("PYTEST_CURRENT_TEST"):
+        return cached
 
     current_ts = time.time() if now is None else float(now)
     try:
@@ -281,7 +283,7 @@ def check_for_updates(
             current_version=current_version,
             fetcher=fetcher,
         )
-    except (OSError, ValueError, urllib.error.URLError) as exc:
+    except Exception as exc:  # noqa: BLE001 - best-effort update check must never crash doctor/bootstrap
         out = dict(cached)
         out["status"] = "offline"
         out["error"] = str(exc)
