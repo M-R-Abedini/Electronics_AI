@@ -27,6 +27,7 @@ _ROUTING = re.compile(r"^(Track|Via|Arc|Blind/buried via|Micro via|Through via)\
 _NON_COPPER_LAYER = re.compile(r"\.(Silkscreen|Mask|Fab|Courtyard|Paste|CrtYd|User)\b")
 _NET = re.compile(r"\[([^\]]*)\]")
 _PAD_REF = re.compile(r"\b[Pp]ad .* of (\S+)")
+_NIL_UUID = "00000000-0000-0000-0000-000000000000"
 _GATED = ("error",)
 
 
@@ -156,7 +157,7 @@ def load_exclusions(board_path: Path | None) -> set[tuple[str, frozenset[str]]]:
         raw = row[0] if isinstance(row, list) and row else row if isinstance(row, str) else ""
         parts = raw.split("|")
         if len(parts) >= 4 and parts[0]:
-            uuids = frozenset(p for p in parts[3:] if p)
+            uuids = frozenset(p for p in parts[3:] if p and p != _NIL_UUID)
             if uuids:
                 out.add((parts[0], uuids))
     return out
@@ -185,7 +186,9 @@ def _violation_exclusion_key(v: dict) -> tuple[str, frozenset[str]] | None:
     vtype = v.get("type")
     if not vtype:
         return None
-    uuids = frozenset(i["uuid"] for i in v.get("items", []) if i.get("uuid"))
+    uuids = frozenset(
+        i["uuid"] for i in v.get("items", []) if i.get("uuid") and i["uuid"] != _NIL_UUID
+    )
     return (vtype, uuids) if uuids else None
 
 
@@ -196,7 +199,14 @@ def attribute(
     exclusions: set[tuple[str, frozenset[str]]] | None = None,
 ) -> Attribution:
     """Split the routed board's violations; ``reference`` is DRC of the input board."""
-    known = Counter(_key(v) for v in reference.get("violations", []) if v.get("severity") in _GATED)
+    ref_gated = [v for v in reference.get("violations", []) if v.get("severity") in _GATED]
+    known = Counter(_key(v) for v in ref_gated)
+    # Text items with dynamic macros like ${CURRENT_DATE} change their DRC description across days
+    # while keeping the exact same UUID in a cached reference DRC.
+    known_text_uuids = Counter(
+        ek for v in ref_gated
+        if v.get("type") == "unresolved_variable" and (ek := _violation_exclusion_key(v)) is not None
+    )
     out = Attribution()
     for v in routed.get("violations", []):
         if v.get("severity") not in _GATED:
@@ -205,6 +215,13 @@ def attribute(
             out.router.append(v)
         elif known[key := _key(v)] > 0:
             known[key] -= 1
+            out.pre_existing.append(v)
+        elif (
+            v.get("type") == "unresolved_variable"
+            and (ek := _violation_exclusion_key(v)) is not None
+            and known_text_uuids[ek] > 0
+        ):
+            known_text_uuids[ek] -= 1
             out.pre_existing.append(v)
         elif (
             (exclusions and (ek := _violation_exclusion_key(v)) is not None and ek in exclusions)

@@ -211,3 +211,127 @@ def route_chain(route_input, *, src, intent, strategy: dict, out_root: Path, boa
         error = str(exc)
     return {"result": None, "saved": None, "s6a_summary": None, "silk": {}, "error": error,
             "stages": stages, "settings": settings, "s6b_state": s6b_state}
+
+
+def trial_route_candidate(
+    src: str | Path,
+    candidate,
+    *,
+    intent: dict,
+    strategy: dict,
+    out_root: str | Path,
+    board_name: str,
+    max_passes: int = 2,
+    timeout_s: int = 300,
+) -> dict:
+    """Fast deterministic 2-pass trial route for candidate selection (PR 2A).
+
+    - On 4+ layer boards with dedicated inner planes, runs taps-only S6a (pairs/links/escapes/
+      mains/rf/bus disabled) so plane-coupled SMD pads are not artificially starved of vias.
+    - On 2-layer / non-plane boards, skips S6a completely.
+    - Runs ``route_check(..., trial_mode=True)`` (2 passes + 1-pass sanitize + wipeout check)
+      and audits ``lint.audit(..., include_fill=True)`` + ``interfaces`` on the saved board.
+    """
+    from ..eval import lint as lint_mod
+    from ..route import dru as dru_mod
+    from ..route.check import plane_zone_layers
+
+    t0 = time.monotonic()
+    src_path = Path(src).resolve()
+    root = Path(out_root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    dru_rules = dru_mod.extract_effective_rules(src_path.with_suffix(".kicad_dru"))
+    has_inner_planes = len(candidate.copper_layers) >= 4 and bool(plane_zone_layers(candidate))
+    s6a_mode = "taps_only" if has_inner_planes else "skipped"
+    try:
+        placed_path = write_placed(
+            src_path,
+            candidate,
+            root / "input" / f"{board_name}.trial.kicad_pcb",
+            intent=intent,
+            silkscreen_policy="off",
+            fab_profile="ipc_standard",
+            dru_rules=dru_rules,
+        )
+        route_in = placed_path
+        s6a_t0 = time.monotonic()
+        s6a_applied = False
+        if has_inner_planes:
+            stage = s6a_mod.apply_to_board(
+                placed_path,
+                intent,
+                root / "s6a",
+                pairs=False,
+                links=False,
+                taps=True,
+                escapes=False,
+                mains_highways=False,
+                rf_traces=False,
+                bus_match=False,
+                return_path_guard=False,
+                microvia=strategy["s6a_microvia"],
+            )
+            if stage.get("applied") and stage.get("s6a_board"):
+                route_in = Path(stage["s6a_board"])
+                s6a_applied = True
+        s6a_s = round(time.monotonic() - s6a_t0, 2)
+        cfg = RouterConfig(neck_width_um=0.0, max_passes=max_passes, deterministic=True)
+        res = route_check(
+            route_in,
+            out_dir=root / "route",
+            reference_board=src_path,
+            router_timeout_s=timeout_s,
+            config=cfg,
+            intent=intent,
+            restrict_hv_power_outer=strategy["hv_outer_only"] != "off",
+            fast_net_layer_lock=strategy["fast_net_layer_lock"],
+            trial_mode=True,
+        )
+        metrics = res.get("metrics") or {}
+        routed_path = Path(res["artifacts"]["routed_board"])
+        saved = read_board(routed_path, include_fill=True)
+        lint_rep = lint_mod.audit(saved, intent)
+        lint_raw = float(lint_rep.get("raw_score", lint_rep.get("score", 0.0)))
+        iface_sum = (res.get("interfaces") or {}).get("summary") or {}
+        sanit = (res.get("stages") or {}).get("sanitize") or {}
+        wipeout = bool((sanit.get("via_wipeout") or {}).get("wipeout"))
+        domains_open = iface_sum.get("domains_open") or {}
+        return {
+            "error": None,
+            "s6a_mode": s6a_mode,
+            "s6a_applied": s6a_applied,
+            "s6a_s": s6a_s,
+            "coverage": float(metrics.get("coverage") or 0.0),
+            "unrouted": int(metrics.get("unrouted") or 0),
+            "denominator": int(metrics.get("denominator") or 0),
+            "drc_router_caused": int(metrics.get("drc_router_caused") or 0),
+            "drc_new_non_routing": int(metrics.get("drc_new_non_routing") or 0),
+            "sanitize_via_wipeout": wipeout,
+            "lint_raw_score": round(lint_raw, 2),
+            "pairs_open": len(iface_sum.get("pairs_open") or ()),
+            "pairs_connected": int(iface_sum.get("pairs_connected") or 0),
+            "domains_open_total": sum(int(v) for v in domains_open.values()),
+            "isolation_breaches": int(iface_sum.get("isolation_breaches") or 0),
+            "router_passes": metrics.get("router_passes"),
+            "router_stop": metrics.get("router_stop"),
+            "deterministic": bool(metrics.get("deterministic")),
+            "routed_board": str(routed_path),
+            "seconds": round(time.monotonic() - t0, 2),
+        }
+    except (RouteCheckError, KiCadAdapterError, OSError, RuntimeError) as exc:
+        return {
+            "error": f"{type(exc).__name__}: {str(exc)[:240]}",
+            "s6a_mode": s6a_mode,
+            "s6a_applied": False,
+            "coverage": 0.0,
+            "unrouted": 999999,
+            "drc_router_caused": 999,
+            "drc_new_non_routing": 999,
+            "sanitize_via_wipeout": False,
+            "lint_raw_score": 0.0,
+            "pairs_open": 999,
+            "domains_open_total": 999,
+            "isolation_breaches": 999,
+            "deterministic": False,
+            "seconds": round(time.monotonic() - t0, 2),
+        }

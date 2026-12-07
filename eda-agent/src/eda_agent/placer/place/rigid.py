@@ -186,7 +186,15 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
         )
         r_idx = indexes[root]
         parts[r_idx] = (*bounds, *pb.parts[root][4:])
-        sub_rects[r_idx] = []
+        # PR 2B: preserve exact member sub_rects so L/T-shaped floating macros do not inflate into
+        # bloated solid rectangles (allows concave neighbor nesting and L-shaped board-corner fitting).
+        macro_subs: list[tuple[float, float, float, float]] = []
+        for p in macro.parts:
+            m_i = by_ref[p.ref]
+            m_subs = pb.sub_rects[m_i] if m_i < len(pb.sub_rects) and pb.sub_rects[m_i] else [pb.parts[m_i][:4]]
+            for sr in m_subs:
+                macro_subs.append(rotated_box(sr, (p.x, p.y), p.rotation))
+        sub_rects[r_idx] = macro_subs
         outline_locals[r_idx] = out_bounds
         obstacle_locals[r_idx] = obs_bounds
         cavity_eligible[r_idx] = all(
@@ -217,10 +225,9 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
     reg_groups = [pb.reg_groups[i] if i < len(pb.reg_groups) else 0 for i in retained]
     reg_axis_exempt = [pb.reg_axis_exempt[i] if i < len(pb.reg_axis_exempt) else False for i in retained]
     front_blockers = [pb.front_blockers[i] if i < len(pb.front_blockers) else False for i in retained]
-    for root, macro in macros.items():
-        r_idx = indexes[root]
-        if any(pb.front_blockers[by_ref[p.ref]] for p in macro.parts if by_ref[p.ref] < len(pb.front_blockers)):
-            front_blockers[r_idx] = True
+    # Keep each macro's anchor front_blocker status (False for IC/Buck/LDO/Crystal anchors):
+    # inheriting True from an absorbed 0402 load cap or feedback resistor would make the entire
+    # multi-part macro penalized by every neighboring IC's escape front zones.
 
     polarity_terms = []
     for part_i, sig_p, gnd_p, targets, w in pb.polarity_terms:
@@ -317,8 +324,13 @@ def collapse(pb: PlaceProblem, macros: dict[int, Macro]) -> tuple[PlaceProblem, 
             seen_clusters.add(ckey)
             clusters.append(mapped)
 
+    affinities = [
+        (grp, w) for grp, w in pb.affinities
+        if len({pins[p][0] for p in grp}) >= 2
+    ]
+
     return replace(
-        pb, parts=parts, pins=pins, refs=[pb.refs[i] for i in retained],
+        pb, parts=parts, pins=pins, affinities=affinities, refs=[pb.refs[i] for i in retained],
         sub_rects=sub_rects, cavity_eligible=cavity_eligible,
         outline_locals=outline_locals, obstacle_locals=obstacle_locals, opp_locals=opp_locals,
         reg_groups=reg_groups, reg_axis_exempt=reg_axis_exempt,

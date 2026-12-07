@@ -903,6 +903,8 @@ def apply_to_board(
     retry_coarse: bool = False,
     prune_drc: bool = True,
     mains_highways: bool = True,
+    rf_traces: bool = True,
+    bus_match: bool = True,
     return_path_guard: bool = True,
 ) -> dict:
     """Plan, write, refill-verify, and DRC-guard S6a critical copper on a placed board.
@@ -922,7 +924,7 @@ def apply_to_board(
     planned = plan(board, intent, pairs=pairs, links=links, taps=taps, escapes=escapes,
                    escape_signals=escape_signals, microvia=microvia,
                    power_first=power_first, retry_coarse=retry_coarse, dru_eff=dru_eff,
-                   mains_highways=mains_highways)
+                   mains_highways=mains_highways, rf_traces=rf_traces, bus_match=bus_match)
     copper, report = list(planned["copper"]), planned["report"]
     live_taps = list(planned["taps"])
     pruned_nets: list[str] = []

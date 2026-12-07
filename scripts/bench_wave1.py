@@ -47,6 +47,7 @@ from eda_agent.placer.place import route_chain
 from eda_agent.placer.place.pipeline import (
     _floorplan_metrics,
     normalize_strategy,
+    select_best_by_trial_route,
     solve,
 )
 from eda_agent.placer.route import dru as dru_mod
@@ -379,6 +380,10 @@ def main() -> int:
                         help="Run the interface-fit stage after placement (strategy.interface_fit)")
     parser.add_argument("--route-repair", default="off", choices=("off", "auto"),
                         help="Run the route-failure repair loop after placement (strategy.route_repair)")
+    parser.add_argument("--trial-route-select", default="off", choices=("off", "auto"),
+                        help="Select winning floorplan variant via fast 2-pass trial route (strategy.trial_route_select)")
+    parser.add_argument("--trial-k", type=int, default=None,
+                        help="Optional override for Top-K trial pool size (default: deterministic from Board IR)")
     parser.add_argument("--only", default=None,
                         help="Comma-separated board_ids to keep (timing checks / smoke runs)")
     parser.add_argument("--include-greenfield", action="store_true",
@@ -441,9 +446,32 @@ def main() -> int:
         solve_kwargs: dict[str, Any] = {"intent": intent, "floorplan": True, "seed": args.seed}
         if sa_flags is not None and "sa_flags" in solve_sig.parameters:
             solve_kwargs["sa_flags"] = sa_flags
+        if args.trial_route_select == "auto" and args.route and "return_trial_pool" in solve_sig.parameters:
+            solve_kwargs["return_trial_pool"] = True
+            if args.trial_k is not None:
+                solve_kwargs["trial_pool_k"] = args.trial_k
 
         t0 = time.monotonic()
         placed, info = solve(board.copy(), **solve_kwargs)
+        trial_report = None
+        if args.trial_route_select == "auto" and args.route:
+            placed, info, trial_report = select_best_by_trial_route(
+                src_pcb,
+                placed,
+                info,
+                intent=intent,
+                strategy=normalize_strategy({"trial_route_select": "auto"}),
+                out_root=b_work / "trial_select",
+                board_name=src_pcb.stem,
+            )
+            print(
+                f"  [trial] {bid:28s} | {trial_report['status']} "
+                f"{trial_report['heuristic_variant']}->{trial_report['selected_variant']} "
+                f"({trial_report['evaluated']}/{trial_report['pool_size']} in {trial_report['seconds']}s)",
+                flush=True,
+            )
+        else:
+            info.pop("_trial_candidates", None)
         fit_report = None
         if args.interface_fit == "auto" and args.route:
             # the same stage place_board runs with strategy.interface_fit="auto"
@@ -507,6 +535,7 @@ def main() -> int:
             "geometry": geometry,
             "interface_fit": fit_report,
             "route_repair": repair_report,
+            "trial_route_select": trial_report,
             "selector": selector,
             "expert": exp_sc,
             "expert_lint_breakdown": exp_lint,
@@ -540,6 +569,7 @@ def main() -> int:
                 "route_expert": args.route_expert,
                 "split": meta["split"],
                 "strict_violations": int(info.get("strict_violations", 0)),
+                "pin_count": sum(len(fp.pads) for fp in board.footprints),
             })
 
     # Phase B: Parallel routing + KiCad DRC + senior scorecard (only for changed placements)
@@ -555,8 +585,11 @@ def main() -> int:
                 flush=True,
             )
     else:
+        # Longest-boards-first (by pin count) prevents heavy boards like buspirate6/lvds from
+        # starting at the tail of the pool; final report rows still follow canonical boards_meta order.
+        ordered_jobs = sorted(route_jobs, key=lambda j: (-int(j.get("pin_count") or 0), j["board_id"]))
         with concurrent.futures.ProcessPoolExecutor(max_workers=args.route_workers) as pool:
-            futs = {pool.submit(_route_worker, job): job["board_id"] for job in route_jobs}
+            futs = {pool.submit(_route_worker, job): job["board_id"] for job in ordered_jobs}
             for fut in concurrent.futures.as_completed(futs):
                 res = fut.result()
                 routed_by_id[res["board_id"]] = res
