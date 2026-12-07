@@ -176,3 +176,44 @@ def test_installer_contains_python_services_without_a_library_executable(tmp_pat
     provenance = json.loads((stage / 'INSTALLER_PROVENANCE.json').read_text())
     assert provenance['wheels']['eda_agent-1.0.0-py3-none-any.whl']
     assert not any('rust' in key for key in provenance)
+
+
+def test_prune_duplicates_json_and_codex_toml_preserves_unrelated_servers(tmp_path):
+    # JSON client (Antigravity / Claude Code): removes only Electronics AI duplicates.
+    before_json = {
+        'mcpServers': {
+            'eda-agent': {'command': 'py'},
+            'electronics-ai-placer': {'command': 'pixi'},
+            'electronics-ai-kicad': {'command': 'old-py'},
+            'filmcraft': {'command': 'node', 'args': ['keep']},
+        }
+    }
+    definition = {'command': 'python', 'args': ['serve', '--toolset', 'core'], 'env': {'DATA': 'v'}}
+    kept_text, _ = clients.render_client(json.dumps(before_json), 'antigravity', definition, prune_duplicates=False)
+    assert 'eda-agent' in json.loads(kept_text)['mcpServers']
+
+    pruned_text, changed = clients.render_client(json.dumps(before_json), 'antigravity', definition, prune_duplicates=True)
+    assert changed is True
+    after_servers = json.loads(pruned_text)['mcpServers']
+    assert set(after_servers) == {clients.SERVER_NAME, 'filmcraft'}
+    assert after_servers['filmcraft'] == {'command': 'node', 'args': ['keep']}
+
+    # Codex TOML with enabled plugin: strips duplicate tables & .env subtables, preserves comments & unrelated servers.
+    before_toml = (
+        '# user comment\n'
+        '[mcp_servers.solidworks]\ncommand = "sw"\n\n'
+        '[mcp_servers.eda-agent]\ncommand = "old-py"\n\n'
+        '[mcp_servers.eda-agent.env]\nEDA_AGENT_BACKEND = "kicad"\n\n'
+        '[mcp_servers.electronics-ai-placer]\ncommand = "pixi"\n\n'
+        '[plugins."mcp-electronics-ai@electronics-ai"]\nenabled = true\n'
+    )
+    unchanged_toml, unchanged_flag = clients.render_client(before_toml, 'codex', definition, prune_duplicates=False)
+    assert unchanged_flag is False and unchanged_toml == before_toml
+
+    pruned_toml, pruned_flag = clients.render_client(before_toml, 'codex', definition, prune_duplicates=True)
+    assert pruned_flag is True
+    assert '# user comment' in pruned_toml
+    parsed = tomllib.loads(pruned_toml)
+    assert set(parsed['mcp_servers']) == {'solidworks'}
+    assert parsed['plugins']['mcp-electronics-ai@electronics-ai']['enabled'] is True
+    assert clients.render_client(pruned_toml, 'codex', definition, prune_duplicates=True) == (pruned_toml, False)

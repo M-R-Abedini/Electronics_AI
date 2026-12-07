@@ -29,6 +29,7 @@ async def run(root: Path, *, toolset='minimal'):
                    EDA_AGENT_POINTER_FILE=str(scratch / 'pointer.txt'),
                    ELECTRONICS_AI_PLUGIN_DATA=str(scratch / 'private'),
                    CODEX_HOME=str(scratch / 'codex'),
+                   ELECTRONICS_AI_NO_UPDATE_CHECK='1',
                    EDA_AGENT_NO_DASHBOARD='1', EDA_AGENT_TOOLSET='full', EDA_AGENT_BACKEND='altium')
         env.pop('PYTHONPATH', None)
         libconfig = scratch / 'libraries.json'
@@ -48,9 +49,19 @@ async def run(root: Path, *, toolset='minimal'):
                 init = await client.initialize()
                 assert init.serverInfo.name == 'Electronics AI'
                 listed = (await client.list_tools()).tools
-                assert len(listed) == (3 if toolset == 'minimal' else sum(COUNTS.values()) + 3)
-                status = (await client.call_tool('suite_status')).structuredContent
                 if toolset == 'minimal':
+                    expected_count = 3
+                elif toolset == 'core':
+                    expected_count = 3 + COUNTS['placer']
+                else:
+                    expected_count = sum(COUNTS.values()) + 3
+                assert len(listed) == expected_count, (toolset, len(listed), expected_count)
+                if toolset == 'core':
+                    listed_names = {tool.name for tool in listed}
+                    assert {'suite_catalog', 'suite_invoke', 'suite_status'} <= listed_names
+                    assert sum(1 for name in listed_names if name.startswith('placer__')) == COUNTS['placer']
+                status = (await client.call_tool('suite_status')).structuredContent
+                if toolset in ('minimal', 'core'):
                     assert not any(item.get('running') for item in status['backends'].values())
                 for name in ('libraries',):
                     assert status['backends'][name]['in_process'] is True
@@ -162,6 +173,6 @@ async def run(root: Path, *, toolset='minimal'):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument('--toolset', choices=('minimal', 'full'), default='minimal')
+    parser.add_argument('--toolset', choices=('minimal', 'core', 'full'), default='minimal')
     options = parser.parse_args()
     asyncio.run(run(options.root.resolve(), toolset=options.toolset))

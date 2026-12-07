@@ -1,6 +1,6 @@
 # Release verification: 2026.11.18.electronics-ai-p4
 
-Current build under verification: Python package `2.0.1` with Altium script
+Current build under verification: Python package `2.1.0` with Altium script
 `2026.11.18.electronics-ai-p4`. Step 0 below pins both numbers; the dated
 release sections that follow are historical records, not current expectations.
 
@@ -174,7 +174,7 @@ app_ping
 ```
 
 Expect `altium_script_version` = `2026.11.18.electronics-ai-p4`, `version_match` =
-`true`, and `mcp_server_version` = `2.0.1`.
+`true`, and `mcp_server_version` = `2.1.0`.
 
 Those are two different versions and they fail differently.
 `altium_script_version` is the Pascal that Altium compiled;

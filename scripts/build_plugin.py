@@ -24,7 +24,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_FILES = (
     'plugin.json', 'mcp.json', 'requirements-runtime.txt', 'constraints-windows-py312.txt',
-    'suite_stdio.py', 'suite_cloud_libraries.py', 'configure_suite.py', 'deploy.py',
+    'suite_stdio.py', 'suite_updater.py', 'suite_cloud_libraries.py', 'configure_suite.py', 'deploy.py',
     'suite_units.py', 'suite_checkpoints.py', 'suite_supply_chain.py', 'suite_autoroute.py',
     'suite_telemetry.py', 'suite_hub.py', 'altium_installation.py',
     'suite_si_pi.py', 'suite_routing_constraints.py',

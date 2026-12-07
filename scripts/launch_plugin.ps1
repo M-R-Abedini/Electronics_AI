@@ -8,6 +8,14 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 [Console]::OutputEncoding = $utf8
 $OutputEncoding = $utf8
 $pluginRoot = Split-Path -Parent $PSScriptRoot
+$pluginVersion = '2.1.0'
+$manifestPath = Join-Path $pluginRoot 'plugin.json'
+if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+    try {
+        $manifestVer = (Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+        if ($manifestVer) { $pluginVersion = [string]$manifestVer }
+    } catch {}
+}
 
 if (-not $DataDir) {
     if ($env:ELECTRONICS_AI_PLUGIN_DATA) {
@@ -67,7 +75,7 @@ while ($null -ne ($line = [Console]::ReadLine())) {
                 $response.result = @{
                     protocolVersion = $protocol
                     capabilities = @{ tools = @{} }
-                    serverInfo = @{ name = 'mcp-electronics-ai'; version = '1.0.0' }
+                    serverInfo = @{ name = 'mcp-electronics-ai'; version = $pluginVersion }
                     instructions = 'Runtime setup is incomplete. Use the bundled electronics-ai skill (/setup-eai); this status server does not inspect Altium or designs.'
                 }
             }

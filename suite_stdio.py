@@ -34,6 +34,7 @@ from mcp.server.stdio import stdio_server
 
 ROOT = Path(__file__).resolve().parent
 BACKENDS = ("eda", "libraries")
+CORE_DIRECT_BACKENDS = ("placer",)
 SERVER_NAME = "Electronics AI"
 INSTRUCTIONS = """One endpoint provides Altium design, native operations, library file
 editing, and cloud library discovery. Call suite_catalog with a query and
@@ -292,6 +293,7 @@ class Suite:
             self.components['cloud'] = cloud
         self.safety = None
         self.telemetry = None
+        self.data_dir: Path | None = None
         self._native_call_lock = asyncio.Lock()
         self._native_sequence_owner = ContextVar('suite_native_sequence_owner', default=None)
         self._component_specs = {}
@@ -698,9 +700,25 @@ class Suite:
                 backends[name].update(enabled=spec.enabled,
                     tool_restrictions=bool(spec.disabled_tools or spec.enabled_tools is not None),
                     transport='original_python_ole')
-        return {"server": SERVER_NAME, "toolset": self.toolset, "backends": backends,
-                "architecture": "one client endpoint; lazy coordinated internal workers",
-                "native_editor_probed": False}
+        payload = {"server": SERVER_NAME, "toolset": self.toolset, "backends": backends,
+                   "architecture": "one client endpoint; lazy coordinated internal workers",
+                   "native_editor_probed": False}
+        manifest = ROOT / "plugin.json"
+        version = None
+        if manifest.is_file():
+            try:
+                version = str(json.loads(manifest.read_text(encoding="utf-8")).get("version") or "").strip() or None
+            except (OSError, ValueError):
+                version = None
+        if version:
+            payload["version"] = version
+            if self.data_dir is not None:
+                try:
+                    import suite_updater
+                    payload["update"] = suite_updater.read_cached_update_status(self.data_dir, version)
+                except ImportError:
+                    pass
+        return payload
 
     async def close(self):
         if self._component_tasks:
@@ -750,6 +768,15 @@ def create_server(suite: Suite) -> Server:
             # A full listing must fail visibly if a configured backend cannot
             # supply its tools; never silently advertise a truncated surface.
             for backend in suite.backend_names:
+                for tool in await suite.tools(backend):
+                    advertised.append(tool.model_copy(update={"name": backend + "__" + tool.name,
+                                                               "description": f"[{backend}] " + (tool.description or "")}))
+        elif suite.toolset == "core":
+            # Core mode exposes the 3 suite_* meta-tools plus direct placer__* tools (14 total)
+            # so KiCad placement/routing works in one step without flooding context with 539 tools.
+            for backend in CORE_DIRECT_BACKENDS:
+                if backend not in suite.backend_names:
+                    continue
                 for tool in await suite.tools(backend):
                     advertised.append(tool.model_copy(update={"name": backend + "__" + tool.name,
                                                                "description": f"[{backend}] " + (tool.description or "")}))
@@ -832,6 +859,12 @@ async def serve(options):
         from scripts.plugin_runtime import data_directory
         from suite_checkpoints import SafetyService
         data = data_directory()
+        suite.data_dir = data
+        try:
+            import suite_updater
+            suite_updater.start_background_update_notice(data, suite_updater.read_local_version(ROOT))
+        except ImportError:
+            pass
         suite.install_native_backends(data)
         safety = SafetyService(data, suite.native_read)
         suite.safety = safety
@@ -901,7 +934,7 @@ def _preload_native_extensions(modules=_OPTIONAL_NATIVE_PRELOADS) -> list[str]:
 
 def main():
     parser = argparse.ArgumentParser(description="Unified Electronics AI endpoint")
-    parser.add_argument("--toolset", choices=("minimal", "full"), default="minimal")
+    parser.add_argument("--toolset", choices=("minimal", "core", "full"), default="minimal")
     parser.add_argument("--backend-config", type=Path)
     parser.add_argument("--no-cloud", action="store_true", help="Do not load the optional cloud library module")
     parser.add_argument("--no-product", action="store_true", help="Disable product adapters/checkpoints for isolated transport diagnostics")
