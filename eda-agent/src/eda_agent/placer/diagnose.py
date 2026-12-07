@@ -47,13 +47,12 @@ def _key(row: dict) -> tuple:
     return row["type"], tuple(sorted(item.get("description", "") for item in row.get("items", [])))
 
 
-def _drc_rows(report: dict, board_path: Path, report_path: Path) -> list[dict]:
-    run = report_path.parent
+def _find_native_drc_path(report: dict, board_path: Path, report_path: Path) -> Path:
     native = board_path.with_suffix(".drc.json")
     exact = (report.get("quality") or {}).get("routing", {}).get("drc_report")
     if exact and Path(exact).is_file():
-        native = Path(exact)
-    elif not native.is_file():
+        return Path(exact)
+    if not native.is_file():
         # Fall back to route_check's final KiCad DRC JSON (sanitized or routed) so dangling warnings surface.
         rc_stage = (report.get("stages") or {}).get("route_check") or {}
         rc_rep_path = Path(rc_stage["run_report"]) if rc_stage.get("run_report") else report_path
@@ -63,7 +62,13 @@ def _drc_rows(report: dict, board_path: Path, report_path: Path) -> list[dict]:
             final = work_dir / "drc_final_saved.json"
             candidate = final if final.is_file() else sanitized[-1] if sanitized else work_dir / "drc_routed.json"
             if candidate.is_file():
-                native = candidate
+                return candidate
+    return native
+
+
+def _drc_rows(report: dict, board_path: Path, report_path: Path) -> list[dict]:
+    run = report_path.parent
+    native = _find_native_drc_path(report, board_path, report_path)
     comparison = run / f"{board_path.stem.removesuffix('.placed')}.ref_unrouted.drc.json"
     after = _load(native) if native.is_file() else None
     before = _load(comparison) if comparison.is_file() else None
@@ -243,6 +248,7 @@ def diagnose(
     kinds: list[str] | None = None,
     offset: int = 0,
     conflicts: bool = False,
+    include_review_sheet: bool = False,
 ) -> tuple[dict, dict]:
     report_path = Path(run).resolve()
     if report_path.is_dir():
@@ -319,6 +325,7 @@ def diagnose(
 
     route_path = (report.get("stages", {}).get("route_check") or {}).get("run_report")
     route_report = _load(Path(route_path)) if route_path else report
+    routed_path: Path | None = None
     if route_path:
         routed_path = Path(route_report["artifacts"]["routed_board"])
         for row in _drc_rows(route_report, routed_path, Path(route_path)):
@@ -595,6 +602,35 @@ def diagnose(
             act = crow.get("suggested_action")
             if act:
                 value["suggested_actions"].append({"kind": crow["kind"], **act})
+    if include_review_sheet:
+        from .intent import infer
+        from .place import review_sheet as rs_mod
+
+        rs_board_path = routed_path if (routed_path is not None and routed_path.is_file()) else board_path
+        rs_board = read_board(rs_board_path, include_fill=True)
+        saved_i = report.get("inputs", {}).get("intent") or {}
+        try:
+            rs_intent, _ = resolve(rs_board, saved_i.get("path"))
+        except (OSError, IntentError):
+            rs_intent = infer.draft(rs_board)
+        rs_report_path = Path(route_path) if route_path else report_path
+        native_drc = _find_native_drc_path(route_report, rs_board_path, rs_report_path)
+        drc_data = _load(native_drc) if native_drc.is_file() else None
+        sheet = rs_mod.build_review_sheet(
+            rs_board_path,
+            board=rs_board,
+            intent=rs_intent,
+            route_report=route_report,
+            drc_report=drc_data,
+        )
+        value["review_sheet"] = {
+            "version": sheet["version"],
+            "read_only": True,
+            "summary": sheet["summary"],
+            "critical_distances": sheet["critical_distances"],
+            "suggestions": sheet["suggestions"],
+            "markdown": rs_mod.render_markdown(sheet),
+        }
     boards = {source: board}
     if route_path and any(finding["source"] == route_path for finding in value["findings"]):
         boards[route_path] = read_board(routed_path)

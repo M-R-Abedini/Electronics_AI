@@ -27,6 +27,8 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from eda_agent import __version__ as _EDA_AGENT_VERSION
+
 __all__ = [
     "EasyEdaFetchError",
     "fetch_component_json",
@@ -42,7 +44,7 @@ _DEFAULT_MODEL_BASE = "https://modules.easyeda.com"
 _MAX_BYTES = 50 * 1024 * 1024
 _TIMEOUT_S = 30
 
-_USER_AGENT = "eda-agent/0.4 (+https://github.com/salitronic/eda-agent)"
+_USER_AGENT = f"eda-agent/{_EDA_AGENT_VERSION} (+https://github.com/M-R-Abedini/Electronics_AI)"
 
 
 class EasyEdaFetchError(RuntimeError):
