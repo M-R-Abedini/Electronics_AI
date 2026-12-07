@@ -129,6 +129,18 @@ def probe_python(python):
 
 
 SUPPORTED_BACKENDS = ('altium', 'kicad')
+SUPPORTED_TOOLSETS = ('minimal', 'core', 'full')
+
+
+def _load_updater(plugin_root=ROOT):
+    root = str(Path(plugin_root).resolve())
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    try:
+        import suite_updater
+        return suite_updater
+    except ImportError:
+        return None
 
 
 def validate_template(template, *, allowed_backends=('altium',)):
@@ -320,14 +332,20 @@ def doctor_placer(plugin_root=ROOT, *, home=None, probe: bool = True) -> dict:
 
 
 def doctor(data, plugin_root=ROOT, probe=True):
+    updater = _load_updater(plugin_root)
+    version = updater.read_local_version(plugin_root) if updater else None
     output = {'configured': False, 'ready': False, 'data_directory': str(data),
               'platform': sys.platform, 'native_editor_probed': False,
               'altium_is_separate_prerequisite': True, 'issues': []}
+    if version:
+        output['version'] = version
     try:
         state, template = checked_state(data)
         backend = state.get('backend', 'altium')
         output['configured'] = True
         output['backend'] = backend
+        if state.get('toolset'):
+            output['toolset'] = state['toolset']
         library_settings = validate_template(template, allowed_backends=_allowed_backends_for_state(state))
         resolved = remap_template(template, plugin_root)
         output['backends'] = {name: {'enabled': spec.get('enabled', True),
@@ -351,6 +369,11 @@ def doctor(data, plugin_root=ROOT, probe=True):
         output['ready'] = not output['issues']
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         output['issues'].append(str(error))
+    if updater and version:
+        if probe:
+            output['update'] = updater.check_for_updates(Path(data), version, force=False, allow_network=True)
+        else:
+            output['update'] = updater.read_cached_update_status(Path(data), version)
     return output
 
 
@@ -423,8 +446,11 @@ def set_backend(data, backend: str, plugin_root=ROOT, *, altium_exe: Path | None
 
 
 def setup_kicad(data, plugin_root=ROOT, *, python: Path | None = None,
-                runtime_dir: Path | None = None, workspace: Path | None = None, probe=True) -> dict:
+                runtime_dir: Path | None = None, workspace: Path | None = None,
+                toolset: str = 'core', probe=True) -> dict:
     """Configure Electronics AI for KiCad without requiring Altium Designer."""
+    if toolset not in SUPPORTED_TOOLSETS:
+        raise ValueError(f"Unsupported toolset {toolset!r}; choose from {SUPPORTED_TOOLSETS}")
     root = Path(plugin_root).resolve()
     py_exe = existing_file(python or Path(sys.executable), 'Python runtime')
     runtime = Path(runtime_dir or Path(os.environ.get('LOCALAPPDATA', Path.home() / '.local/share')) / 'ElectronicsAI').resolve()
@@ -451,7 +477,7 @@ def setup_kicad(data, plugin_root=ROOT, *, python: Path | None = None,
                       'timeout_seconds': 180},
     }}
     state = {'schema': STATE_SCHEMA, 'python': str(py_exe), 'cloud_cache': str(cloud),
-             'backend': 'kicad', 'mode': 'kicad',
+             'backend': 'kicad', 'mode': 'kicad', 'toolset': toolset,
              'configured_at_utc': datetime.now(timezone.utc).isoformat()}
     validate_template(template, allowed_backends=('altium', 'kicad'))
     persist(Path(data), state, template)
@@ -561,13 +587,31 @@ def main(argv=None):
     kicad_cmd.add_argument('--python', type=Path)
     kicad_cmd.add_argument('--runtime-dir', type=Path)
     kicad_cmd.add_argument('--workspace', type=Path)
+    kicad_cmd.add_argument('--toolset', choices=SUPPORTED_TOOLSETS, default='core')
+    kicad_cmd.add_argument('--prune-duplicates', action='store_true',
+                           help='Remove duplicate Electronics AI MCP server entries when configuring clients')
     backend_cmd = sub.add_parser('set-backend', help='Switch the configured EDA backend between altium and kicad')
     backend_cmd.add_argument('--backend', choices=SUPPORTED_BACKENDS, required=True)
     backend_cmd.add_argument('--altium-exe', type=Path)
-    sub.add_parser('serve')
+    serve_cmd = sub.add_parser('serve')
+    serve_cmd.add_argument('--toolset', choices=SUPPORTED_TOOLSETS, default=None)
     clients = sub.add_parser('configure-clients')
     clients.add_argument('--apply', action='store_true')
     clients.add_argument('--config', type=Path)
+    clients.add_argument('--toolset', choices=SUPPORTED_TOOLSETS, default='core')
+    clients.add_argument('--prune-duplicates', action='store_true',
+                         help='Safely remove duplicate standalone Electronics AI MCP entries (backed up first)')
+    upd = sub.add_parser('update', help='Check, preview, apply, or roll back Electronics AI updates')
+    upd.add_argument('--check', action='store_true', help='Only check for newer releases without modifying files')
+    upd.add_argument('--dry-run', action='store_true', help='Preview update or rollback steps without modifying disk')
+    upd.add_argument('--rollback', action='store_true', help='Roll back the most recent recorded update')
+    upd.add_argument('--tag', help='Optional pinned release tag (e.g. v2.1.0); git installs default to origin/main')
+    upd.add_argument('--branch', default='main', help='Git branch for fast-forward updates (default: main)')
+    upd.add_argument('--skip-deps', action='store_true', help='Skip Python editable/wheel refresh after git pull')
+    upd.add_argument('--skip-rust', action='store_true', help='Skip Rust placer_core rebuild even if crates/ changed')
+    upd.add_argument('--toolset', choices=SUPPORTED_TOOLSETS, default='core')
+    upd.add_argument('--prune-duplicates', action='store_true',
+                     help='Remove duplicate standalone Electronics AI MCP entries when syncing --client')
     args = parser.parse_args(argv)
     data = data_directory(args.data_dir)
     try:
@@ -575,7 +619,8 @@ def main(argv=None):
             output = bootstrap(args, data, args.plugin_root)
         elif args.operation == 'setup-kicad':
             output = setup_kicad(data, args.plugin_root, python=args.python,
-                                 runtime_dir=args.runtime_dir, workspace=args.workspace)
+                                 runtime_dir=args.runtime_dir, workspace=args.workspace,
+                                 toolset=args.toolset)
         elif args.operation == 'set-backend':
             output = set_backend(data, args.backend, args.plugin_root, altium_exe=args.altium_exe)
         elif args.operation == 'doctor':
@@ -592,15 +637,60 @@ def main(argv=None):
                 raise ValueError('configure-clients requires --client')
             sys.path.insert(0, str(args.plugin_root))
             from configure_suite import configure_clients
-            state, _ = checked_state(data)
+            state, template = checked_state(data)
+            if args.apply and state.get('toolset') != args.toolset:
+                state['toolset'] = args.toolset
+                persist(data, state, template)
             output = configure_clients(args.client, args.plugin_root, state['python'], data,
-                                       apply=args.apply, config=args.config)
+                                       apply=args.apply, config=args.config,
+                                       toolset=args.toolset, prune_duplicates=args.prune_duplicates)
+        elif args.operation == 'update':
+            updater = _load_updater(args.plugin_root)
+            if updater is None:
+                raise ValueError('suite_updater.py is missing from this installation')
+            configured_python = None
+            try:
+                state_info, _ = checked_state(data)
+                configured_python = Path(state_info['python'])
+            except (OSError, ValueError, KeyError):
+                state_info = None
+            if args.rollback:
+                output = updater.run_rollback(data, args.plugin_root, dry_run=args.dry_run)
+            else:
+                output = updater.run_update(
+                    data,
+                    args.plugin_root,
+                    check_only=args.check,
+                    dry_run=args.dry_run,
+                    tag=args.tag,
+                    branch=args.branch,
+                    python_exe=configured_python,
+                    skip_deps=args.skip_deps,
+                    skip_rust=args.skip_rust,
+                )
+            if not args.check and not args.dry_run and args.client and state_info is not None:
+                sys.path.insert(0, str(args.plugin_root))
+                from configure_suite import configure_clients
+                output['client_configuration'] = configure_clients(
+                    args.client, args.plugin_root, state_info['python'], data,
+                    apply=True, toolset=args.toolset, prune_duplicates=args.prune_duplicates,
+                )
+            if not args.check and not args.dry_run and state_info is not None:
+                output['doctor'] = doctor(data, args.plugin_root, probe=False)
         else:
             state, manifest = launch_configuration(data, args.plugin_root)
+            selected_toolset = (
+                args.toolset
+                or os.environ.get('ELECTRONICS_AI_MCP_TOOLSET')
+                or state.get('toolset')
+                or 'minimal'
+            )
+            if selected_toolset not in SUPPORTED_TOOLSETS:
+                raise ValueError(f"Unsupported toolset {selected_toolset!r}; choose from {SUPPORTED_TOOLSETS}")
             env = dict(os.environ, ELECTRONICS_AI_CLOUD_CACHE=state['cloud_cache'],
                        ELECTRONICS_AI_PLUGIN_DATA=str(data), PYTHONDONTWRITEBYTECODE='1')
             completed = subprocess.run([state['python'], '-B', '-u', str(args.plugin_root / 'suite_stdio.py'),
-                                        '--toolset', 'minimal', '--backend-config', str(manifest)],
+                                        '--toolset', selected_toolset, '--backend-config', str(manifest)],
                                        cwd=args.plugin_root, env=env, check=False)
             return completed.returncode
         if args.client and args.operation in {'bootstrap', 'setup-kicad'}:
@@ -608,7 +698,12 @@ def main(argv=None):
                 sys.path.insert(0, str(args.plugin_root))
                 from configure_suite import configure_clients
                 state, _ = checked_state(data)
-                output['client_configuration'] = configure_clients(args.client, args.plugin_root, state['python'], data, apply=True)
+                output['client_configuration'] = configure_clients(
+                    args.client, args.plugin_root, state['python'], data,
+                    apply=True,
+                    toolset=getattr(args, 'toolset', 'core'),
+                    prune_duplicates=bool(getattr(args, 'prune_duplicates', False)),
+                )
         print(json.dumps(output, indent=2))
         return 1 if args.operation in {'doctor', 'bootstrap', 'setup-kicad'} and not output['ready'] else 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:

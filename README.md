@@ -99,9 +99,10 @@ flowchart LR
     M --> L["libraries__ / supply__ / cloud__ / route__ / suite__"]
 ```
 
-- **Minimal MCP surface (default `--toolset minimal`):** Exposes 3 meta-tools (`suite_catalog`, `suite_invoke`, `suite_status`) so your client context stays compact. Discover schemas with `suite_catalog(query="...", with_schema=true)` and call any backend tool through `suite_invoke`.
-- **Full MCP surface (`--toolset full`):** Advertises all namespaced tools directly across `placer__`, `eda__`, `si_pi__`, `layout__`, `libraries__`, `supply__`, `cloud__`, `route__`, `suite__`, and `telemetry__`.
-- **Standalone KiCad placer server:** `pixi run placer-mcp` runs the `electronics-ai-placer` stdio server directly.
+- **Core MCP surface (recommended default `--toolset core`, 14 tools):** Exposes the 3 meta-tools (`suite_catalog`, `suite_invoke`, `suite_status`) plus all 11 `placer__*` tools directly, giving one-step KiCad placement/routing with native PNG image returns while keeping context compact and accessing all 528 remaining tools through `suite_invoke`.
+- **Minimal MCP surface (`--toolset minimal`, 3 tools):** Exposes only `suite_catalog`, `suite_invoke`, and `suite_status` for ultra-compact context.
+- **Full MCP surface (`--toolset full`, 539 tools):** Advertises all namespaced tools directly across `placer__`, `eda__`, `si_pi__`, `layout__`, `libraries__`, `supply__`, `cloud__`, `route__`, `suite__`, and `telemetry__`.
+- **Standalone KiCad placer server (optional development mode):** `pixi run placer-mcp` runs the `electronics-ai-placer` stdio server directly.
 
 ---
 
@@ -165,6 +166,23 @@ $installedPlugin = codex plugin add mcp-electronics-ai@electronics-ai --json | C
 $pluginRoot = $installedPlugin.installedPath
 py -3.12 "$pluginRoot\scripts\plugin_runtime.py" bootstrap --altium-exe "C:\Program Files\Altium\AD26\X2.EXE" --library-dir "D:\MyProject\Libraries"
 py -3.12 "$pluginRoot\scripts\plugin_runtime.py" doctor --probe-backends
+```
+
+### Updating Safely & Consolidating MCP Clients
+
+Electronics AI never auto-updates silently in the background. A cached 24-hour release check surfaces available updates in `doctor`, `suite_status`, and a non-blocking startup stderr banner (opt out with `ELECTRONICS_AI_NO_UPDATE_CHECK=1`):
+
+```powershell
+# Check latest release or preview update steps without modifying disk
+pixi run python scripts/plugin_runtime.py update --check
+pixi run python scripts/plugin_runtime.py update --dry-run
+
+# Apply update (Git: fast-forward origin/main + conditional deps/Rust rebuild; Packaged ZIP: SHA-256 verified atomic swap)
+# Also migrates clients cleanly to one unified mcp-electronics-ai (--toolset core) server with automatic backup
+pixi run python scripts/plugin_runtime.py --client all update --prune-duplicates
+
+# Roll back the last update if needed
+pixi run python scripts/plugin_runtime.py update --rollback
 ```
 
 ---

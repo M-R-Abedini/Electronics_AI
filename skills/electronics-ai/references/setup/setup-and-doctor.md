@@ -4,7 +4,7 @@ Resolve the plugin/repository root from this file's location (four parents above
 
 ---
 
-## 1. KiCad-First Setup (Claude Code, Codex, Antigravity — No Altium Required)
+## 1. KiCad-First Setup (Claude Code, Codex, Antigravity: No Altium Required)
 
 For KiCad 10 placement, routing (`placer__*`), wire-first schematics, and circuit design without Altium Designer:
 
@@ -71,11 +71,31 @@ pixi run python configure_suite.py --client claude-code --apply
 ```
 
 - Unrelated user-authored skills or commands (without our managed marker) are **never** overwritten or deleted.
+- Pass `--prune-duplicates` with `--apply` to safely remove redundant standalone `eda-agent`, `electronics-ai-placer`, or `electronics-ai-kicad` entries (exact backups are written first; unrelated MCP servers are never touched).
 - Restart Claude Code / Codex / Antigravity after applying configuration changes so the reconnected MCP server and synced skills load cleanly.
 
 ---
 
-## 4. Verification & Safety Guardrails
+## 4. Safe Updating, Version Checks & Rollback (`/setup-eai update`)
+
+Electronics AI never auto-modifies code silently in the background. A lightweight 24-hour cached notifier checks GitHub Releases in `doctor`, `suite_status`, and a non-blocking startup stderr notice (disable with `ELECTRONICS_AI_NO_UPDATE_CHECK=1`).
+
+```powershell
+# Check for newer releases or preview exact steps without touching disk
+pixi run python scripts/plugin_runtime.py update --check
+pixi run python scripts/plugin_runtime.py update --dry-run
+
+# Apply update (Git: fast-forward origin/main; Packaged ZIP: SHA-256 verified atomic swap)
+pixi run python scripts/plugin_runtime.py --client all update --prune-duplicates
+
+# Pin to a specific GitHub Release tag, or roll back the previous update
+pixi run python scripts/plugin_runtime.py update --tag v2.1.0
+pixi run python scripts/plugin_runtime.py update --rollback
+```
+
+---
+
+## 5. Verification & Safety Guardrails
 
 - For Altium live checks after setup: reconnect the plugin, discover `eda__app_context` via `suite_catalog`, and run a read-only `suite_invoke` only when Altium is open and native testing is in scope. Check installed package version and native script version separately. Never use a production circuit as a setup fixture.
 - Do not clear native ownership markers to force a launch or switch a live editor to another workspace. Report failed initialization with its diagnostic and stop rather than replaying native writes.

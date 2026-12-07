@@ -317,3 +317,25 @@ def test_preload_native_extensions_skips_missing_and_oserror(monkeypatch):
     loaded = suite_stdio._preload_native_extensions(("fake_ok", "fake_missing", "fake_broken_dll"))
     assert seen == ["fake_ok", "fake_missing", "fake_broken_dll"]
     assert loaded == ["fake_ok"]
+
+
+def test_core_toolset_exposes_meta_plus_placer_directly():
+    import suite_stdio
+
+    class _FakePlacer:
+        def list_tools(self):
+            return [
+                {"name": "inspect", "description": "Inspect board", "inputSchema": {"type": "object"}},
+                {"name": "diagnose", "description": "Diagnose run", "inputSchema": {"type": "object"}},
+            ]
+
+        async def call_tool(self, name, arguments):
+            return {"tool": name, "args": arguments}
+
+    suite = Suite([], toolset="core", components={"placer": _FakePlacer()})
+    server = suite_stdio.create_server(suite)
+    # Exercise list_tools handler registered on the low-level MCP server.
+    list_handler = server.request_handlers[suite_stdio.types.ListToolsRequest]
+    res = asyncio.run(list_handler(suite_stdio.types.ListToolsRequest()))
+    names = [t.name for t in res.root.tools]
+    assert names == ["suite_catalog", "suite_invoke", "suite_status", "placer__inspect", "placer__diagnose"]

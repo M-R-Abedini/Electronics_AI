@@ -90,6 +90,10 @@ pixi run python scripts/plugin_runtime.py --client all setup-kicad
 
 # بررسی سلامت محیط (KiCad 10، Freerouting 2.5.0، Java، Rust placer_core و کلاینت‌ها)
 pixi run python scripts/plugin_runtime.py doctor
+
+# بررسی نسخه جدید و بروزرسانی ایمن (پشتیبانی از --check، --dry-run، --rollback و --prune-duplicates)
+pixi run python scripts/plugin_runtime.py update --check
+pixi run python scripts/plugin_runtime.py --client all update --prune-duplicates
 ```
 
 <div dir="rtl">

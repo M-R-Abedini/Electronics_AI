@@ -13,6 +13,12 @@ import uuid
 
 SERVER_NAME = 'mcp-electronics-ai'
 CLIENTS = ('codex', 'claude-desktop', 'claude-code', 'antigravity', 'cursor', 'windsurf', 'vscode')
+SUPPORTED_TOOLSETS = ('minimal', 'core', 'full')
+DUPLICATE_ELECTRONICS_AI_SERVERS = (
+    'eda-agent',
+    'electronics-ai-placer',
+    'electronics-ai-kicad',
+)
 
 
 def _codex_root(home=None):
@@ -39,17 +45,40 @@ def client_config_paths(home=None, appdata=None):
     }
 
 
-def launcher_definition(destination, python, data_directory):
+def launcher_definition(destination, python, data_directory, *, toolset='core'):
     """Use private runtime state; never bake a developer's backend manifest into clients."""
+    if toolset not in SUPPORTED_TOOLSETS:
+        raise ValueError(f'Unsupported MCP toolset: {toolset!r}')
     root, python, data = (Path(p).resolve() for p in (destination, python, data_directory))
     if not (root / 'scripts/plugin_runtime.py').is_file() or not python.is_file():
         raise ValueError('Install the suite launcher and Python before configuring clients')
     return {'command': str(python), 'args': ['-B', str(root / 'scripts/plugin_runtime.py'),
-            '--data-dir', str(data), '--plugin-root', str(root), 'serve'],
+            '--data-dir', str(data), '--plugin-root', str(root), 'serve', '--toolset', toolset],
             'env': {'ELECTRONICS_AI_PLUGIN_DATA': str(data), 'PYTHONDONTWRITEBYTECODE': '1'}}
 
 
-def render_client(text, client, definition):
+def find_duplicate_servers(text, client):
+    """Return any standalone duplicate Electronics AI MCP server names in *text*."""
+    if client == 'codex':
+        original = tomllib.loads(text) if text else {}
+        servers = original.get('mcp_servers', {})
+        if not isinstance(servers, dict):
+            return []
+        return [name for name in DUPLICATE_ELECTRONICS_AI_SERVERS if name in servers]
+    try:
+        original = json.loads(text or '{}')
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(original, dict):
+        return []
+    key = 'servers' if client == 'vscode' else 'mcpServers'
+    servers = original.get(key, {})
+    if not isinstance(servers, dict):
+        return []
+    return [name for name in DUPLICATE_ELECTRONICS_AI_SERVERS if name in servers]
+
+
+def render_client(text, client, definition, *, prune_duplicates=False):
     """Preserve unrelated settings. Refuse JSONC rather than silently dropping comments."""
     if client not in CLIENTS:
         raise ValueError('Unknown AI client: ' + client)
@@ -62,25 +91,38 @@ def render_client(text, client, definition):
         plugins = original.get('plugins', {})
         if not isinstance(plugins, dict):
             raise ValueError('plugins must be a table')
-        for key, value in plugins.items():
-            if key.startswith('mcp-electronics-ai@') and isinstance(value, dict) and value.get('enabled'):
-                return text, False
+        plugin_enabled = any(
+            key.startswith('mcp-electronics-ai@') and isinstance(value, dict) and value.get('enabled')
+            for key, value in plugins.items()
+        )
+        duplicates = [name for name in DUPLICATE_ELECTRONICS_AI_SERVERS if name in servers] if prune_duplicates else []
+        if plugin_enabled and not duplicates:
+            return text, False
         expected = json.loads(json.dumps(original))
-        new = dict(definition, startup_timeout_sec=60, tool_timeout_sec=900, enabled=True)
-        expected.setdefault('mcp_servers', {})[SERVER_NAME] = new
+        if duplicates:
+            exp_servers = expected.get('mcp_servers', {})
+            for dup in duplicates:
+                exp_servers.pop(dup, None)
+        strip_names = set(duplicates)
+        if not plugin_enabled:
+            new = dict(definition, startup_timeout_sec=60, tool_timeout_sec=900, enabled=True)
+            expected.setdefault('mcp_servers', {})[SERVER_NAME] = new
+            strip_names.add(SERVER_NAME)
         pieces, cursor = [], 0
         headers = list(_section_headers(text))
         for i, (start, path) in enumerate(headers):
-            if path[:2] == ('mcp_servers', SERVER_NAME):
+            if len(path) >= 2 and path[0] == 'mcp_servers' and path[1] in strip_names:
                 pieces.append(text[cursor:start])
                 cursor = headers[i + 1][0] if i + 1 < len(headers) else len(text)
         pieces.append(text[cursor:])
-        rendered = ''.join(pieces).rstrip() + '\n\n[mcp_servers.mcp-electronics-ai]\n'
-        for key, value in new.items():
-            if key != 'env':
-                rendered += key + ' = ' + json.dumps(value) + '\n'
-        rendered += '\n[mcp_servers.mcp-electronics-ai.env]\n'
-        rendered += ''.join(key + ' = ' + json.dumps(value) + '\n' for key, value in new['env'].items())
+        rendered = ''.join(pieces).rstrip() + '\n'
+        if not plugin_enabled:
+            rendered = rendered.rstrip() + '\n\n[mcp_servers.mcp-electronics-ai]\n'
+            for key, value in new.items():
+                if key != 'env':
+                    rendered += key + ' = ' + json.dumps(value) + '\n'
+            rendered += '\n[mcp_servers.mcp-electronics-ai.env]\n'
+            rendered += ''.join(key + ' = ' + json.dumps(value) + '\n' for key, value in new['env'].items())
         if tomllib.loads(rendered) != expected:
             raise ValueError('Cannot safely update inline TOML; use a separate server table')
         return rendered, rendered != text
@@ -94,10 +136,16 @@ def render_client(text, client, definition):
     servers = original.setdefault(key, {})
     if not isinstance(servers, dict):
         raise ValueError(key + ' must be an object')
+    pruned_any = False
+    if prune_duplicates:
+        for dup in DUPLICATE_ELECTRONICS_AI_SERVERS:
+            if dup in servers:
+                servers.pop(dup)
+                pruned_any = True
     new = dict(definition)
     if client == 'vscode':
         new['type'] = 'stdio'
-    if servers.get(SERVER_NAME) == new:
+    if servers.get(SERVER_NAME) == new and not pruned_any:
         return text, False
     servers[SERVER_NAME] = new
     return json.dumps(original, ensure_ascii=False, indent=2) + '\n', True
@@ -349,7 +397,8 @@ def sync_antigravity_skills_and_commands(destination, *, home=None, apply=False)
 
 
 def configure_clients(client, destination, python, data_directory, *, apply=False,
-                      config=None, home=None, appdata=None, sync_skills=True):
+                      config=None, home=None, appdata=None, sync_skills=True,
+                      toolset='core', prune_duplicates=False):
     """Preflight all clients, then atomically write each with byte-exact backups.
 
     --all means all supported clients, not automatic installation of those apps.
@@ -359,7 +408,7 @@ def configure_clients(client, destination, python, data_directory, *, apply=Fals
     selected = CLIENTS if client == 'all' else (client,)
     if config is not None and len(selected) != 1:
         raise ValueError('--config requires one specific --client')
-    definition = launcher_definition(destination, python, data_directory)
+    definition = launcher_definition(destination, python, data_directory, toolset=toolset)
     paths = client_config_paths(home, appdata)
     prepared = []
     for name in selected:
@@ -370,10 +419,13 @@ def configure_clients(client, destination, python, data_directory, *, apply=Fals
             raise ValueError('Refusing a linked client configuration: ' + str(raw_path))
         path = raw_path.resolve()
         old = path.read_bytes() if path.exists() else None
-        rendered, changed = render_client(old.decode('utf-8-sig') if old else '', name, definition)
-        prepared.append((name, path, old, rendered.encode('utf-8'), changed))
-    summary = {'applied': False, 'clients': [{'client': n, 'config': str(p), 'changed': c}
-                for n, p, _, _, c in prepared], 'reconnect_required': True}
+        old_text = old.decode('utf-8-sig') if old else ''
+        pruned = find_duplicate_servers(old_text, name) if prune_duplicates else []
+        rendered, changed = render_client(old_text, name, definition, prune_duplicates=prune_duplicates)
+        prepared.append((name, path, old, rendered.encode('utf-8'), changed, pruned))
+    summary = {'applied': False, 'toolset': toolset, 'prune_duplicates': bool(prune_duplicates),
+               'clients': [{'client': n, 'config': str(p), 'changed': c, 'pruned_servers': pr}
+                           for n, p, _, _, c, pr in prepared], 'reconnect_required': True}
     def _sync_selected(do_apply):
         if not sync_skills:
             return
@@ -396,7 +448,7 @@ def configure_clients(client, destination, python, data_directory, *, apply=Fals
     backup.mkdir(parents=True, exist_ok=False)
     published = []
     try:
-        for name, path, old, new, changed in prepared:
+        for name, path, old, new, changed, _pruned in prepared:
             if not changed:
                 continue
             current = path.read_bytes() if path.exists() else None
@@ -492,6 +544,10 @@ def main():
     parser.add_argument('--python', type=Path)
     parser.add_argument('--no-sync-skills', action='store_true',
                         help='Do not copy bundled skills into ~/.claude/skills when configuring claude-code')
+    parser.add_argument('--toolset', choices=SUPPORTED_TOOLSETS, default='core',
+                        help='MCP toolset advertised by mcp-electronics-ai (default: core = 3 suite_* + 11 placer__*)')
+    parser.add_argument('--prune-duplicates', action='store_true',
+                        help='Safely remove duplicate standalone Electronics AI MCP entries (backed up first)')
     parser.add_argument('--apply', action='store_true', help='otherwise print a read-only configuration plan')
     args = parser.parse_args()
     destination = args.destination.resolve()
@@ -500,7 +556,8 @@ def main():
         parser.error('--client is required')
     data = args.data_dir or Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')) / 'plugins/data/mcp-electronics-ai'
     output = configure_clients(args.client, destination, python, data.resolve(),
-                               apply=args.apply, config=args.config, sync_skills=not args.no_sync_skills)
+                               apply=args.apply, config=args.config, sync_skills=not args.no_sync_skills,
+                               toolset=args.toolset, prune_duplicates=args.prune_duplicates)
     print(json.dumps(output, indent=2))
 
 
