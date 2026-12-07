@@ -707,6 +707,82 @@ def _inject_power_w_repulsions(
                 existing_max[pk] = min_mm
 
 
+def _inject_breathing_repulsions(
+    board: Board,
+    pb: PlaceProblem,
+    intent: dict | None,
+    ref_to_idx: dict[str, int],
+) -> None:
+    """Utilization-aware breathing margins on roomy boards (area >= 2000 mm^2, utilization < 40%).
+
+    Prevents hot power bricks / axial power resistors from crowding electrolytic capacitors and
+    non-direct passives, and preserves finger/shroud mating clearance around pin headers next to
+    bulky SMB/SMC TVS diodes or electrolytic capacitors. Completely inactive on dense boards
+    (utilization >= 40%) or miniature boards (< 2000 mm^2) so tight layouts never lose feasibility.
+    """
+    board_area = float(board.board_area_mm2 or 0.0)
+    if board_area <= 0.0:
+        from ..eval import legality
+
+        bpoly = legality.board_polygon(board)
+        board_area = float(bpoly.area) if bpoly is not None else 0.0
+    if board_area < 2000.0:
+        return
+    top_cy = sum(float(fp.courtyard_area or 0.0) for fp in board.footprints if pb.sides.get(fp.ref, fp.side) == "F")
+    if (top_cy / board_area) >= 0.40:
+        return
+
+    from ..eval.emc_safety import (
+        is_bulky_tvs_or_electrolytic,
+        is_electrolytic_cap,
+        is_hot_module_or_power_resistor,
+        is_pin_header,
+    )
+
+    existing_max: dict[tuple[int, int], float] = {}
+    for a, b, d_mm, _w in pb.repulsions:
+        pk = (min(a, b), max(a, b))
+        existing_max[pk] = max(existing_max.get(pk, 0.0), float(d_mm))
+
+    def _add_soft(ia: int, ib: int, min_mm: float, weight: float) -> None:
+        if ia == ib or (pb.parts[ia][5] and pb.parts[ib][5]):
+            return
+        pk = (min(ia, ib), max(ia, ib))
+        if existing_max.get(pk, 0.0) < min_mm:
+            pb.repulsions.append((ia, ib, round(min_mm, 2), weight))
+            existing_max[pk] = min_mm
+
+    hot_mods = [fp for fp in board.footprints if fp.ref in ref_to_idx and is_hot_module_or_power_resistor(fp, intent)]
+    for hfp in hot_mods:
+        ih = ref_to_idx[hfp.ref]
+        h_sig = {n for n in hfp.nets if n and not is_ground_net(n)}
+        for ofp in board.footprints:
+            if ofp.ref == hfp.ref or ofp.ref not in ref_to_idx:
+                continue
+            if pb.sides.get(ofp.ref, ofp.side) != pb.sides.get(hfp.ref, hfp.side):
+                continue
+            io = ref_to_idx[ofp.ref]
+            if is_electrolytic_cap(ofp):
+                _add_soft(ih, io, 2.2, 3.0)
+            elif (
+                ofp.prefix in ("L", "C")
+                and not any(p.kind == "thru_hole" for p in ofp.pads)
+                and not bool(h_sig & {n for n in ofp.nets if n and not is_ground_net(n)})
+            ):
+                _add_soft(ih, io, 1.8, 2.0)
+
+    headers = [fp for fp in board.footprints if fp.ref in ref_to_idx and is_pin_header(fp, intent)]
+    bulky = [fp for fp in board.footprints if fp.ref in ref_to_idx and is_bulky_tvs_or_electrolytic(fp)]
+    for hfp in headers:
+        ih = ref_to_idx[hfp.ref]
+        for bfp in bulky:
+            if bfp.ref == hfp.ref:
+                continue
+            if pb.sides.get(bfp.ref, bfp.side) != pb.sides.get(hfp.ref, hfp.side):
+                continue
+            _add_soft(ih, ref_to_idx[bfp.ref], 2.0, 3.0)
+
+
 def _populate_precision_terms(
     board: Board,
     pb: PlaceProblem,
@@ -1659,6 +1735,7 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
                 pb.affinities.append(([pa_list[0][1], pb_list[0][1]], hc_w))
 
     _inject_power_w_repulsions(board, pb, intent, ref_to_idx)
+    _inject_breathing_repulsions(board, pb, intent, ref_to_idx)
     _populate_split_plane_domains(board, pb, part_pins, ref_to_idx)
     pb.domain_hard = [False] * len(pb.domain_terms)
     if room_plan is not None and getattr(room_plan, "rooms", None):

@@ -119,6 +119,57 @@ def _mains_safe_width(board: Board, net_name: str, target_mm: float = MAINS_TARG
     return round(min(target_mm, smd_min) * 20.0) / 20.0
 
 
+def _chamfer_90deg_corners(
+    pts: list[tuple[float, float]],
+    seg_ok: Any,
+    *,
+    pullback_mm: float = 0.60,
+    min_leg_mm: float = 0.80,
+) -> list[tuple[float, float]]:
+    """Replace sharp (~90 deg or sharper) interior bends with obstacle-safe 45-degree miters.
+
+    Only applies a miter at vertex ``i`` when both incident segments are >= ``min_leg_mm``,
+    the interior angle is <= 95 deg, the clamped pullback is >= 0.25 mm, and all three
+    resulting segments pass ``seg_ok`` without intruding into any clearance obstacle.
+    """
+    if len(pts) < 3:
+        return pts
+    out: list[tuple[float, float]] = [pts[0]]
+    for i in range(1, len(pts) - 1):
+        p_prev = out[-1]
+        p_cur = pts[i]
+        p_nxt = pts[i + 1]
+        vx1, vy1 = p_prev[0] - p_cur[0], p_prev[1] - p_cur[1]
+        vx2, vy2 = p_nxt[0] - p_cur[0], p_nxt[1] - p_cur[1]
+        l1 = math.hypot(vx1, vy1)
+        l2 = math.hypot(vx2, vy2)
+        if l1 < min_leg_mm or l2 < min_leg_mm:
+            out.append(p_cur)
+            continue
+        cos_a = max(-1.0, min(1.0, (vx1 * vx2 + vy1 * vy2) / (l1 * l2)))
+        ang_deg = math.degrees(math.acos(cos_a))
+        if ang_deg > 95.0:
+            out.append(p_cur)
+            continue
+        d = min(pullback_mm, 0.35 * l1, 0.35 * l2)
+        if d < 0.25:
+            out.append(p_cur)
+            continue
+        pa = (round(p_cur[0] + (vx1 / l1) * d, 4), round(p_cur[1] + (vy1 / l1) * d, 4))
+        pb = (round(p_cur[0] + (vx2 / l2) * d, 4), round(p_cur[1] + (vy2 / l2) * d, 4))
+        if (
+            seg_ok(p_prev[0], p_prev[1], pa[0], pa[1])
+            and seg_ok(pa[0], pa[1], pb[0], pb[1])
+            and seg_ok(pb[0], pb[1], p_nxt[0], p_nxt[1])
+        ):
+            out.append(pa)
+            out.append(pb)
+        else:
+            out.append(p_cur)
+    out.append(pts[-1])
+    return out
+
+
 def _route_single_layer_branch(
     board: Board,
     net_name: str,
@@ -314,6 +365,9 @@ def _route_single_layer_branch(
                 break
         simp.append(pts[j])
         i = j
+
+    # Chamfer sharp ~90-degree bends into obstacle-safe 45-degree miters
+    simp = _chamfer_90deg_corners(simp, _seg_ok)
 
     tracks: list[dict[str, Any]] = []
     for k in range(len(simp) - 1):

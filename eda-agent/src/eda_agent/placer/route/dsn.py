@@ -1297,6 +1297,83 @@ def enforce_mains_trace_width_floor(
     return dsn, sorted(set(applied_all))
 
 
+def enforce_tvs_and_power_width_floor(
+    dsn: str,
+    board: Board,
+    intent: dict | None = None,
+    *,
+    tvs_min_width_mm: float = 0.80,
+    power_min_width_mm: float = 0.50,
+) -> tuple[str, list[str]]:
+    """Ensure surge TVS connector nets (>= 0.80 mm) and non-plane bulk DC power nets (>= 0.50 mm)
+    route wide enough in Specctra DSN while respecting narrowest SMD pad widths.
+
+    Skips mains AC nets (already governed by ``enforce_mains_trace_width_floor``), nets already
+    poured as copper planes, and fine-pitch nets whose narrowest SMD pad is below the safe floor
+    (< 0.40 mm for TVS surge, < 0.35 mm for DC bulk power) so zero DRC pad-overhang regressions occur.
+    """
+    if tvs_min_width_mm <= 0.0 and power_min_width_mm <= 0.0:
+        return dsn, []
+    unit = _UNIT.search(dsn)
+    if unit is None or unit.group(1) not in _SCALE:
+        return dsn, []
+    scale = _SCALE[unit.group(1)]
+
+    from ..eval.emc_safety import (
+        hv_power_and_switch_nets,
+        surge_tvs_and_bulk_power_nets,
+    )
+    from ..ir import plane_zone_layers
+
+    mains_nets = hv_power_and_switch_nets(board, intent)["mains_ac"]
+    groups = surge_tvs_and_bulk_power_nets(board, intent)
+    plane_nets = {z.get("net") for z in board.zones if z.get("net") and (z.get("filled") or z.get("fill_geometry"))}
+    for nname in plane_zone_layers(board):
+        plane_nets.add(nname)
+
+    def _narrowest_smd_pad(nname: str, default_mm: float) -> float:
+        smd_min = default_mm
+        for fp in board.footprints:
+            for pad in fp.pads:
+                if pad.net != nname or pad.kind != "smd":
+                    continue
+                smd_min = min(smd_min, float(pad.size[0]), float(pad.size[1]))
+        return smd_min
+
+    buckets: dict[tuple[str, float], set[str]] = {}
+    if tvs_min_width_mm > 0.0:
+        for nname in sorted(groups["tvs_surge"] - mains_nets):
+            smd_min = _narrowest_smd_pad(nname, tvs_min_width_mm)
+            if smd_min < 0.40:
+                continue
+            eff_w = round(min(tvs_min_width_mm, smd_min) * 20.0) / 20.0
+            buckets.setdefault(("tvs", eff_w), set()).add(nname)
+
+    if power_min_width_mm > 0.0:
+        already = groups["tvs_surge"] | mains_nets | plane_nets
+        for nname in sorted(groups["bulk_power"] - already):
+            smd_min = _narrowest_smd_pad(nname, power_min_width_mm)
+            if smd_min < 0.35:
+                continue
+            eff_w = round(min(power_min_width_mm, smd_min) * 20.0) / 20.0
+            buckets.setdefault(("pwr", eff_w), set()).add(nname)
+
+    if not buckets:
+        return dsn, []
+
+    applied_all: list[str] = []
+    for (tag, eff_w), net_set in sorted(buckets.items(), key=lambda kv: (-kv[0][1], kv[0][0])):
+        suf = f"{tag}_{round(eff_w * 1000)}"
+        dsn, applied = _apply_class_net_constraints(
+            dsn,
+            net_set,
+            suffix=suf,
+            min_width_val=eff_w * scale,
+        )
+        applied_all.extend(applied)
+    return dsn, sorted(set(applied_all))
+
+
 def apply_intent_net_layer_rules(
     dsn: str,
     board: Board,

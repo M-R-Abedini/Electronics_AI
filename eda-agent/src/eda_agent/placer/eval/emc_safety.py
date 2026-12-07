@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""First-principles PCB EMI/EMC, HV safety & thermal DFM checks (Rules 10-18).
+"""First-principles PCB EMI/EMC, HV safety, thermal & mechanical DFM checks (Rules 10-20, 23-27).
 
 Purely geometric and board-agnostic checks operating on the generic Board IR
 plus filled copper geometry, designed to complement ``placer/eval/lint.py``:
@@ -15,6 +15,11 @@ plus filled copper geometry, designed to complement ``placer/eval/lint.py``:
 18. ``hv_vertical_prepreg_overlap``     -- HV-to-LV or switch-to-feedback vertical overlap across thin (<0.40 mm) prepreg
 19. ``analog_thermal_proximity``        -- Precision analog IC (ADC/DAC/VREF/INA) near hot power part (Seebeck drift)
 20. ``afe_digital_crosstalk``           -- High-Z precision sensor/analog net running parallel to noisy digital clock/bus
+23. ``tvs_surge_trace_width``           -- Surge TVS to connector trace narrower than surge clamping floor (<0.80 mm)
+24. ``power_rail_trace_width``          -- Non-plane DC power trunk from bulk cap/converter/regulator narrower than <0.35 mm
+25. ``thermal_pad_backside_cut``        -- Foreign signal trace slicing across backside copper under an IC thermal pad
+26. ``hv_sharp_bend``                   -- Sharp <=95 deg mid-trace corner on HV/mains trace (prefer 45 deg miters)
+27. ``mechanical_usability``            -- Missing mounting holes, hot module/electrolytic proximity, header clearance, crowding
 """
 
 from __future__ import annotations
@@ -186,6 +191,23 @@ _SURGE_TVS_RE = re.compile(
 )
 
 _MOUNTING_LIB_RE = re.compile(r"(MountingHole|Plain_Hole|Hole_)", re.IGNORECASE)
+_ELECTROLYTIC_RE = re.compile(
+    r"(CP_Radial|CP_Elec|Electrolytic|C_Radial|Cap_Radial|Al_Elec)",
+    re.IGNORECASE,
+)
+_PIN_HEADER_RE = re.compile(
+    r"(PinHeader|Pin_Header|Header|PinSocket|IDC|SWD|JTAG|Conn_0[12]x\d+)",
+    re.IGNORECASE,
+)
+_TERMINAL_BLOCK_RE = re.compile(
+    r"(TerminalBlock|Phoenix|Screw_?Terminal|WAGO|KF301|TB\d)",
+    re.IGNORECASE,
+)
+_REGULATOR_OR_BRICK_RE = re.compile(
+    r"(AMS1117|LM1117|LM78\d|LM79\d|LM25\d|LM26\d|AP2112|TPS\d|MP2\d|XL\d|ADP\d|MIC\d|"
+    r"LDO|VREG|B\d{4}S|IRM-|HLK-|RAC\d|VOF-|Converter_ACDC|Converter_DCDC|Power_Module)",
+    re.IGNORECASE,
+)
 
 # Declared physical thresholds
 MH_LV_CRIT_MM = 0.50
@@ -214,6 +236,174 @@ MAINS_WIDTH_CRIT_MM = 0.45
 MAINS_WIDTH_WARN_MM = 0.80
 SOLID_INSULATION_MIN_MM = 0.40
 SW_FB_DIELECTRIC_MIN_MM = 0.30
+# Rules 23-27 physical thresholds (IEC 61000-4-5 / IPC-2152 / thermal & mechanical DFM)
+TVS_SURGE_WIDTH_WARN_MM = 0.80
+TVS_SURGE_WIDTH_CRIT_MM = 0.35
+POWER_RAIL_WIDTH_WARN_MM = 0.35
+POWER_RAIL_WIDTH_CRIT_MM = 0.25
+HV_SHARP_BEND_MAX_DEG = 95.0
+HV_SHARP_BEND_MIN_SEG_MM = 0.80
+HOT_MODULE_GAP_WARN_MM = 1.80
+CONNECTOR_MATING_GAP_WARN_MM = 2.00
+LOCAL_CROWDING_UTIL_MAX = 0.30
+LOCAL_CROWDING_MEDIAN_GAP_MM = 0.80
+
+
+def is_electrolytic_cap(fp: Footprint) -> bool:
+    """True for bulk radial/SMD aluminum electrolytic capacitors."""
+    if fp.prefix != "C":
+        return False
+    desc = f"{fp.value} {fp.lib_id} {fp.description}"
+    return bool(_ELECTROLYTIC_RE.search(desc))
+
+
+def is_bulky_tvs_or_electrolytic(fp: Footprint) -> bool:
+    """True for bulky SMB/SMC/DO-214 surge TVS diodes or electrolytic capacitors."""
+    if is_electrolytic_cap(fp):
+        return True
+    desc = f"{fp.value} {fp.lib_id} {fp.description}"
+    if fp.prefix in ("D", "TVS", "Z", "ZD") and _SURGE_TVS_RE.search(desc):
+        return (fp.courtyard_area or 0.0) >= 8.0 or bool(re.search(r"(SM[BC]|DO-214A[AB]|P[46]KE|1\.5KE)", desc, re.IGNORECASE))
+    return False
+
+
+def is_pin_header(fp: Footprint, intent: dict | None = None) -> bool:
+    """True for pin headers / IDC / SWD / JTAG mating headers."""
+    desc = f"{fp.value} {fp.lib_id} {fp.description}"
+    if _TERMINAL_BLOCK_RE.search(desc):
+        return False
+    if _PIN_HEADER_RE.search(desc):
+        return True
+    if fp.prefix in ("J", "P", "CN") and any(p.kind == "thru_hole" for p in fp.pads):
+        role = str((((intent or {}).get("parts") or {}).get(fp.ref, {}).get("role") or {}).get("value") or "").lower()
+        if role in ("connector", "header", "debug_header") and 2 <= len(fp.pads) <= 40:
+            poly = legality.courtyard_polygon(fp)
+            if poly is not None and not poly.is_empty:
+                x0, y0, x1, y1 = poly.bounds
+                short_side = min(x1 - x0, y1 - y0)
+                if 1.5 <= short_side <= 6.5:
+                    return True
+    return False
+
+
+def is_terminal_block(fp: Footprint) -> bool:
+    """True for screw terminal blocks / mains Phoenix-style connectors."""
+    desc = f"{fp.value} {fp.lib_id} {fp.description}"
+    return bool(_TERMINAL_BLOCK_RE.search(desc))
+
+
+def is_hot_module_or_power_resistor(fp: Footprint, intent: dict | None = None) -> bool:
+    """True for encapsulated AC/DC or DC/DC power bricks and large axial power resistors."""
+    desc = f"{fp.value} {fp.lib_id} {fp.description}"
+    role = str((((intent or {}).get("parts") or {}).get(fp.ref, {}).get("role") or {}).get("value") or "").lower()
+    cy_area = float(fp.courtyard_area or 0.0)
+    if (
+        fp.prefix in ("U", "PS", "MOD", "T", "TR")
+        and cy_area >= 150.0
+        and (
+            role in ("converter_ic", "power_module", "transformer", "acdc_module", "dcdc_module")
+            or bool(_REGULATOR_OR_BRICK_RE.search(desc))
+            or any(p.kind == "thru_hole" for p in fp.pads)
+        )
+    ):
+        return True
+    if fp.prefix == "R" and any(p.kind == "thru_hole" for p in fp.pads):
+        poly = legality.courtyard_polygon(fp)
+        if poly is not None and not poly.is_empty:
+            x0, y0, x1, y1 = poly.bounds
+            if max(x1 - x0, y1 - y0) >= 10.0:
+                return True
+        if cy_area >= 35.0:
+            return True
+    return False
+
+
+def surge_tvs_and_bulk_power_nets(
+    board: Board,
+    intent: dict | None = None,
+) -> dict[str, set[str]]:
+    """Identify surge TVS connector nets and bulk/regulator DC power rail nets generically."""
+    hv_nets = _hv_net_set(board)
+    parts_meta = (intent or {}).get("parts") or {}
+
+    conn_nets: set[str] = set()
+    tvs_nets: set[str] = set()
+    bulk_power_nets: set[str] = set()
+
+    for fp in board.footprints:
+        desc = f"{fp.value} {fp.lib_id} {fp.description}"
+        role = str(((parts_meta.get(fp.ref) or {}).get("role") or {}).get("value") or "").lower()
+        fp_non_gnd = {n for n in fp.nets if n and not is_ground_net(n)}
+
+        if fp.prefix in ("J", "P", "CN", "X", "TB") or role == "connector":
+            conn_nets.update(fp_non_gnd)
+
+        if fp.prefix in ("D", "TVS", "Z", "ZD", "ESD") and _SURGE_TVS_RE.search(desc):
+            tvs_nets.update(fp_non_gnd)
+
+        is_bulk_src = (
+            is_electrolytic_cap(fp)
+            or is_hot_module_or_power_resistor(fp, intent)
+            or (
+                fp.prefix in ("U", "VR", "IC", "PS")
+                and (
+                    role in ("regulator", "ldo", "converter_ic", "power_module")
+                    or bool(_REGULATOR_OR_BRICK_RE.search(desc))
+                )
+            )
+        )
+        if is_bulk_src:
+            for n in fp_non_gnd:
+                if is_power_net(n) and n not in hv_nets:
+                    bulk_power_nets.add(n)
+
+    tvs_surge = {n for n in (tvs_nets & conn_nets) if n not in hv_nets}
+    # Require >= 2 pads on bulk power rails
+    pad_counts: dict[str, int] = {}
+    for fp in board.footprints:
+        for pad in fp.pads:
+            if pad.net:
+                pad_counts[pad.net] = pad_counts.get(pad.net, 0) + 1
+    bulk_power = {n for n in bulk_power_nets if pad_counts.get(n, 0) >= 2}
+    return {
+        "tvs_surge": tvs_surge,
+        "bulk_power": bulk_power,
+    }
+
+
+def exposed_thermal_pads(board: Board) -> list[dict[str, Any]]:
+    """Return rotated world polygons and metadata for IC/transistor SMD exposed thermal pads."""
+    out: list[dict[str, Any]] = []
+    for fp in sorted(board.footprints, key=lambda f: f.ref):
+        if fp.prefix not in ("U", "IC", "Q", "VR"):
+            continue
+        for pad, (px, py) in fp.pads_world():
+            if pad.kind != "smd" or not pad.net:
+                continue
+            area = float(pad.size[0]) * float(pad.size[1])
+            if area < THERMAL_PAD_MIN_AREA_MM2:
+                continue
+            if not (is_ground_net(pad.net) or is_power_net(pad.net)):
+                continue
+            hw, hh = 0.5 * float(pad.size[0]), 0.5 * float(pad.size[1])
+            ang = math.radians(fp.rotation + pad.rotation)
+            ca, sa = math.cos(ang), math.sin(ang)
+            corners = [
+                (px + cx * ca - cy * sa, py + cx * sa + cy * ca)
+                for cx, cy in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh))
+            ]
+            out.append({
+                "ref": fp.ref,
+                "pad": pad.number,
+                "net": pad.net,
+                "side": fp.side,
+                "opp_layer": "B.Cu" if fp.side == "F" else "F.Cu",
+                "center": (px, py),
+                "corners": corners,
+                "poly": Polygon(corners),
+                "area": area,
+            })
+    return out
 
 
 def hv_power_and_switch_nets(board: Board, intent: dict | None = None) -> dict[str, set[str]]:
@@ -1122,6 +1312,401 @@ def run_emc_safety_checks(
                     limit=AFE_CROSSTALK_GAP_MM,
                 )
 
+    # ------------------------------------------------------------------
+    # Rules 23-27: Surge TVS width, DC power trunk width, thermal pad
+    # backside copper integrity, HV 90-deg bends, and mechanical usability
+    # ------------------------------------------------------------------
+    surge_power_groups = surge_tvs_and_bulk_power_nets(board, intent)
+
+    # Rule 23: tvs_surge_trace_width (connector-to-surge-TVS clamping path)
+    tvs_width_rows: list[dict[str, Any]] = []
+    if has_copper:
+        for net in sorted(surge_power_groups["tvs_surge"]):
+            tlist = by_net_tracks.get(net) or []
+            long_segs = [(t, _seg_len(t)) for t in tlist if _seg_len(t) >= 1.5]
+            if not long_segs:
+                continue
+            min_w = min(float(t.get("width") or 0.0) for t, _ in long_segs)
+            narrow_crit_len = sum(sl for t, sl in long_segs if float(t.get("width") or 0.0) < TVS_SURGE_WIDTH_CRIT_MM)
+            sample_t = min(long_segs, key=lambda pair: float(pair[0].get("width") or 99.0))[0]
+            pts = sample_t.get("points") or []
+            sample_pt = (float(pts[0][0]), float(pts[0][1])) if pts else None
+            tvs_width_rows.append({
+                "net": net,
+                "min_width_mm": round(min_w, 3),
+                "narrow_crit_len_mm": round(narrow_crit_len, 2),
+            })
+            if min_w < TVS_SURGE_WIDTH_WARN_MM:
+                smd_min = min(
+                    (
+                        min(float(pad.size[0]), float(pad.size[1]))
+                        for fp in board.footprints
+                        for pad in fp.pads
+                        if pad.net == net and pad.kind == "smd"
+                    ),
+                    default=TVS_SURGE_WIDTH_WARN_MM,
+                )
+                sev = (
+                    "critical"
+                    if (min_w < TVS_SURGE_WIDTH_CRIT_MM and (smd_min >= 0.35 or narrow_crit_len >= 3.0))
+                    else "warning"
+                )
+                lim = TVS_SURGE_WIDTH_CRIT_MM if sev == "critical" else TVS_SURGE_WIDTH_WARN_MM
+                add_finding(
+                    "tvs_surge_trace_width",
+                    sev,
+                    f"Surge TVS protection net '{net}' routes at {min_w:.2f} mm (< {lim:.2f} mm); "
+                    f"widen the connector-to-TVS path to >= {TVS_SURGE_WIDTH_WARN_MM:.2f} mm to survive "
+                    f"IEC 61000-4-5 surge current without fusing",
+                    net=net,
+                    location_mm=sample_pt,
+                    value=round(min_w, 3),
+                    limit=lim,
+                )
+
+    # Rule 24: power_rail_trace_width (non-plane DC power rails from bulk cap/converter/regulator)
+    power_width_rows: list[dict[str, Any]] = []
+    if has_copper:
+        filled_by_net: dict[str, list[Any]] = {}
+        for _canon, znet, zgeom in all_filled_zones:
+            filled_by_net.setdefault(znet, []).append(zgeom)
+        for net in sorted(surge_power_groups["bulk_power"] - net_groups["mains_ac"]):
+            tlist = by_net_tracks.get(net) or []
+            if not tlist:
+                continue
+            z_union = unary_union(filled_by_net[net]) if net in filled_by_net else None
+            total_len = 0.0
+            plane_covered_len = 0.0
+            uncovered_warn_len = 0.0
+            uncovered_crit_len = 0.0
+            min_uncovered_w = math.inf
+            sample_pt = None
+            for t in tlist:
+                sl = _seg_len(t)
+                if sl < 0.2:
+                    continue
+                total_len += sl
+                tw = float(t.get("width") or 0.0)
+                covered = False
+                if z_union is not None:
+                    line = _seg_line(t)
+                    if line is not None:
+                        ov = line.intersection(z_union)
+                        ov_len = float(getattr(ov, "length", 0.0) or 0.0)
+                        if ov_len >= 0.5 * sl:
+                            covered = True
+                            plane_covered_len += sl
+                if not covered:
+                    if tw < POWER_RAIL_WIDTH_WARN_MM:
+                        uncovered_warn_len += sl
+                        if tw < min_uncovered_w:
+                            min_uncovered_w = tw
+                            pts = t.get("points") or []
+                            if pts:
+                                sample_pt = (float(pts[0][0]), float(pts[0][1]))
+                    if tw < POWER_RAIL_WIDTH_CRIT_MM:
+                        uncovered_crit_len += sl
+            if total_len <= 0.0 or plane_covered_len >= 0.5 * total_len:
+                continue
+            if uncovered_warn_len < 4.0 or not math.isfinite(min_uncovered_w):
+                continue
+            power_width_rows.append({
+                "net": net,
+                "min_width_mm": round(min_uncovered_w, 3),
+                "uncovered_narrow_mm": round(uncovered_warn_len, 2),
+            })
+            sev = (
+                "critical"
+                if (min_uncovered_w < POWER_RAIL_WIDTH_CRIT_MM and uncovered_crit_len >= 8.0)
+                else "warning"
+            )
+            lim = POWER_RAIL_WIDTH_CRIT_MM if sev == "critical" else POWER_RAIL_WIDTH_WARN_MM
+            add_finding(
+                "power_rail_trace_width",
+                sev,
+                f"DC power rail '{net}' routes {uncovered_warn_len:.1f} mm outside planes at {min_uncovered_w:.2f} mm "
+                f"(< {lim:.2f} mm); widen bulk/regulator power trunks to >= 0.50 mm or pour a copper plane (IPC-2152)",
+                net=net,
+                location_mm=sample_pt,
+                value=round(min_uncovered_w, 3),
+                limit=lim,
+            )
+
+    # Rule 25: thermal_pad_backside_cut (foreign signal trace cutting backside copper under IC EP)
+    thermal_backside_rows: list[dict[str, Any]] = []
+    if has_copper and n_layers >= 2:
+        eps = exposed_thermal_pads(board)
+        for ep in eps:
+            ep_poly = ep["poly"]
+            same_vias = [
+                v for v in vias
+                if (v.get("net") or "") == ep["net"]
+                and ep_poly.buffer(0.25).contains(Point(float(v["x"]), float(v["y"])))
+            ]
+            if len(same_vias) < 3:
+                continue
+            opp_canon = ep["opp_layer"]
+            inner_poly = ep_poly.buffer(-0.05)
+            if inner_poly.is_empty:
+                inner_poly = ep_poly
+            cutting_nets: set[str] = set()
+            for t in tracks:
+                tnet = t.get("net") or ""
+                if not tnet or tnet == ep["net"]:
+                    continue
+                tcanon = name_to_canon.get(t.get("layer", ""), t.get("layer", ""))
+                if tcanon != opp_canon:
+                    continue
+                line = _seg_line(t)
+                if line is not None and line.intersects(inner_poly):
+                    cutting_nets.add(tnet)
+            thermal_backside_rows.append({
+                "ref": ep["ref"],
+                "pad": ep["pad"],
+                "opp_layer": opp_canon,
+                "thermal_vias": len(same_vias),
+                "cutting_nets": sorted(cutting_nets),
+            })
+            if cutting_nets:
+                add_finding(
+                    "thermal_pad_backside_cut",
+                    "warning",
+                    f"Foreign trace(s) {', '.join(sorted(cutting_nets)[:4])} cut across {opp_canon} directly under "
+                    f"exposed thermal pad {ep['ref']}.{ep['pad']} ({len(same_vias)} thermal vias); keep the backside "
+                    f"thermal copper island intact for heat spreading",
+                    net=ep["net"],
+                    refs=[ep["ref"]],
+                    location_mm=ep["center"],
+                    value=float(len(cutting_nets)),
+                    limit=0.0,
+                )
+
+    # Rule 26: hv_sharp_bend (sharp <=95 deg mid-trace corners on HV/mains nets)
+    hv_bend_rows: list[dict[str, Any]] = []
+    if has_copper:
+        for net in sorted(net_groups["hv_power"] - net_groups["switch_nodes"]):
+            tlist = by_net_tracks.get(net) or []
+            if len(tlist) < 2:
+                continue
+            net_pads = [
+                pt for fp in board.footprints for pad, pt in fp.pads_world() if pad.net == net
+            ]
+            segs_by_lyr: dict[str, list[tuple[tuple[float, float], tuple[float, float]]]] = {}
+            for t in tlist:
+                pts = t.get("points") or []
+                canon = name_to_canon.get(t.get("layer", ""), t.get("layer", ""))
+                for i in range(len(pts) - 1):
+                    p0 = (float(pts[i][0]), float(pts[i][1]))
+                    p1 = (float(pts[i + 1][0]), float(pts[i + 1][1]))
+                    if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) >= HV_SHARP_BEND_MIN_SEG_MM:
+                        segs_by_lyr.setdefault(canon, []).append((p0, p1))
+            for canon, segs in sorted(segs_by_lyr.items()):
+                adj: dict[tuple[float, float], list[tuple[float, float]]] = {}
+                for p0, p1 in segs:
+                    k0 = (round(p0[0], 2), round(p0[1], 2))
+                    k1 = (round(p1[0], 2), round(p1[1], 2))
+                    adj.setdefault(k0, []).append(k1)
+                    adj.setdefault(k1, []).append(k0)
+                sharp_pts: list[tuple[float, float, float]] = []
+                for vtx, nbrs in adj.items():
+                    if len(nbrs) != 2:
+                        continue
+                    if any(math.hypot(vtx[0] - px, vtx[1] - py) <= 0.35 for px, py in net_pads):
+                        continue
+                    u1 = (nbrs[0][0] - vtx[0], nbrs[0][1] - vtx[1])
+                    u2 = (nbrs[1][0] - vtx[0], nbrs[1][1] - vtx[1])
+                    l1 = math.hypot(*u1)
+                    l2 = math.hypot(*u2)
+                    if l1 < HV_SHARP_BEND_MIN_SEG_MM or l2 < HV_SHARP_BEND_MIN_SEG_MM:
+                        continue
+                    cos_a = max(-1.0, min(1.0, (u1[0] * u2[0] + u1[1] * u2[1]) / (l1 * l2)))
+                    ang_deg = math.degrees(math.acos(cos_a))
+                    if ang_deg <= HV_SHARP_BEND_MAX_DEG:
+                        sharp_pts.append((vtx[0], vtx[1], ang_deg))
+                if sharp_pts:
+                    min_ang = min(p[2] for p in sharp_pts)
+                    hv_bend_rows.append({
+                        "net": net,
+                        "layer": canon,
+                        "sharp_corners": len(sharp_pts),
+                        "min_angle_deg": round(min_ang, 1),
+                    })
+                    add_finding(
+                        "hv_sharp_bend",
+                        "warning",
+                        f"HV/mains net '{net}' on {canon} has {len(sharp_pts)} sharp bend(s) down to "
+                        f"{min_ang:.0f} deg (<= {HV_SHARP_BEND_MAX_DEG:.0f} deg); use 45 deg mitered corners "
+                        f"to reduce local electric-field concentration and acid traps",
+                        net=net,
+                        location_mm=(sharp_pts[0][0], sharp_pts[0][1]),
+                        value=round(min_ang, 1),
+                        limit=HV_SHARP_BEND_MAX_DEG,
+                    )
+
+    # Rule 27: mechanical_usability (mounting holes, hot module/electrolytic gap, header mating, crowding)
+    mech_rows: list[dict[str, Any]] = []
+    board_poly = legality.board_polygon(board)
+    board_area = float(board.board_area_mm2 or 0.0)
+    if board_area <= 0.0 and board_poly is not None:
+        board_area = float(board_poly.area)
+
+    # 27a. Missing mounting holes on medium/large industrial/HV boards (>= 6 parts)
+    has_mounting_hole = any(
+        fp.prefix in ("H", "MH", "HOLE", "MTG")
+        or bool(_MOUNTING_LIB_RE.search(fp.lib_id))
+        or any(
+            _is_npth_mounting_hole(fp, pad)
+            or (pad.drill and max(float(pad.drill[0]), float(pad.drill[1])) >= 2.2 and len(fp.pads) == 1)
+            for pad in fp.pads
+        )
+        for fp in board.footprints
+    )
+    n_term_blocks = sum(1 for fp in board.footprints if is_terminal_block(fp))
+    needs_mounting_holes = (
+        len(board.footprints) >= 6
+        and board_area >= 2500.0
+        and (bool(net_groups["mains_ac"]) or n_term_blocks >= 2 or board_area >= 4500.0)
+    )
+    if needs_mounting_holes and not has_mounting_hole:
+        mech_rows.append({
+            "kind": "missing_mounting_holes",
+            "board_area_mm2": round(board_area, 1),
+            "terminal_blocks": n_term_blocks,
+        })
+        add_finding(
+            "missing_mounting_holes",
+            "warning",
+            f"Board ({board_area:.0f} mm^2, {n_term_blocks} terminal block(s)) has 0 mounting holes; "
+            f"add M3/M4 NPTH corner standoffs for enclosure retention and screw-terminal strain relief",
+            value=0.0,
+            limit=2.0,
+        )
+
+    # Precompute courtyard polygons for Rule 27b-d
+    fp_polys: dict[str, Any] = {}
+    for fp in board.footprints:
+        poly = legality.courtyard_polygon(fp)
+        if poly is not None and not poly.is_empty:
+            fp_polys[fp.ref] = poly
+
+    # 27b. Hot power module / axial power resistor proximity to electrolytic caps or non-direct SMD passives
+    hot_modules = [fp for fp in board.footprints if is_hot_module_or_power_resistor(fp, intent)]
+    if hot_modules:
+        for hfp in sorted(hot_modules, key=lambda f: f.ref):
+            hpoly = fp_polys.get(hfp.ref)
+            if hpoly is None:
+                continue
+            h_sig_nets = {n for n in hfp.nets if n and not is_ground_net(n)}
+            for ofp in sorted(board.footprints, key=lambda f: f.ref):
+                if ofp.ref == hfp.ref or ofp.side != hfp.side:
+                    continue
+                is_elec = is_electrolytic_cap(ofp)
+                is_smd_lc = (
+                    ofp.prefix in ("L", "C")
+                    and not any(p.kind == "thru_hole" for p in ofp.pads)
+                    and not bool(h_sig_nets & {n for n in ofp.nets if n and not is_ground_net(n)})
+                )
+                if not (is_elec or is_smd_lc):
+                    continue
+                opoly = fp_polys.get(ofp.ref)
+                if opoly is None:
+                    continue
+                gap = float(hpoly.distance(opoly))
+                if gap < HOT_MODULE_GAP_WARN_MM:
+                    mech_rows.append({
+                        "kind": "hot_module_proximity",
+                        "hot_ref": hfp.ref,
+                        "near_ref": ofp.ref,
+                        "gap_mm": round(gap, 2),
+                    })
+                    add_finding(
+                        "hot_module_proximity",
+                        "warning",
+                        f"Hot power module/resistor {hfp.ref} is only {gap:.2f} mm from "
+                        f"{'electrolytic cap' if is_elec else 'passive'} {ofp.ref} (< {HOT_MODULE_GAP_WARN_MM:.1f} mm); "
+                        f"increase thermal/assembly breathing clearance",
+                        refs=[hfp.ref, ofp.ref],
+                        location_mm=ofp.position,
+                        value=round(gap, 2),
+                        limit=HOT_MODULE_GAP_WARN_MM,
+                    )
+
+    # 27c. Pin header mating clearance to bulky SMB/SMC TVS or electrolytic caps
+    pin_headers = [fp for fp in board.footprints if is_pin_header(fp, intent)]
+    bulky_tall = [fp for fp in board.footprints if is_bulky_tvs_or_electrolytic(fp)]
+    if pin_headers and bulky_tall:
+        for hfp in sorted(pin_headers, key=lambda f: f.ref):
+            hpoly = fp_polys.get(hfp.ref)
+            if hpoly is None:
+                continue
+            for bfp in sorted(bulky_tall, key=lambda f: f.ref):
+                if bfp.ref == hfp.ref or bfp.side != hfp.side:
+                    continue
+                bpoly = fp_polys.get(bfp.ref)
+                if bpoly is None:
+                    continue
+                gap = float(hpoly.distance(bpoly))
+                if gap < CONNECTOR_MATING_GAP_WARN_MM:
+                    mech_rows.append({
+                        "kind": "connector_mating_clearance",
+                        "header_ref": hfp.ref,
+                        "near_ref": bfp.ref,
+                        "gap_mm": round(gap, 2),
+                    })
+                    add_finding(
+                        "connector_mating_clearance",
+                        "warning",
+                        f"Header {hfp.ref} has only {gap:.2f} mm mating clearance to bulky part {bfp.ref} "
+                        f"(< {CONNECTOR_MATING_GAP_WARN_MM:.1f} mm); provide shroud/finger access around headers",
+                        refs=[hfp.ref, bfp.ref],
+                        location_mm=hfp.position,
+                        value=round(gap, 2),
+                        limit=CONNECTOR_MATING_GAP_WARN_MM,
+                    )
+
+    # 27d. Local crowding imbalance on sparse boards (< 30% utilization yet median SMD gap < 0.80 mm)
+    if board_area >= 2500.0:
+        top_cy_area = sum(float(fp.courtyard_area or 0.0) for fp in board.footprints if fp.side == "F")
+        util = top_cy_area / board_area
+        smd_fps = [
+            fp for fp in board.footprints
+            if fp.side == "F"
+            and fp.ref in fp_polys
+            and fp.prefix in ("R", "C", "L", "D", "U", "Q")
+            and not any(p.kind == "thru_hole" for p in fp.pads)
+        ]
+        if util < LOCAL_CROWDING_UTIL_MAX and len(smd_fps) >= 15:
+            nn_gaps: list[float] = []
+            for i, fa in enumerate(smd_fps):
+                pa = fp_polys[fa.ref]
+                best_g = math.inf
+                for j, fb in enumerate(smd_fps):
+                    if i == j:
+                        continue
+                    g = float(pa.distance(fp_polys[fb.ref]))
+                    best_g = min(best_g, g)
+                if math.isfinite(best_g):
+                    nn_gaps.append(best_g)
+            if nn_gaps:
+                nn_gaps.sort()
+                med_gap = nn_gaps[len(nn_gaps) // 2]
+                if med_gap < LOCAL_CROWDING_MEDIAN_GAP_MM:
+                    mech_rows.append({
+                        "kind": "local_crowding_imbalance",
+                        "utilization": round(util, 3),
+                        "median_smd_gap_mm": round(med_gap, 3),
+                        "smd_count": len(smd_fps),
+                    })
+                    add_finding(
+                        "local_crowding_imbalance",
+                        "warning",
+                        f"Board utilization is only {util:.0%} yet median SMD nearest-neighbor gap is "
+                        f"{med_gap:.2f} mm (< {LOCAL_CROWDING_MEDIAN_GAP_MM:.2f} mm across {len(smd_fps)} SMDs); "
+                        f"spread functional clusters to improve reworkability and thermal breathing room",
+                        value=round(med_gap, 3),
+                        limit=LOCAL_CROWDING_MEDIAN_GAP_MM,
+                    )
+
     return {
         "mounting_hole_clearance": mh_rows,
         "copper_pour_under_unfused_mains": emi_pour_hits,
@@ -1134,4 +1719,9 @@ def run_emc_safety_checks(
         "hv_vertical_prepreg_overlap": vertical_overlaps,
         "analog_thermal_proximity": analog_thermal_rows,
         "afe_digital_crosstalk": afe_crosstalk_rows,
+        "tvs_surge_trace_width": tvs_width_rows,
+        "power_rail_trace_width": power_width_rows,
+        "thermal_pad_backside_cut": thermal_backside_rows,
+        "hv_sharp_bend": hv_bend_rows,
+        "mechanical_usability": mech_rows,
     }

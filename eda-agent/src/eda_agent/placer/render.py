@@ -349,7 +349,11 @@ def assembly_overlay_image(board: Board, silk_audit: dict | None = None) -> byte
                 if geom is not None:
                     poly(list(geom.exterior.coords), "#b89f54")
 
-        # Draw Fab assembly texts first (cyan; orange/red if outside board outline).
+        # Draw Fab assembly texts first (cyan; orange/red if defective).
+        # Draw every scaled F.Fab/B.Fab bounding box faithfully, and draw bitmap callout labels ONLY
+        # without colliding with already-drawn labels (prioritizing defects first, then larger bodies)
+        # so the visual QA panel never invents fake overlaps when KiCad fab_overlaps == 0.
+        fab_items = []
         for t in board.silkscreen_texts:
             if not t.get("visible") or t.get("layer") != fab_layer:
                 continue
@@ -368,10 +372,49 @@ def assembly_overlay_image(board: Board, silk_audit: dict | None = None) -> byte
                 or t.get("exceeds_body")
                 or t.get("mirror_mismatch")
             )
+            area_px = max(1.0, (rx1 - rx0) * (ry1 - ry0))
+            fab_items.append((not bad, -area_px, rx0, ry0, rx1, ry1, bad, t))
+
+        for _ok_flag, _neg_area, rx0, ry0, rx1, ry1, bad, _t in fab_items:
             color = "#ff6d42" if bad else "#5ce1e6"
             draw.rectangle((rx0, ry0, rx1, ry1), outline=color, width=2 if bad else 1)
-            label = f"FAB:{t.get('text', '')}" if t.get("outside_board") else str(t.get("text", ""))
-            draw.text((rx0 + 2, max(header_h + 2, ry0 - 11)), label[:24], fill=color)
+
+        drawn_label_boxes: list[tuple[float, float, float, float]] = []
+
+        def _label_free(
+            lx0: float,
+            ly0: float,
+            lx1: float,
+            ly1: float,
+            boxes: list[tuple[float, float, float, float]] = drawn_label_boxes,
+        ) -> bool:
+            if lx0 < 2 or lx1 > pw - 2 or ly0 < header_h + 2 or ly1 > ph - 2:
+                return False
+            for ox0, oy0, ox1, oy1 in boxes:
+                if lx0 < ox1 + 2 and lx1 + 2 > ox0 and ly0 < oy1 + 1 and ly1 + 1 > oy0:
+                    return False
+            return True
+
+        for _ok_flag, _neg_area, rx0, ry0, rx1, ry1, bad, t in sorted(fab_items, key=lambda r: (r[0], r[1])):
+            label = (f"FAB:{t.get('text', '')}" if t.get("outside_board") else str(t.get("text", "")))[:16]
+            if not label:
+                continue
+            lw = len(label) * 6.0
+            lh = 10.0
+            # Prefer centered inside large bodies; otherwise above/below only if non-overlapping (always show defects).
+            candidates = [
+                ((rx0 + rx1 - lw) / 2.0, (ry0 + ry1 - lh) / 2.0),
+                (rx0, ry0 - lh - 1.0),
+                (rx0, ry1 + 1.0),
+            ]
+            color = "#ff6d42" if bad else "#5ce1e6"
+            for lx, ly in candidates:
+                if bad or _label_free(lx, ly, lx + lw, ly + lh):
+                    if not bad and not _label_free(lx, ly, lx + lw, ly + lh):
+                        continue
+                    draw.text((max(2.0, min(pw - lw - 2.0, lx)), max(header_h + 2.0, ly)), label, fill=color)
+                    drawn_label_boxes.append((lx, ly, lx + lw, ly + lh))
+                    break
 
         # Draw Silkscreen overlay texts on top (bright cream/gold; red if defective).
         for t in board.silkscreen_texts:

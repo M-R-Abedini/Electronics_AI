@@ -268,6 +268,68 @@ def intent_wire_keepouts(board: Board, intent: dict | None) -> list[dsn.Keepout]
     return keepouts
 
 
+def thermal_pad_backside_keepouts(board: Board) -> list[dsn.Keepout]:
+    """Emit opposite-side DSN wire keepouts behind IC exposed thermal pads to protect thermal copper.
+
+    Prevents foreign-net signal traces from cutting through the backside copper heatsink / thermal
+    via cluster directly underneath an SMD exposed pad (area >= 6.0 mm^2). Skips any thermal pad
+    whose opposite outer layer contains a foreign-net pad inside the footprint so no real component
+    pin on a two-sided board is ever blocked.
+    """
+    if len(board.copper_layers) < 2:
+        return []
+    from ..eval.emc_safety import exposed_thermal_pads
+
+    ordered_cls = sorted(board.copper_layers, key=lambda cl: cl.index)
+    canon_to_name = {cl.canonical: cl.name for cl in ordered_cls}
+    lmap = legality.copper_layer_map(board)
+
+    eps = exposed_thermal_pads(board)
+    if not eps:
+        return []
+
+    # Precompute opposite-side foreign pad polygons per canonical outer layer
+    pads_by_outer: dict[str, list[tuple[str, object]]] = {"F.Cu": [], "B.Cu": []}
+    for fp in board.footprints:
+        for pad in fp.pads:
+            poly = legality._pad_polygon(fp, pad, margin_mm=0.0)
+            if poly is None or poly.is_empty:
+                continue
+            pnet = pad.net or ""
+            if legality.has_thru_hole_pad(pad):
+                pads_by_outer["F.Cu"].append((pnet, poly))
+                pads_by_outer["B.Cu"].append((pnet, poly))
+            else:
+                for lyr in pad.layers:
+                    c = lmap.get(lyr, lyr)
+                    if c in pads_by_outer:
+                        pads_by_outer[c].append((pnet, poly))
+
+    keepouts: list[dsn.Keepout] = []
+    for ep in eps:
+        opp_canon = ep["opp_layer"]
+        layer_name = canon_to_name.get(opp_canon)
+        if not layer_name:
+            continue
+        ep_poly = ep["poly"]
+        check_zone = ep_poly.buffer(0.25)
+        # Never block if a foreign-net pad exists on the opposite outer layer inside this region
+        blocked_by_foreign_pad = any(
+            pnet != ep["net"] and ppoly.intersects(check_zone)
+            for pnet, ppoly in pads_by_outer.get(opp_canon, ())
+        )
+        if blocked_by_foreign_pad:
+            continue
+        ring = [(round(float(x), 4), round(float(y), 4)) for x, y in ep["corners"]]
+        if len(ring) >= 3:
+            keepouts.append(dsn.Keepout(
+                name=f"thermal_ep_back_{ep['ref']}_{ep['pad']}_{opp_canon.replace('.', '_')}",
+                layer=layer_name,
+                outline=tuple(ring),
+            ))
+    return keepouts
+
+
 def _dru_rule_names(path: Path) -> list[str]:
     """Return sorted custom rule names declared in a KiCad ``.kicad_dru`` file."""
     if not path.is_file():
@@ -609,7 +671,8 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
                            for z in ir.zones if (z.get("name") or "").startswith(MACRO_ZONE_PREFIX)
                            for i, layer in enumerate(z["layers"])]
     intent_kps = intent_wire_keepouts(ir, intent) if obstacle_keepouts and intent else []
-    text = dsn.add_wire_keepouts(text, macro_zone_keepouts + intent_kps)
+    thermal_kps = thermal_pad_backside_keepouts(ir) if obstacle_keepouts else []
+    text = dsn.add_wire_keepouts(text, macro_zone_keepouts + intent_kps + thermal_kps)
     text = dsn.restore_wiring_precision(text, ir)
     text, stacked_vias_merged = dsn.merge_stacked_fixed_vias(text, ordered_layer_names)
     text, vippo_attached = dsn.enable_vippo_attach(text, layer_count=len(ir.copper_layers), board=ir)
@@ -619,6 +682,7 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
     if restrict_hv_power_outer:
         text, power_outer_nets = dsn.restrict_power_hv_outer_layers(text, ir, intent)
         text, mains_width_nets = dsn.enforce_mains_trace_width_floor(text, ir, intent)
+    text, surge_power_width_nets = dsn.enforce_tvs_and_power_width_floor(text, ir, intent)
     intent_layer_rules: dict = {}
     text, _ = dsn.apply_intent_net_layer_rules(text, ir, intent, report=intent_layer_rules)
     for row in intent_layer_rules["conflicts"]:
@@ -1353,6 +1417,8 @@ def route_check(board: str | Path, *, out_dir: str | Path | None = None,
             "dsn_fast_layer_nets": fast_layer_nets,
             "dsn_power_outer_layer_nets": power_outer_nets,
             "dsn_mains_width_floor_nets": mains_width_nets,
+            "dsn_surge_power_width_floor_nets": surge_power_width_nets,
+            "dsn_thermal_backside_keepouts": [k.name for k in thermal_kps],
             "dsn_intent_layer_rules": {**intent_layer_rules, "saved_copper_violations": layer_rule_violations},
             "dsn_via_hole_clearances": via_hole_clrs,
             "dsn_stacked_vias_merged": stacked_vias_merged,
