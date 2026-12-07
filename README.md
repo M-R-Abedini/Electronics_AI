@@ -1,5 +1,6 @@
 # Electronics AI
 
+[![Release](https://img.shields.io/github/v/release/M-R-Abedini/Electronics_AI?color=22c55e&label=Release)](https://github.com/M-R-Abedini/Electronics_AI/releases/latest)
 [![Tests](https://github.com/M-R-Abedini/Electronics_AI/actions/workflows/tests.yml/badge.svg)](https://github.com/M-R-Abedini/Electronics_AI/actions/workflows/tests.yml)
 [![CodeQL](https://github.com/M-R-Abedini/Electronics_AI/actions/workflows/codeql.yml/badge.svg)](https://github.com/M-R-Abedini/Electronics_AI/actions/workflows/codeql.yml)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
@@ -8,7 +9,27 @@
 
 [English](README.md) · [User Guide](docs/USER_GUIDE.md) · [راهنمای کاربری فارسی](docs/USER_GUIDE.fa.md) · [فارسی](docs/README.fa.md) · [简体中文](docs/README.zh-CN.md) · [العربية](docs/README.ar.md)
 
-**Electronics AI** is a local hardware engineering suite for **KiCad 10**, **Altium Designer**, and **SPICE circuit design**. It connects your AI coding client to deterministic PCB placement, multi-layer routing, physics and DFM auditing, wires-first schematic generation, component sourcing, and native EDA automation through one local MCP gateway (`mcp-electronics-ai`), one unified engineering skill ([`skills/electronics-ai/SKILL.md`](skills/electronics-ai/SKILL.md)), and 7 chat slash commands across **Claude Code**, **Codex**, and **Antigravity**.
+**Electronics AI** is a local hardware engineering suite for **KiCad 10**, **Altium Designer**, and **SPICE circuit design**. It connects your AI coding client to deterministic PCB placement, multi-layer routing, physics and DFM auditing, wires-first schematic generation, component sourcing (global and regional distributors), and native EDA automation through one local MCP gateway (`mcp-electronics-ai`), one unified engineering skill ([`skills/electronics-ai/SKILL.md`](skills/electronics-ai/SKILL.md)), and 7 chat slash commands across **Claude Code**, **Codex**, and **Antigravity**.
+
+<p align="center">
+  <img src="docs/media/showcase_hero_3d.png" alt="Electronics AI v2.0.0 real unseen PCB placement, routing, and 3D render showcase" width="100%">
+</p>
+
+## Engine Pipeline in Action
+
+Real unseen open-source KiCad boards placed with Rust-accelerated simulated annealing and rigid circuit macros, pre-routed on critical nets (S6a), routed to **0 DRC**, and verified with Law P9 copper QA and KiCad 10 raytraced 3D renders:
+
+<p align="center">
+  <img src="docs/media/showcase_pipeline_demo.gif" alt="Electronics AI 5-stage autonomous PCB engineering pipeline animation" width="96%">
+</p>
+
+## Measured Benchmark Performance (12 Unseen Real-World Boards)
+
+Evaluated on 12 unseen open-source KiCad boards (blind U1, SHA-256 sealed U2, RP2040, and greenfield): **12/12 DRC-clean (`0` new DRC)**, **12/12 legal placement**, **`0` via wipeouts**, **`87.95%` median** and **`84.18%` mean** routed coverage on the 5-pass gate (and up to `93.5%` on `antmicro_usbc_pd` with `lint 28.58 > human 28.54`, and `78.2%` with `2/2` USB differential pairs closed on 227-footprint `Bus Pirate 6` in the 40-pass pilot).
+
+<p align="center">
+  <img src="docs/media/showcase_benchmark_12boards.png" alt="Electronics AI v2.0.0 12-board unseen PCB benchmark chart" width="96%">
+</p>
 
 > **Have a suggestion or idea?** We actively welcome feedback, workflow ideas, feature requests, and sample test boards. Open a thread in [GitHub Discussions](https://github.com/M-R-Abedini/Electronics_AI/discussions) or submit a suggestion via [GitHub Issues](https://github.com/M-R-Abedini/Electronics_AI/issues/new/choose).
 
@@ -34,7 +55,7 @@
 
 - **Evidence-led circuit workflow:** Requirements analysis, component sizing, SPICE simulation and verification, structured schematic plans, and BOM generation.
 - **Wires-first KiCad schematics:** Single-sheet and multi-sheet hierarchical schematics drawn with real wires, junctions, and power symbols, using labels only between sheets or where direct wiring is not clean ([schematic drawing rules](docs/SCHEMATIC_STYLE.md)).
-- **Component sourcing & library synthesis:** Distributor search (`supply__`, including JLCPCB/LCSC and local catalog adapters) and datasheet-verified KiCad symbol (`.kicad_sym`) and IPC-7351B footprint (`.kicad_mod`, including QFN thermal paste gridding) synthesis.
+- **Component sourcing, Parts Hub & library synthesis:** Provider-neutral `part_search`/`part_fetch` (KiCad local, PartReel 21k+ registry, public GitHub libraries, EasyEDA/LCSC C-code, Digi-Key, Mouser, Nexar, element14, TME), Unified Global + Iran Parts Hub (`part_hub_*` for Lion Electronic, Javan Electronic, ISee direct/local catalog, dual-currency IRR/TOMAN/USD BOM audit, and 121-rule substitute ranking), `supply__` adapters, and datasheet-verified KiCad symbol (`.kicad_sym`) and IPC-7351B footprint (`.kicad_mod`, including QFN thermal paste gridding) synthesis.
 
 ### 4. Altium Designer Automation, Copper SI/PI & Native Libraries
 

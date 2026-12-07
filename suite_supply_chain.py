@@ -636,9 +636,12 @@ class SupplyChain:
         if _PartsHub is None or _IranSlugIndex is None:
             raise RuntimeError("eda_agent.parts_hub is not available on sys.path")
         if not hasattr(self, "_parts_hub_instance") or self._parts_hub_instance is None:
+            from eda_agent.tools.parts_hub import build_configured_parts_hub
+
             hub_dir = self.data_dir / "parts_hub"
-            self._parts_hub_instance = _PartsHub(
+            self._parts_hub_instance = build_configured_parts_hub(
                 iran_index=_IranSlugIndex(hub_dir / "iran_slugs.db"),
+                data_dir=self.data_dir,
             )
         return self._parts_hub_instance
 

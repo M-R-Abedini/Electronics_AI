@@ -4,7 +4,25 @@
 
 [English](../README.md) · [راهنمای کاربری فارسی](USER_GUIDE.fa.md) · [User Guide](USER_GUIDE.md) · [فارسی](README.fa.md) · [简体中文](README.zh-CN.md) · [العربية](README.ar.md)
 
-**Electronics AI** یک مجموعه مهندسی سخت‌افزار محلی برای **KiCad 10**، **Altium Designer** و **طراحی مدار با SPICE** است. این پروژه چیدمان قطعی PCB، مسیریابی چندلایه، ممیزی فیزیک و DFM، تولید شماتیک سیم‌کشی‌شده (`wires-first`)، جست‌وجوی قطعات و اتوماسیون بومی EDA را از طریق یک درگاه MCP (`mcp-electronics-ai`)، یک اسکیل مهندسی واحد ([`skills/electronics-ai/SKILL.md`](../skills/electronics-ai/SKILL.md)) و ۷ دستور چت در اختیار کلاینت‌های **Claude Code**، **Codex** و **Antigravity** قرار می‌دهد.
+**Electronics AI** یک مجموعه مهندسی سخت‌افزار محلی برای **KiCad 10**، **Altium Designer** و **طراحی مدار با SPICE** است. این پروژه چیدمان قطعی PCB، مسیریابی چندلایه، ممیزی فیزیک و DFM، تولید شماتیک سیم‌کشی‌شده (`wires-first`)، هاب جست‌وجوی قطعات (ایران و جهانی) و اتوماسیون بومی EDA را از طریق یک درگاه MCP (`mcp-electronics-ai`)، یک اسکیل مهندسی واحد ([`skills/electronics-ai/SKILL.md`](../skills/electronics-ai/SKILL.md)) و ۷ دستور چت در اختیار کلاینت‌های **Claude Code**، **Codex** و **Antigravity** قرار می‌دهد.
+
+<p align="center">
+  <img src="media/showcase_hero_3d.png" alt="نمایش رندرهای واقعی سه‌بعدی بردهای مسیریابی‌شده با Electronics AI v2.0.0" width="100%">
+</p>
+
+## نمایش زنده مراحل کار موتور (۵ مرحله تا برد آماده تولید)
+
+<p align="center">
+  <img src="media/showcase_pipeline_demo.gif" alt="انیمیشن ۵ مرحله چیدمان، پیش‌مسیریابی، مسیریابی کامل و رندر سه‌بعدی Electronics AI" width="96%">
+</p>
+
+## نتایج بنچمارک روی ۱۲ برد واقعی ناشناخته
+
+آزمون روی ۱۲ برد متن‌باز ناشناخته در KiCad 10: **۱۲ از ۱۲ برد بدون خطای DRC جدید (`0 DRC`)**، **۱۲ از ۱۲ چیدمان قانونی**، **۰ حذف ویا**، **میانه پوشش `87.95%`** و **میانگین `84.18%`** در گیت ۵ پاس (و در پایلوت ۴۰ پاس تا `93.5%` روی `antmicro_usbc_pd` با امتیاز لنت بالاتر از طراح انسان و `78.2%` با اتصال کامل `2/2` جفت دیفرانسیل USB روی برد ۲۲۷ فوت‌پرینتی `Bus Pirate 6`).
+
+<p align="center">
+  <img src="media/showcase_benchmark_12boards.png" alt="نمودار بنچمارک ۱۲ برد واقعی Electronics AI v2.0.0" width="96%">
+</p>
 
 > **پیشنهاد یا ایده‌ای دارید؟** خوشحال می‌شویم پیشنهادها، ایده‌های جدید، نیازهای کاری و بردهای نمونه خود را در [GitHub Discussions](https://github.com/M-R-Abedini/Electronics_AI/discussions) یا از طریق [GitHub Issues](https://github.com/M-R-Abedini/Electronics_AI/issues/new/choose) با ما به اشتراک بگذارید.
 
@@ -25,7 +43,7 @@
 - **بازرسی بصری و عیب‌یابی محلی:** تولید گالری HTML و تصاویر PNG بالا، پایین و `assembly_fab` (`placer__gallery`) به همراه برش‌های موضعی و علت عددی خطاها، ازدحام و درصد اشغال برد (`placer__diagnose`).
 
 ### ۳. طراحی مدار، SPICE و شماتیک سیم‌کشی‌شده
-- طراحی مدار مبتنی بر محاسبات و شبیه‌سازی SPICE، تولید BOM و جست‌وجوی قطعات (`supply__` شامل JLCPCB/LCSC و کاتالوگ‌های محلی).
+- طراحی مدار مبتنی بر محاسبات و شبیه‌سازی SPICE، تولید BOM و **هاب جست‌وجوی قطعات ایران و جهانی** (`part_hub_*` شامل لیون الکترونیک، جوان الکترونیک، آی‌سی/سیسوگ با ممیزی دوارزی ریال/تومان/دلار و ۱۲۱ قانون جایگزین + `part_search`/`supply__` برای PartReel، JLCPCB/LCSC، Digi-Key، Mouser، Nexar و کتابخانه‌های محلی).
 - تولید شماتیک کی‌کد به‌صورت سیم‌کشی‌شده (`wires-first`) در حالت تک‌صفحه‌ای و چندصفحه‌ای سلسله‌مراتبی ([قواعد رسم شماتیک](SCHEMATIC_STYLE.md)).
 - ساخت سمبل `.kicad_sym` و فوت‌پرینت استاندارد `IPC-7351B` (`.kicad_mod` شامل گرید خمیر لحیم QFN) مطابق دیتاشیت.
 
