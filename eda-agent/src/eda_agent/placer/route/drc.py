@@ -199,7 +199,14 @@ def attribute(
     exclusions: set[tuple[str, frozenset[str]]] | None = None,
 ) -> Attribution:
     """Split the routed board's violations; ``reference`` is DRC of the input board."""
-    known = Counter(_key(v) for v in reference.get("violations", []) if v.get("severity") in _GATED)
+    ref_gated = [v for v in reference.get("violations", []) if v.get("severity") in _GATED]
+    known = Counter(_key(v) for v in ref_gated)
+    # Text items with dynamic macros like ${CURRENT_DATE} change their DRC description across days
+    # while keeping the exact same UUID in a cached reference DRC.
+    known_text_uuids = Counter(
+        ek for v in ref_gated
+        if v.get("type") == "unresolved_variable" and (ek := _violation_exclusion_key(v)) is not None
+    )
     out = Attribution()
     for v in routed.get("violations", []):
         if v.get("severity") not in _GATED:
@@ -208,6 +215,13 @@ def attribute(
             out.router.append(v)
         elif known[key := _key(v)] > 0:
             known[key] -= 1
+            out.pre_existing.append(v)
+        elif (
+            v.get("type") == "unresolved_variable"
+            and (ek := _violation_exclusion_key(v)) is not None
+            and known_text_uuids[ek] > 0
+        ):
+            known_text_uuids[ek] -= 1
             out.pre_existing.append(v)
         elif (
             (exclusions and (ek := _violation_exclusion_key(v)) is not None and ek in exclusions)

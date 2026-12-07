@@ -737,3 +737,36 @@ def test_load_exclusions_ignores_kicad_nil_uuid_sentinel_for_single_item_violati
     attr = drc.attribute(routed, {"violations": []}, exclusions=exclusions)
     assert attr.counts()["new_non_routing"] == 0
     assert attr.counts()["pre_existing"] == 2
+
+
+def test_attribute_matches_preexisting_unresolved_variable_across_date_rollover():
+    """Cached reference DRC text items containing ${CURRENT_DATE} keep the same UUID across days."""
+    uid = "cbf555b4-1766-4e70-9df9-e00de2f25e80"
+    reference = {
+        "violations": [{
+            "type": "unresolved_variable",
+            "severity": "error",
+            "items": [{"description": "PCB text '${BRANCH}-2026-12-04' on F.Silkscreen", "uuid": uid}],
+        }],
+    }
+    routed_same_uid = {
+        "violations": [{
+            "type": "unresolved_variable",
+            "severity": "error",
+            "items": [{"description": "PCB text '${BRANCH}-2026-12-06' on F.Silkscreen", "uuid": uid}],
+        }],
+    }
+    attr = drc.attribute(routed_same_uid, reference)
+    assert attr.counts()["new_non_routing"] == 0
+    assert attr.counts()["pre_existing"] == 1
+
+    # A brand-new unresolved_variable with a different UUID must still be flagged as new_non_routing.
+    routed_new_uid = {
+        "violations": [{
+            "type": "unresolved_variable",
+            "severity": "error",
+            "items": [{"description": "PCB text '${NEW}' on F.Silkscreen", "uuid": "11111111-2222-3333-4444-555555555555"}],
+        }],
+    }
+    attr2 = drc.attribute(routed_new_uid, reference)
+    assert attr2.counts()["new_non_routing"] == 1
