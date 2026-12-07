@@ -3,12 +3,94 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-__all__ = ["default_iran_index_path", "register_parts_hub_tools"]
+__all__ = ["build_configured_parts_hub", "default_iran_index_path", "register_parts_hub_tools"]
+
+
+def _plugin_data_root() -> Path:
+    base = (
+        os.environ.get("ELECTRONICS_AI_PLUGIN_DATA")
+        or os.environ.get("ELECTRONICS_AI_RUNTIME")
+    )
+    if base:
+        return Path(base)
+    codex_home = os.environ.get("CODEX_HOME")
+    if codex_home:
+        return Path(codex_home) / "plugins" / "data" / "mcp-electronics-ai"
+    return Path.home() / ".codex" / "plugins" / "data" / "mcp-electronics-ai"
+
+
+def _load_supply_config(data_dir: Path | None = None) -> dict[str, Any]:
+    root = Path(data_dir) if data_dir else _plugin_data_root()
+    cfg_path = root / "config.json"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        sc = raw.get("supply_chain") if isinstance(raw, dict) else None
+        return sc if isinstance(sc, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def build_configured_parts_hub(
+    iran_index: Any | None = None,
+    *,
+    data_dir: Path | str | None = None,
+) -> Any:
+    """Build a PartsHub wired with all locally configured Iran and global adapters.
+
+    Reads optional credentials and local catalog paths from environment variables
+    and ``<PLUGIN_DATA>/config.json`` (never echoes secrets). Unconfigured
+    adapters stay ``None`` so zero unwanted network calls happen.
+    """
+    from eda_agent.parts_hub.adapters.distributors import (
+        DigiKeyV4Adapter,
+        LcscLocalAdapter,
+        MouserV2Adapter,
+    )
+    from eda_agent.parts_hub.adapters.isee import IseeAdapter
+    from eda_agent.parts_hub.bom_engine import PartsHub
+
+    sc = _load_supply_config(Path(data_dir) if data_dir else None)
+
+    isee_raw = (
+        os.environ.get("ISEE_LOCAL_CATALOG", "").strip()
+        or str(sc.get("isee_catalog") or "").strip()
+    )
+    isee_path = Path(isee_raw).expanduser() if isee_raw else None
+    isee = IseeAdapter(local_catalog_path=isee_path if (isee_path and isee_path.is_file()) else None)
+
+    lcsc_raw = (
+        os.environ.get("LCSC_DB_PATH", "").strip()
+        or os.environ.get("JLCPCB_DB_PATH", "").strip()
+        or os.environ.get("PCBPARTS_DB_PATH", "").strip()
+        or str(sc.get("lcsc_db_path") or "").strip()
+    )
+    lcsc_path = Path(lcsc_raw).expanduser() if lcsc_raw else None
+    lcsc = LcscLocalAdapter(lcsc_path) if (lcsc_path and lcsc_path.is_file()) else None
+
+    dk_cfg = sc.get("digikey") if isinstance(sc.get("digikey"), dict) else {}
+    dk_cid = os.environ.get("DIGIKEY_CLIENT_ID", "").strip() or str(dk_cfg.get("client_id") or "").strip()
+    dk_sec = os.environ.get("DIGIKEY_CLIENT_SECRET", "").strip() or str(dk_cfg.get("client_secret") or "").strip()
+    digikey = DigiKeyV4Adapter(client_id=dk_cid, client_secret=dk_sec) if (dk_cid and dk_sec) else None
+
+    mouser_cfg = sc.get("mouser") if isinstance(sc.get("mouser"), dict) else {}
+    mouser_key = os.environ.get("MOUSER_API_KEY", "").strip() or str(mouser_cfg.get("api_key") or "").strip()
+    mouser = MouserV2Adapter(api_key=mouser_key) if mouser_key else None
+
+    return PartsHub(
+        iran_index=iran_index,
+        isee=isee,
+        lcsc=lcsc,
+        digikey=digikey,
+        mouser=mouser,
+    )
 
 
 def default_iran_index_path() -> Path:
@@ -86,7 +168,6 @@ def register_parts_hub_tools(mcp) -> None:
             limit: Maximum number of slug hits to return (1..50).
             db_path: Optional path to the SQLite slug index DB.
         """
-        from eda_agent.parts_hub.bom_engine import PartsHub
         from eda_agent.parts_hub.iran_index import IranSlugIndex
 
         q = (query or "").strip()
@@ -107,7 +188,7 @@ def register_parts_hub_tools(mcp) -> None:
             }
         try:
             idx = IranSlugIndex(target)
-            hub = PartsHub(iran_index=idx)
+            hub = build_configured_parts_hub(iran_index=idx)
             lim = max(1, min(50, int(limit)))
             hyd = max(0, min(10, int(hydrate_top)))
             res = hub.search_iran(
@@ -152,7 +233,6 @@ def register_parts_hub_tools(mcp) -> None:
         """
         from eda_agent.parts_hub.bom_engine import (
             BomLineInput,
-            PartsHub,
             build_bom_search_query,
             parse_bom_csv,
         )
@@ -186,7 +266,7 @@ def register_parts_hub_tools(mcp) -> None:
         target = _resolve_db_path(db_path)
         idx = IranSlugIndex(target) if target.is_file() else None
         try:
-            hub = PartsHub(iran_index=idx)
+            hub = build_configured_parts_hub(iran_index=idx)
             hyd = max(0, min(5, int(hydrate_limit_per_line)))
             report = hub.audit_bom_dual_currency(
                 items,

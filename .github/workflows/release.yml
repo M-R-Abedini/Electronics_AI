@@ -7,23 +7,54 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Create GitHub Release for the tag
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Verify tag matches synchronized package manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/bump_version.py --check --tag "$GITHUB_REF_NAME"
+      - name: Build reproducible plugin package and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/build_plugin.py --output dist --check-reproducible
+          python - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+
+          dist = Path("dist")
+          meta = json.loads((dist / "artifacts.json").read_text(encoding="utf-8"))
+          zip_path = Path(meta["zip"])
+          digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+          (dist / "SHA256SUMS.txt").write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8")
+          print(f"Prepared release asset: {zip_path.name} ({digest})")
+          PY
+      - name: Create or update GitHub Release with attached assets
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Release $tag already exists; nothing to do."
-            exit 0
+          version="${tag#v}"
+          zip_file="dist/mcp-electronics-ai-${version}.zip"
+          if [ ! -f "$zip_file" ]; then
+            echo "Expected release archive not found: $zip_file" >&2
+            exit 1
           fi
           prerelease=()
           case "$tag" in
             *-*) prerelease=(--prerelease) ;;
           esac
-          gh release create "$tag" --verify-tag --generate-notes \
-            --title "Electronics AI $tag" "${prerelease[@]}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$zip_file" dist/SHA256SUMS.txt dist/artifacts.json --clobber
+          else
+            gh release create "$tag" "$zip_file" dist/SHA256SUMS.txt dist/artifacts.json \
+              --verify-tag --generate-notes \
+              --title "Electronics AI $tag" "${prerelease[@]}"
+          fi

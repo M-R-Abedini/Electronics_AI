@@ -73,7 +73,10 @@ def test_the_declared_version_was_not_already_tagged():
         # Shallow clone or a fresh repo. Inconclusive, not a failure.
         return
     version = _declared_version()
-    clashing = [t for t in tags if t.lstrip("vV") == version]
+    clashing = [
+        t for t in tags
+        if t.lstrip("vV") == version and len(_commits_since(t)) > 0
+    ]
     assert not clashing, (
         f"pyproject.toml declares version {version}, but {clashing[0]} is "
         "already tagged, so this tree calls itself a version that has "
@@ -142,8 +145,11 @@ def test_the_version_is_ahead_of_every_tag_that_parses():
     mine = parts(version)
     if mine is None:
         pytest.skip(f"declared version {version!r} is not plain numeric")
-    higher = [t for t in tags
-              if (p := parts(t)) is not None and p >= mine]
+    higher = [
+        t for t in tags
+        if (p := parts(t)) is not None
+        and (p > mine or (p == mine and len(_commits_since(t)) > 0))
+    ]
     assert not higher, (
         f"declared version {version} is not ahead of existing tag(s) "
         f"{sorted(higher)[:3]}. A release number must move forwards.")
