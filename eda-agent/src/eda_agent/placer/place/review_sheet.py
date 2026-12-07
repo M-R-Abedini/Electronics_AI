@@ -567,7 +567,7 @@ def render_markdown(sheet: dict[str, Any]) -> str:
     """Render a structured review sheet dict as a concise 1-page KiCad collaboration Markdown report."""
     s = sheet["summary"]
     lines: list[str] = [
-        f"# KiCad Review Sheet — {s['board_name']}",
+        f"# KiCad Review Sheet: {s['board_name']}",
         "",
         (
             f"- **Board:** `{s['board_path']}` ({s['layers']}L, {s['footprints']} parts, "
@@ -602,7 +602,7 @@ def render_markdown(sheet: dict[str, Any]) -> str:
         )
 
     lint_val = f"{s['lint_score']} (raw {s['lint_raw_score']})" if s.get("lint_score") is not None else "unrouted"
-    lines.append(f"| Electrical Lint | {lint_val} — {s['lint_critical']} critical, {s['lint_warnings']} warnings |")
+    lines.append(f"| Electrical Lint | {lint_val} ({s['lint_critical']} critical, {s['lint_warnings']} warnings) |")
     lines.append(f"| IC Fanout | {s['blocked_ic_pins']} blocked perimeter pin(s) |")
 
     # Key physical distances (only show if any crystals or buck inductors exist)
@@ -627,7 +627,7 @@ def render_markdown(sheet: dict[str, Any]) -> str:
     suggestions = sheet.get("suggestions") or []
     lines.extend(["", f"## Top {len(suggestions)} Next Safe ECO Action(s)", ""])
     if not suggestions:
-        lines.append("No blocking ECO issues detected — board is clean for final visual QA and fabrication sign-off.")
+        lines.append("No blocking ECO issues detected; board is clean for final visual QA and fabrication sign-off.")
     else:
         for sug in suggestions:
             lines.extend([

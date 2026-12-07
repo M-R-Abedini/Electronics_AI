@@ -181,7 +181,7 @@ def test_build_review_sheet_ranks_critical_lint_pair_and_crystal(tmp_path: Path)
         assert "route=True" in s["command_preview"]
 
     md = out_md.read_text(encoding="utf-8")
-    assert "# KiCad Review Sheet — demo_board" in md
+    assert "# KiCad Review Sheet: demo_board" in md
     assert "placer__place_cluster(" in md
     assert "fb_near_sw" in md
     assert "USB_DP/USB_DM" in md

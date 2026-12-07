@@ -81,7 +81,7 @@ def test_rigid_collapse_preserves_l_shaped_sub_rects_for_concave_nesting():
         courtyard=_rect_cy(2.4, 1.6),
         pads=[_pad("1", "VIN", -0.8, 0.0), _pad("2", "GND", 0.8, 0.0)],
     )
-    # Independent SMD passive placed inside the L-notch (x=14.2, y=6.4 — inside AABB of U1+L1+C1,
+    # Independent SMD passive placed inside the L-notch (x=14.2, y=6.4, inside AABB of U1+L1+C1,
     # yet completely clear of U1, L1, and C1 courtyards!).
     r_notch = Footprint(
         "R9", "10k", "Resistor_SMD:R_0402", 14.2, 6.4, 0.0, side="F", uuid="u-r9",
