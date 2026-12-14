@@ -335,13 +335,21 @@ def register_kicad_phase4_tools(mcp) -> None:
 
         waiver_objs: list[ReleaseWaiver] = []
         for w in waivers or ():
-            if isinstance(w, dict) and w.get("code") and w.get("reason"):
+            if not isinstance(w, dict):
+                continue
+            rule_type = str(w.get("rule_type") or w.get("code") or "").strip()
+            rationale = str(w.get("rationale") or w.get("reason") or "").strip()
+            if not rule_type or not rationale:
+                continue
+            raw_kind = str(w.get("kind") or w.get("scope") or "drc").strip().lower()
+            kinds = ("drc", "erc") if raw_kind == "all" else ((raw_kind,) if raw_kind in ("drc", "erc") else ("drc",))
+            for k in kinds:
                 waiver_objs.append(
                     ReleaseWaiver(
-                        code=str(w["code"]),
-                        reason=str(w["reason"]),
+                        kind=k,
+                        rule_type=rule_type,
+                        rationale=rationale,
                         approved_by=str(w.get("approved_by") or "engineer"),
-                        scope=str(w.get("scope") or "all"),
                     )
                 )
 
@@ -377,7 +385,11 @@ def register_kicad_phase4_tools(mcp) -> None:
                     }
             if snap_info is not None:
                 payload["git_snapshot"] = snap_info
-            return {"ok": bool(res.ok), "reason": "; ".join(res.blockers) if res.blockers else "", **payload}
+            return {
+                "ok": bool(res.ok),
+                "reason": "; ".join(res.blocking_reasons) if res.blocking_reasons else "",
+                **payload,
+            }
         except Exception as exc:  # noqa: BLE001
             return {
                 "ok": False,

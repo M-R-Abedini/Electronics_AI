@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import re
 from collections import defaultdict
 from typing import Any
 
@@ -414,6 +415,56 @@ def _shortest_copper_path(
     return None, False
 
 
+def _shortest_path_points(
+    nodes: list[tuple[float, float, frozenset[str], str]],
+    adj: dict[int, list[tuple[int, float, bool]]],
+    src_specs: list[tuple[float, float, set[str], float]],
+    dst_specs: list[tuple[float, float, set[str], float]],
+) -> list[tuple[float, float]]:
+    """Return the (x, y) copper vertices along the shortest routed path from src_specs to dst_specs."""
+    if not nodes or not src_specs or not dst_specs:
+        return []
+    srcs: set[int] = set()
+    dsts: set[int] = set()
+    for idx, (nx, ny, nlayers, _kind) in enumerate(nodes):
+        for sx, sy, slayers, srad in src_specs:
+            if ("*.Cu" in slayers or "*.Cu" in nlayers or (nlayers & slayers)) and math.hypot(nx - sx, ny - sy) <= srad:
+                srcs.add(idx)
+                break
+        for dx, dy, dlayers, drad in dst_specs:
+            if ("*.Cu" in dlayers or "*.Cu" in nlayers or (nlayers & dlayers)) and math.hypot(nx - dx, ny - dy) <= drad:
+                dsts.add(idx)
+                break
+    if not srcs or not dsts:
+        return []
+    pq: list[tuple[float, int]] = [(0.0, s) for s in sorted(srcs)]
+    heapq.heapify(pq)
+    best: dict[int, float] = {s: 0.0 for s in srcs}
+    parent: dict[int, int] = {}
+    end_node: int | None = None
+    while pq:
+        dist, u = heapq.heappop(pq)
+        if u in dsts:
+            end_node = u
+            break
+        if dist > best.get(u, math.inf):
+            continue
+        for nxt, w, _edge_via in adj.get(u, ()):
+            nd = dist + w
+            if nd < best.get(nxt, math.inf):
+                best[nxt] = nd
+                parent[nxt] = u
+                heapq.heappush(pq, (nd, nxt))
+    if end_node is None:
+        return []
+    out: list[tuple[float, float]] = []
+    cur: int | None = end_node
+    while cur is not None:
+        out.append((nodes[cur][0], nodes[cur][1]))
+        cur = parent.get(cur)
+    return out
+
+
 def _pad_match_specs(
     fp: Footprint,
     net: str,
@@ -475,10 +526,6 @@ def audit(board: Board, intent: dict | None = None) -> dict[str, Any]:
     for t in tracks:
         if t.get("net"):
             tracks_by_net[t["net"]].append(t)
-    gnd_vias = [
-        (float(v["x"]), float(v["y"]), _via_layer_set(v, name_to_canon, canon_to_idx, ordered_layers))
-        for v in vias if is_ground_net(v.get("net"))
-    ]
     vias_by_net: dict[str, list[tuple[float, float, frozenset[str]]]] = defaultdict(list)
     for v in vias:
         if v.get("net"):
@@ -906,12 +953,24 @@ def audit(board: Board, intent: dict | None = None) -> dict[str, Any]:
                 # a standalone through-via on that net touches only 1 layer (dangling stub).
                 if len(req_ref_layers) < 2:
                     continue
-                ref_vias = vias_by_net.get(rn) or gnd_vias
-                nearest = min(
-                    (math.hypot(vx - gx, vy - gy) for gx, gy, g_lyrs in ref_vias
-                     if not req_ref_layers or "*.Cu" in g_lyrs or req_ref_layers.issubset(g_lyrs)),
-                    default=math.inf,
-                )
+                # Strict exact-net return via lookup: NEVER fall back to pooled gnd_vias across
+                # isolated domains (e.g. GND2 satisfying GND1) or power reference planes.
+                ref_vias = vias_by_net.get(rn) or ()
+                valid_dists: list[float] = []
+                for gx, gy, g_lyrs in ref_vias:
+                    if req_ref_layers and "*.Cu" not in g_lyrs and not req_ref_layers.issubset(g_lyrs):
+                        continue
+                    vpt = Point(gx, gy)
+                    # Confirm the return via actually sits on filled copper of net rn on each required plane.
+                    touches_planes = True
+                    for r_lyr in req_ref_layers:
+                        pgeom = (ref_planes.get(r_lyr) or {}).get(rn)
+                        if pgeom is not None and not pgeom.is_empty and pgeom.distance(vpt) > 0.35:
+                            touches_planes = False
+                            break
+                    if touches_planes:
+                        valid_dists.append(math.hypot(vx - gx, vy - gy))
+                nearest = min(valid_dists, default=math.inf)
                 if nearest > RETURN_VIA_MAX_MM:
                     transitions_missing_return += 1
                     if net in fast_nets:
@@ -1043,7 +1102,8 @@ def audit(board: Board, intent: dict | None = None) -> dict[str, Any]:
                     )
 
     # ------------------------------------------------------------------
-    # Rule 6: buck_hot_loop (convex hull area of Cin <-> converter IC <-> GND)
+    # Rule 6: buck_hot_loop (Cin <-> converter IC <-> low-side switch/diode <-> GND,
+    # incorporating actual routed copper path vertices when copper exists)
     # ------------------------------------------------------------------
     hot_loops: list[dict[str, Any]] = []
     for conv in converters:
@@ -1067,25 +1127,64 @@ def audit(board: Board, intent: dict | None = None) -> dict[str, Any]:
                 if pad.net:
                     pts.append(pt)
         shared_nets = {n for cin in cin_fps for n in cin.nets}
+        conv_sw_nets = {n for n in conv.nets if n in sw_nets}
         for pad, pt in conv.pads_world():
-            if pad.net in shared_nets or pad.net in sw_nets:
+            if pad.net in shared_nets or pad.net in conv_sw_nets:
                 pts.append(pt)
+        # Include discrete catch diodes / low-side FETs participating in the switching loop.
+        low_side_fps = [
+            fp for fp in board.footprints
+            if fp.ref != conv.ref
+            and re.match(r"^[DQ]\d", fp.ref)
+            and (fp.nets & conv_sw_nets)
+            and any(is_ground_net(n) for n in fp.nets)
+        ]
+        for ls in low_side_fps:
+            for pad, pt in ls.pads_world():
+                if pad.net in conv_sw_nets or is_ground_net(pad.net or ""):
+                    pts.append(pt)
+        copper_traced = False
+        if has_copper:
+            vin_nets = {n for n in shared_nets if not is_ground_net(n)}
+            for net in sorted(vin_nets):
+                nodes, adj = get_net_graph(net)
+                conv_specs = _pad_match_specs(conv, net, name_to_canon)
+                for cin in cin_fps:
+                    if net not in cin.nets:
+                        continue
+                    cin_specs = _pad_match_specs(cin, net, name_to_canon)
+                    path_pts = _shortest_path_points(nodes, adj, cin_specs, conv_specs)
+                    if path_pts:
+                        pts.extend(path_pts)
+                        copper_traced = True
+            for net in sorted(conv_sw_nets):
+                for t in tracks_by_net.get(net, ()):
+                    for tp in t.get("points") or ():
+                        pts.append((float(tp[0]), float(tp[1])))
+                        copper_traced = True
         if len(pts) >= 3:
             loop_area = float(MultiPoint(pts).convex_hull.area)
-            hot_loops.append({"converter": conv.ref, "area_mm2": round(loop_area, 2),
-                              "input_caps": sorted(c.ref for c in cin_fps)})
+            hot_loops.append({
+                "converter": conv.ref,
+                "area_mm2": round(loop_area, 2),
+                "input_caps": sorted(c.ref for c in cin_fps),
+                "low_side_parts": sorted(ls.ref for ls in low_side_fps),
+                "copper_traced": copper_traced,
+            })
             if has_copper and loop_area > HOT_LOOP_CRIT_MM2:
                 add_finding(
                     "buck_hot_loop", "critical",
                     f"converter {conv.ref} hot loop area is {loop_area:.1f} mm^2 (> {HOT_LOOP_CRIT_MM2} mm^2)",
-                    refs=[conv.ref, *(c.ref for c in cin_fps)], location_mm=conv.position,
+                    refs=[conv.ref, *(c.ref for c in cin_fps), *(ls.ref for ls in low_side_fps)],
+                    location_mm=conv.position,
                     value=loop_area, limit=HOT_LOOP_CRIT_MM2,
                 )
             elif has_copper and loop_area > HOT_LOOP_WARN_MM2:
                 add_finding(
                     "buck_hot_loop", "warning",
                     f"converter {conv.ref} hot loop area is {loop_area:.1f} mm^2 (> {HOT_LOOP_WARN_MM2} mm^2)",
-                    refs=[conv.ref, *(c.ref for c in cin_fps)], location_mm=conv.position,
+                    refs=[conv.ref, *(c.ref for c in cin_fps), *(ls.ref for ls in low_side_fps)],
+                    location_mm=conv.position,
                     value=loop_area, limit=HOT_LOOP_WARN_MM2,
                 )
 

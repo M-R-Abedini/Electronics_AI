@@ -102,7 +102,7 @@ _POWER_SEMI_PKG_RE = re.compile(
     re.IGNORECASE,
 )
 _POWER_SHUNT_RE = re.compile(
-    r"(2512|4527|2725|3920|Shunt|WSH|WSL|CSS|mOhm|\b\d+(?:\.\d+)?\s*m(?:Ohm|R)\b)",
+    r"(Shunt|WSH|WSL|WSK|CSS|mOhm|\b\d+(?:\.\d+)?\s*m(?:Ohm|R)\b|\b0[.,]\d+\s*(?:Ohm|R)\b)",
     re.IGNORECASE,
 )
 # Passives are never "hot" by name: a value such as "100 (bridge zero)" on a trimmer or
@@ -111,7 +111,7 @@ _POWER_SHUNT_RE = re.compile(
 _PASSIVE_PREFIXES = ("R", "RV", "VR", "C", "L", "FB")
 
 _PRECISION_AFE_NET_RE = re.compile(
-    r"(?:^|[/_-])(AIN_?[PN\d]*|RTD_?.*|PT100_?.*|REF_?[PN]|VREF\w*|LOADCELL\w*|BRIDGE_?[PN]|THERM\w*|SHUNT_?[PN]|KELVIN\w*)(?:$|[/_-])",
+    r"(?:^|[/_-])(AIN_?[PN\d]*|RTD_?.*|PT100_?.*|REF_?[PN]|(?:V|DAC_?|ADC_?|I)REF\w*|LOADCELL\w*|BRIDGE_?[PN]|THERM\w*|SHUNT_?[PN]|KELVIN\w*)(?:$|[/_-])",
     re.IGNORECASE,
 )
 
@@ -167,7 +167,7 @@ def classify_instrumentation_thermal_parts(
                 )
             )
             or (
-                fp.prefix == "R"
+                fp.prefix in ("R", "RS", "SH")
                 and (
                     (
                         any(p.kind == "thru_hole" for p in fp.pads)
@@ -175,7 +175,10 @@ def classify_instrumentation_thermal_parts(
                         and (fp.courtyard_area or 0.0) >= 25.0
                     )
                     or (
-                        bool(_POWER_SHUNT_RE.search(desc))
+                        (
+                            bool(_POWER_SHUNT_RE.search(desc))
+                            or (len(fp.pads) == 4 and len(fp.nets) >= 3 and (fp.courtyard_area or 0.0) >= 12.0)
+                        )
                         and (fp.courtyard_area or 0.0) >= 12.0
                     )
                 )
@@ -1318,45 +1321,133 @@ def run_emc_safety_checks(
     # ------------------------------------------------------------------
     surge_power_groups = surge_tvs_and_bulk_power_nets(board, intent)
 
-    # Rule 23: tvs_surge_trace_width (connector-to-surge-TVS clamping path)
+    # Rule 23: tvs_surge_trace_width (connector-to-surge-TVS clamping path, widest-path bottleneck)
     tvs_width_rows: list[dict[str, Any]] = []
     if has_copper:
+        import heapq
+
+        parts_meta_23 = (intent or {}).get("parts") or {}
         for net in sorted(surge_power_groups["tvs_surge"]):
             tlist = by_net_tracks.get(net) or []
-            long_segs = [(t, _seg_len(t)) for t in tlist if _seg_len(t) >= 1.5]
-            if not long_segs:
+            if not tlist:
                 continue
-            min_w = min(float(t.get("width") or 0.0) for t, _ in long_segs)
-            narrow_crit_len = sum(sl for t, sl in long_segs if float(t.get("width") or 0.0) < TVS_SURGE_WIDTH_CRIT_MM)
-            sample_t = min(long_segs, key=lambda pair: float(pair[0].get("width") or 99.0))[0]
-            pts = sample_t.get("points") or []
-            sample_pt = (float(pts[0][0]), float(pts[0][1])) if pts else None
+            seg_info: list[tuple[LineString, str, float, tuple[float, float]]] = []
+            for t in tlist:
+                line = _seg_line(t)
+                if line is None or line.length < 0.05:
+                    continue
+                canon = name_to_canon.get(t.get("layer", ""), t.get("layer", ""))
+                tw = float(t.get("width") or 0.0)
+                pts = t.get("points") or []
+                p0 = (float(pts[0][0]), float(pts[0][1])) if pts else (0.0, 0.0)
+                seg_info.append((line, canon, tw, p0))
+            if not seg_info:
+                continue
+
+            # Collect connector pads and surge-TVS pads on this net
+            conn_pads: list[tuple[Point, float, set[str]]] = []
+            tvs_pads: list[tuple[Point, float, set[str]]] = []
+            for fp in board.footprints:
+                desc = f"{fp.value} {fp.lib_id} {fp.description}"
+                role = str(((parts_meta_23.get(fp.ref) or {}).get("role") or {}).get("value") or "").lower()
+                is_conn = fp.prefix in ("J", "P", "CN", "X", "TB") or role == "connector"
+                is_tvs = fp.prefix in ("D", "TVS", "Z", "ZD", "ESD") and bool(_SURGE_TVS_RE.search(desc))
+                if not (is_conn or is_tvs):
+                    continue
+                for pad, (px, py) in fp.pads_world():
+                    if pad.net != net:
+                        continue
+                    lyrs = {"*"} if pad.kind == "thru_hole" else {name_to_canon.get(lr, lr) for lr in (pad.layers or (f"{fp.side}.Cu",))}
+                    rad = _pad_half_extent(pad) + 0.25
+                    if is_conn:
+                        conn_pads.append((Point(px, py), rad, lyrs))
+                    if is_tvs:
+                        tvs_pads.append((Point(px, py), rad, lyrs))
+
+            if not conn_pads or not tvs_pads:
+                continue
+
+            n_seg = len(seg_info)
+            net_vias = [v for v in vias if (v.get("net") or "") == net]
+            adj: list[list[int]] = [[] for _ in range(n_seg + len(net_vias))]
+            for i in range(n_seg):
+                li, ci, _wi, _ = seg_info[i]
+                for j in range(i + 1, n_seg):
+                    lj, cj, _wj, _ = seg_info[j]
+                    if ci == cj and li.distance(lj) <= 0.15:
+                        adj[i].append(j)
+                        adj[j].append(i)
+            for vi, v in enumerate(net_vias):
+                vnode = n_seg + vi
+                vpt = Point(float(v["x"]), float(v["y"]))
+                for i in range(n_seg):
+                    if seg_info[i][0].distance(vpt) <= 0.25:
+                        adj[i].append(vnode)
+                        adj[vnode].append(i)
+
+            def _touches_pad(
+                s_idx: int,
+                pad_list: list[tuple[Point, float, set[str]]],
+                segs: list[tuple[LineString, str, float, tuple[float, float]]] = seg_info,
+            ) -> bool:
+                sline, sc, _sw, _ = segs[s_idx]
+                return any(("*" in plyrs or sc in plyrs) and sline.distance(ppt) <= prad for ppt, prad, plyrs in pad_list)
+
+            src_segs = [i for i in range(n_seg) if _touches_pad(i, conn_pads)]
+            dst_segs = {i for i in range(n_seg) if _touches_pad(i, tvs_pads)}
+
+            # Widest-path (maximin bottleneck) from connector pads to surge TVS pads:
+            # measures the true surge clamping trunk width, ignoring thin downstream ADC/MCU branches!
+            bottleneck_w: float | None = None
+            sample_pt: tuple[float, float] | None = None
+            if src_segs and dst_segs:
+                best_w = [-1.0] * (n_seg + len(net_vias))
+                pq: list[tuple[float, int]] = []
+                for s in src_segs:
+                    w0 = seg_info[s][2]
+                    best_w[s] = w0
+                    heapq.heappush(pq, (-w0, s))
+                while pq:
+                    neg_w, u = heapq.heappop(pq)
+                    w_cur = -neg_w
+                    if w_cur < best_w[u] - 1e-9:
+                        continue
+                    if u in dst_segs:
+                        bottleneck_w = w_cur
+                        sample_pt = seg_info[u][3]
+                        break
+                    for nb in adj[u]:
+                        nw = min(w_cur, seg_info[nb][2]) if nb < n_seg else w_cur
+                        if nw > best_w[nb] + 1e-9:
+                            best_w[nb] = nw
+                            heapq.heappush(pq, (-nw, nb))
+
+            if bottleneck_w is None:
+                continue
+            min_w = bottleneck_w
             tvs_width_rows.append({
                 "net": net,
                 "min_width_mm": round(min_w, 3),
-                "narrow_crit_len_mm": round(narrow_crit_len, 2),
+                "path_scoped": True,
             })
             if min_w < TVS_SURGE_WIDTH_WARN_MM:
                 smd_min = min(
                     (
                         min(float(pad.size[0]), float(pad.size[1]))
                         for fp in board.footprints
+                        if fp.prefix in ("J", "P", "CN", "X", "TB", "D", "TVS", "Z", "ZD", "ESD")
                         for pad in fp.pads
                         if pad.net == net and pad.kind == "smd"
                     ),
                     default=TVS_SURGE_WIDTH_WARN_MM,
                 )
-                sev = (
-                    "critical"
-                    if (min_w < TVS_SURGE_WIDTH_CRIT_MM and (smd_min >= 0.35 or narrow_crit_len >= 3.0))
-                    else "warning"
-                )
+                sev = "critical" if (min_w < TVS_SURGE_WIDTH_CRIT_MM and smd_min >= 0.35) else "warning"
                 lim = TVS_SURGE_WIDTH_CRIT_MM if sev == "critical" else TVS_SURGE_WIDTH_WARN_MM
                 add_finding(
                     "tvs_surge_trace_width",
                     sev,
-                    f"Surge TVS protection net '{net}' routes at {min_w:.2f} mm (< {lim:.2f} mm); "
-                    f"widen the connector-to-TVS path to >= {TVS_SURGE_WIDTH_WARN_MM:.2f} mm to survive "
+                    f"Surge TVS connector-to-clamp path on '{net}' bottlenecks at {min_w:.2f} mm (< {lim:.2f} mm); "
+                    f"widen the connector-to-TVS trunk to >= {TVS_SURGE_WIDTH_WARN_MM:.2f} mm to survive "
                     f"IEC 61000-4-5 surge current without fusing",
                     net=net,
                     location_mm=sample_pt,

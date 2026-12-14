@@ -58,12 +58,32 @@ def components(m: dict, route: dict | None) -> dict[str, float | None]:
     else:
         routability = None
     d = m["critical_loops"]["decap_pin_distance"]
-    loops = (_clip(100.0 * (DECAP_BAD_MM - d["median_mm"]) / (DECAP_BAD_MM - DECAP_GOOD_MM))
-             if d.get("n") else None)
+    decap_s = None
+    if d.get("n"):
+        med_s = _clip(100.0 * (DECAP_BAD_MM - d["median_mm"]) / (DECAP_BAD_MM - DECAP_GOOD_MM))
+        p90_v = d.get("p90_mm", d["median_mm"])
+        p90_s = _clip(100.0 * (DECAP_BAD_MM - p90_v) / (DECAP_BAD_MM - DECAP_GOOD_MM))
+        decap_s = 0.65 * med_s + 0.35 * p90_s
+    xtal = m["critical_loops"].get("crystal_ic_distance") or {}
+    xload = m["critical_loops"].get("crystal_load_distance") or {}
+    xtal_s = None
+    if xtal.get("n"):
+        # Reuse existing calibrated loop scale (DECAP_GOOD_MM..DECAP_BAD_MM) for crystal-to-IC / load caps
+        xc_s = _clip(100.0 * (DECAP_BAD_MM - xtal["max_mm"]) / (DECAP_BAD_MM - DECAP_GOOD_MM))
+        if xload.get("n"):
+            xl_s = _clip(100.0 * (DECAP_BAD_MM - xload["max_mm"]) / (DECAP_BAD_MM - DECAP_GOOD_MM))
+            xtal_s = 0.70 * xc_s + 0.30 * xl_s
+        else:
+            xtal_s = xc_s
+    if decap_s is not None and xtal_s is not None:
+        loops = 0.70 * decap_s + 0.30 * xtal_s
+    else:
+        loops = decap_s if decap_s is not None else xtal_s
     ratsnest = 100.0 / (1.0 + 4.0 * m["crossings"]["per_edge"])
     reg = m["regularity"]
-    regularity = (100.0 * (0.5 * reg["aligned_fraction"] + 0.3 * reg["rotation_on_90_grid"]
-                           + 0.2 * reg["dominant_axis_fraction"]) if reg.get("n") else None)
+    sp_u = float(reg.get("spacing_uniformity", 1.0)) if reg.get("n") else 1.0
+    regularity = (100.0 * (0.40 * reg["aligned_fraction"] + 0.25 * reg["rotation_on_90_grid"]
+                           + 0.15 * reg["dominant_axis_fraction"] + 0.20 * sp_u) if reg.get("n") else None)
     lint_score = (m.get("lint") or {}).get("score")
     return {"routability": routability, "critical_loops": loops, "ratsnest": round(ratsnest, 2),
             "regularity": regularity, "lint": lint_score}
@@ -96,7 +116,8 @@ def _chain_monotonicity_score(board: Board, intent: dict | None) -> float | None
         dx, dy = bx - ax, by - ay
         span = math.hypot(dx, dy)
         if span < 0.5:
-            scores.append(100.0)
+            max_wander = max(math.hypot(by_ref[r].x - ax, by_ref[r].y - ay) for r in refs[1:-1])
+            scores.append(_clip(100.0 - 20.0 * max(0.0, max_wander - 1.0)))
             continue
         ux, uy = dx / span, dy / span
         prev = 0.0
@@ -107,6 +128,10 @@ def _chain_monotonicity_score(board: Board, intent: dict | None) -> float | None
             perp = abs((px - ax) * (-uy) + (py - ay) * ux)
             if proj < prev - 0.25:
                 pen += 35.0
+            if proj > span + 0.25:
+                # Penalize overshooting past the chain endpoint (A -> B(50) -> C(10))
+                overshoot = proj - span
+                pen += min(60.0, 25.0 + 15.0 * (overshoot / span))
             if perp > 0.25 * span:
                 pen += min(30.0, 15.0 * (perp / span))
             prev = max(prev, proj)

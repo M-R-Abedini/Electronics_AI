@@ -80,6 +80,59 @@ def side_demand(parts: Iterable[PartBox]) -> dict[str, float]:
     return out
 
 
+def _pack_shelves(boxes: list[tuple[float, float]], bin_w: float, bin_h: float, gap: float) -> bool:
+    """Greedy 2D shelf packing with 0/90 deg orientation choice inside bin_w x bin_h."""
+    if not boxes:
+        return True
+    if bin_w <= 0.0 or bin_h <= 0.0:
+        return False
+    ordered = sorted(boxes, key=lambda b: (-max(b[0], b[1]), -min(b[0], b[1])))
+    shelves: list[list[float]] = []  # [used_w, shelf_h]
+    used_h = 0.0
+    for bw, bh in ordered:
+        orients = ((bw, bh), (bh, bw)) if abs(bw - bh) > 1e-6 else ((bw, bh),)
+        placed = False
+        best_choice = None
+        for idx, (sw, sh) in enumerate(shelves):
+            for ow, oh in orients:
+                if oh <= sh + 1e-9 and sw + gap + ow <= bin_w + 1e-9:
+                    waste = sh - oh
+                    if best_choice is None or waste < best_choice[0]:
+                        best_choice = (waste, idx, ow)
+        if best_choice is not None:
+            _, idx, ow = best_choice
+            shelves[idx][0] += gap + ow
+            placed = True
+        if not placed:
+            # Open a new shelf using the orientation with smallest height that fits bin_w
+            fit = [(oh, ow) for ow, oh in orients if ow <= bin_w + 1e-9]
+            if not fit:
+                return False
+            oh, ow = min(fit)
+            extra_h = oh if not shelves else gap + oh
+            if used_h + extra_h > bin_h + 1e-9:
+                return False
+            shelves.append([ow, oh])
+            used_h += extra_h
+    return True
+
+
+def _fits_2d_packing(parts: list[PartBox], w: float, h: float, *, edge_band_mm: float, gap: float = 0.25) -> bool:
+    """Verify every side's parts geometrically pack inside the inner outline with 0/90 deg rotations."""
+    inner_w = w - 2.0 * edge_band_mm
+    inner_h = h - 2.0 * edge_band_mm
+    by_side: dict[str, list[tuple[float, float]]] = {"F": [], "B": []}
+    for p in parts:
+        if p.w > 0.0 and p.h > 0.0:
+            by_side["B" if p.side == "B" else "F"].append((p.w, p.h))
+    for boxes in by_side.values():
+        if not boxes:
+            continue
+        if not (_pack_shelves(boxes, inner_w, inner_h, gap) or _pack_shelves(boxes, inner_h, inner_w, gap)):
+            return False
+    return True
+
+
 def recommend(parts: list[PartBox], *, current_size_mm: tuple[float, float] | None = None,
               current_area_mm2: float | None = None, aspect: float | None = None,
               corner_holes: int = 0, hole_keepout_mm: float = 7.0,
@@ -108,10 +161,22 @@ def recommend(parts: list[PartBox], *, current_size_mm: tuple[float, float] | No
     small = max(small, short_side + 2 * edge_band_mm)
     w, h = (big, small) if w >= h else (small, big)
     w, h = _round_up(w), _round_up(h)
+    # Guarantee 2D geometric packability (catches small-N large-box cases where area alone underestimates).
+    packing_adjusted = False
+    for _ in range(200):
+        if _fits_2d_packing(parts, w, h, edge_band_mm=edge_band_mm):
+            break
+        packing_adjusted = True
+        if w / max(h, 1e-6) <= aspect:
+            w = _round_up(w + ROUND_MM)
+        else:
+            h = _round_up(h + ROUND_MM)
     out = {
         "available": True,
         "version": SIZING_VERSION,
         "routing_factor": ROUTING_FACTOR,
+        "packing_verified": _fits_2d_packing(parts, w, h, edge_band_mm=edge_band_mm),
+        "packing_adjusted": packing_adjusted,
         "demand_mm2": {k: round(v, 1) for k, v in demand.items()},
         "recommended_size_mm": [w, h],
         "recommended_area_mm2": round(w * h, 1),

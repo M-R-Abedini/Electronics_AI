@@ -745,6 +745,7 @@ fn pathfinder_estimate<'py>(
     dict.set_item("congestion_energy", res.congestion_energy)?;
     dict.set_item("total_wirelength_cells", res.total_wirelength_cells)?;
     dict.set_item("routed_connections", res.routed_connections)?;
+    dict.set_item("unrouted_connections", res.unrouted_connections)?;
     dict.set_item("iterations_run", res.iterations_run)?;
     dict.set_item("cell_overflow", res.cell_overflow)?;
     dict.set_item("congestion_score", res.congestion_score)?;
