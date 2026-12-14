@@ -333,6 +333,14 @@ class PlacerService:
                       "compact_outline": {"type": "boolean", "description": "Not supported: true is refused (the outline is never written back)."},
                       "auto_size_outline": {"type": "boolean", "description": "Opt-in (default false): shrink an oversized rectangular board to the recommended size (see inspect board_sizing). Edge.Cuts is rewritten, edge connectors and holes move with their edge, zones and keepouts are clipped. Refused when parts are locked, locked copper exists, the intent declares enclosure limits, or the board is not oversized."},
                       "center_on_sheet": {"type": "boolean"},
+                      "floorplan_rooms": {"type": "string", "enum": ["auto", "on", "off"],
+                                          "description": "auto: include hierarchical room-partitioned floorplan candidates "
+                                                         "(and rooms_reserve) alongside standard blocks; on: force rooms "
+                                                         "selection when rooms exist; off: disable room partitioning."},
+                      "trial_route_select": {"type": "string", "enum": ["auto", "off"],
+                                             "description": "auto: rank the top-K diverse floorplan variants by running a fast "
+                                                            "deterministic 2-pass trial route and prioritizing closed diff pairs, "
+                                                            "power domains, and zero critical lint over pre-route heuristics (slower)."},
                       "interface_fit": {"type": "string", "enum": ["auto", "off"],
                                         "description": "auto: when a differential pair cannot leave its pins and stays "
                                                        "open, try turning/moving one end so its pins face the other, "

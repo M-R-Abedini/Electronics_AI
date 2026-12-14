@@ -1256,29 +1256,34 @@ def select_trial_pool(candidates: list[dict], *, k: int, winner_name: str | None
 
 
 def trial_is_clean_early_exit(trial: dict) -> bool:
-    """Deterministic early exit when Trial 1 is already 100% routed, DRC-clean, and high-lint."""
+    """Deterministic early exit when Trial 1 is already 100% routed, DRC-clean, interface-closed, and high-lint."""
     return (
         not trial.get("error")
         and not trial.get("sanitize_via_wipeout")
         and int(trial.get("isolation_breaches") or 0) == 0
         and int(trial.get("drc_router_caused") or 0) == 0
         and int(trial.get("drc_new_non_routing") or 0) == 0
+        and int(trial.get("pairs_open") or 0) == 0
+        and int(trial.get("domains_open_total") or 0) == 0
+        and int(trial.get("lint_critical") or 0) == 0
         and int(trial.get("unrouted") or 0) == 0
         and float(trial.get("lint_raw_score") or 0.0) >= 75.0
     )
 
 
 def trial_rank_key(trial: dict, heuristic_rank: tuple) -> tuple:
-    """Compare trial-routed candidates: clean/zero-DRC -> coverage -> lint -> open domains -> heuristic."""
+    """Compare trial-routed candidates: clean/zero-DRC -> closed diff-pairs & power domains -> zero critical lint -> coverage -> lint -> heuristic."""
     return (
         bool(trial.get("error")),
         bool(trial.get("sanitize_via_wipeout")),
         int(trial.get("isolation_breaches") or 0),
         int(trial.get("drc_router_caused") or 0),
         int(trial.get("drc_new_non_routing") or 0),
+        int(trial.get("pairs_open") or 0),
+        int(trial.get("domains_open_total") or 0),
+        int(trial.get("lint_critical") or 0),
         -round(float(trial.get("coverage") or 0.0), 4),
         -round(float(trial.get("lint_raw_score") or 0.0), 2),
-        int(trial.get("domains_open_total") or 0),
         heuristic_rank,
     )
 
@@ -1343,6 +1348,8 @@ def select_best_by_trial_route(
             "drc_new_non_routing": trial.get("drc_new_non_routing"),
             "sanitize_via_wipeout": trial.get("sanitize_via_wipeout"),
             "lint_raw_score": trial.get("lint_raw_score"),
+            "lint_critical": trial.get("lint_critical"),
+            "pairs_open": trial.get("pairs_open"),
             "domains_open_total": trial.get("domains_open_total"),
             "s6a_mode": trial.get("s6a_mode"),
             "router_passes": trial.get("router_passes"),
@@ -1696,22 +1703,29 @@ def _floorplan_metrics(board, intent: dict) -> dict:
     }
 
 
-def _floorplan_rank(info: dict, metrics: dict, audit: dict, *, baseline_metrics: dict | None = None) -> tuple:
-    tail = metrics["decap_p90_mm"]
+def _electrical_excess_mm(metrics: dict) -> float:
+    """Total electrical-integrity excess (mm) beyond declared decap/crystal thresholds."""
     med = metrics.get("decap_median_mm")
     all_p90 = metrics.get("all_decap_p90_mm")
     xtal_max = metrics.get("crystal_ic_max_mm")
     xtal_ld_max = metrics.get("crystal_load_max_mm")
-    sens_hpwl = metrics.get("sensitive_hpwl_mm")
-    # Electrical integrity gate anchored to existing DECAP_BAD_MM (6.0 mm):
-    # prevents a candidate with blown-out decap p90 or crystal loop from winning on cosmetic/geometric gains.
     decap_med_excess = max(0.0, (med or 0.0) - 3.5)
     decap_p90_excess = max(0.0, (all_p90 or 0.0) - DECAP_BAD_MM)
     xtal_excess = (
         max(0.0, (xtal_max or 0.0) - DECAP_BAD_MM)
         + max(0.0, (xtal_ld_max or 0.0) - DECAP_BAD_MM)
     )
-    electrical_bucket = round(decap_med_excess + 0.75 * decap_p90_excess + xtal_excess, 1)
+    return decap_med_excess + 0.75 * decap_p90_excess + xtal_excess
+
+
+def _floorplan_rank(info: dict, metrics: dict, audit: dict, *, baseline_metrics: dict | None = None) -> tuple:
+    tail = metrics["decap_p90_mm"]
+    all_p90 = metrics.get("all_decap_p90_mm")
+    xtal_max = metrics.get("crystal_ic_max_mm")
+    sens_hpwl = metrics.get("sensitive_hpwl_mm")
+    # Electrical integrity gate anchored to existing DECAP_BAD_MM (6.0 mm):
+    # prevents a candidate with blown-out decap p90 or crystal loop from winning on cosmetic/geometric gains.
+    electrical_bucket = round(_electrical_excess_mm(metrics), 1)
     esd_pen = 1 if (metrics.get("esd_max_mm") or 0.0) > 10.0 else 0
     pro = float(metrics.get("placement_pro_score") or 0.0)
     # Precision, escape, electrical-relative, and Rust PathFinder global routability adjustment.
@@ -1821,11 +1835,21 @@ def _compare_floorplans(
     trial_rc = float(trial.get("pf_rcost") or 0.0)
     base_hp = float(base.get("hpwl_mm") or 0.0)
     trial_hp = float(trial.get("hpwl_mm") or 0.0)
-    rc_bloated = base_rc > 10.0 and trial_rc > base_rc * 1.08 and not (base_ov >= 0.4 and trial_ov <= 0.55 * base_ov)
+    base_eb = _electrical_excess_mm(base)
+    trial_eb = _electrical_excess_mm(trial)
+    electrical_cure = (
+        (base_eb - trial_eb) >= 1.5
+        and (base_rc <= 10.0 or trial_rc <= base_rc * 1.25)
+    )
+    rc_bloated = (
+        base_rc > 10.0
+        and trial_rc > base_rc * (1.25 if electrical_cure else 1.08)
+        and not (base_ov >= 0.4 and trial_ov <= 0.55 * base_ov)
+    )
     big_electrical_win = (
-        (xtal_win or sens_win)
+        (electrical_cure or xtal_win or sens_win)
         and not rc_bloated
-        and (trial.get("all_decap_p90_mm") or 0.0) <= max((base.get("all_decap_p90_mm") or 0.0) + 0.5, DECAP_BAD_MM)
+        and (trial.get("all_decap_p90_mm") or 0.0) <= max((base.get("all_decap_p90_mm") or 0.0) + 0.75, DECAP_BAD_MM)
     )
     pf_ov_cut = base_ov >= 0.4 and trial_ov <= 0.55 * base_ov
     pf_rc_win = base_rc > 10.0 and trial_rc > 0.0 and trial_rc <= 0.94 * base_rc
@@ -1852,11 +1876,20 @@ def _compare_floorplans(
         and (trial.get("decap_median_mm") or 0.0) <= max((base.get("decap_median_mm") or 0.0) + 0.35, 2.5)
         and (trial.get("all_decap_p90_mm") or 0.0) <= max((base.get("all_decap_p90_mm") or 0.0) + 1.2, 3.6)
     )
-    p90_tol = 1.6 if routability_win else (1.2 if (pro_win or big_escape_win) else (0.15 if big_xing_win else 0.0))
+    p90_tol = (
+        1.6 if routability_win
+        else (1.2 if (pro_win or big_escape_win)
+              else (0.75 if (electrical_cure and (trial.get("all_decap_p90_mm") or 0.0) <= DECAP_BAD_MM)
+                    else (0.15 if big_xing_win else 0.0)))
+    )
     xing_tol = (
-        max(6, int((base.get("crossings") or 0) * 0.25))
-        if (routability_win or ((big_decap_win or big_electrical_win) and base.get("crossings")))
-        else (max(2, int((base.get("crossings") or 0) * 0.15)) if big_escape_win else (2 if pro_win else 0))
+        max(10, int((base.get("crossings") or 0) * 0.35))
+        if (electrical_cure and base.get("crossings"))
+        else (
+            max(6, int((base.get("crossings") or 0) * 0.25))
+            if (routability_win or ((big_decap_win or big_electrical_win) and base.get("crossings")))
+            else (max(2, int((base.get("crossings") or 0) * 0.15)) if big_escape_win else (2 if pro_win else 0))
+        )
     )
     regressions = []
     for key in ("crossings", "decap_p90_mm", "all_decap_p90_mm"):

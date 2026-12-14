@@ -54,6 +54,7 @@ pub struct PathFinderResult {
     pub congestion_energy: f64,
     pub total_wirelength_cells: f64,
     pub routed_connections: usize,
+    pub unrouted_connections: usize,
     pub iterations_run: usize,
     pub cell_overflow: Vec<f64>,
     pub congestion_score: f64,
@@ -173,6 +174,7 @@ pub fn estimate(
             congestion_energy: 0.0,
             total_wirelength_cells: 0.0,
             routed_connections: 0,
+            unrouted_connections: 0,
             iterations_run: 0,
             cell_overflow: vec![0.0; n_nodes],
             congestion_score: 100.0,
@@ -194,6 +196,8 @@ pub fn estimate(
     let mut cur_astar_epoch = 0u32;
     let mut heap = BinaryHeap::new();
 
+    let mut best_unrouted = usize::MAX;
+    let mut best_routed = 0usize;
     let mut best_total_ov = f64::INFINITY;
     let mut best_max_ov = f64::INFINITY;
     let mut best_ov_edges = usize::MAX;
@@ -219,6 +223,8 @@ pub fn estimate(
 
     for iter in 0..max_iters {
         iters_run = iter + 1;
+        let mut iter_routed = 0usize;
+        let mut iter_unrouted = 0usize;
 
         for &ni in &net_order {
             // Rip up this net's previous edges from global demand.
@@ -235,6 +241,7 @@ pub fn estimate(
             // Route each 2-pin MST trunk of this net.
             for &(src, dst) in &net_trunks[ni] {
                 if src == dst {
+                    iter_routed += 1;
                     continue;
                 }
                 let start_node = src.1 * nx + src.0;
@@ -281,16 +288,19 @@ pub fn estimate(
 
                     for (nb_opt, e_idx, ndir) in neighbors {
                         let Some((nx_c, ny_c)) = nb_opt else { continue };
+                        let c = cap[e_idx];
+                        // Zero or negative edge capacity represents a physically impassable
+                        // keepout or outside-outline barrier; never route across it.
+                        if c <= 1e-9 {
+                            continue;
+                        }
                         let nb = ny_c * nx + nx_c;
                         // Same-net edge sharing: reusing an edge already owned by this net is almost free.
                         let step_cost = if net_seen_epoch[e_idx] == cur_net_epoch {
                             0.05
                         } else {
-                            let c = cap[e_idx];
                             let d_after = demand[e_idx] + 1.0;
-                            let present = if c <= 1e-6 {
-                                1.0 + p_fac * (d_after + 4.0)
-                            } else if d_after > c {
+                            let present = if d_after > c {
                                 1.0 + p_fac * (d_after - c) / c.max(0.25)
                             } else {
                                 1.0 + 0.15 * (d_after / c)
@@ -317,6 +327,7 @@ pub fn estimate(
                 }
 
                 if found {
+                    iter_routed += 1;
                     let mut cur = goal_node;
                     while cur != start_node {
                         let e = came_edge[cur];
@@ -330,6 +341,8 @@ pub fn estimate(
                         }
                         cur = came_node[cur];
                     }
+                } else {
+                    iter_unrouted += 1;
                 }
             }
         }
@@ -341,6 +354,9 @@ pub fn estimate(
         let mut peak_util = 0.0f64;
         let mut energy = 0.0f64;
         for e in 0..n_edges {
+            if cap[e] <= 1e-9 {
+                continue;
+            }
             let d = demand[e];
             if d > 1e-9 {
                 let c = cap[e].max(0.1);
@@ -362,12 +378,16 @@ pub fn estimate(
         }
         let wl: f64 = net_edges.iter().map(|v| v.len() as f64).sum();
 
-        let improved = total_ov + 1e-9 < best_total_ov
-            || ((total_ov - best_total_ov).abs() <= 1e-9
-                && (max_ov + 1e-9 < best_max_ov
-                    || ((max_ov - best_max_ov).abs() <= 1e-9 && wl < best_wl)));
+        let improved = iter_unrouted < best_unrouted
+            || (iter_unrouted == best_unrouted
+                && (total_ov + 1e-9 < best_total_ov
+                    || ((total_ov - best_total_ov).abs() <= 1e-9
+                        && (max_ov + 1e-9 < best_max_ov
+                            || ((max_ov - best_max_ov).abs() <= 1e-9 && wl < best_wl)))));
 
         if improved {
+            best_unrouted = iter_unrouted;
+            best_routed = iter_routed;
             best_total_ov = total_ov;
             best_max_ov = max_ov;
             best_ov_edges = ov_edges;
@@ -377,7 +397,11 @@ pub fn estimate(
             best_cell_ov.fill(0.0);
             for y in 0..ny {
                 for x in 0..nx.saturating_sub(1) {
-                    let ov = (demand[h_idx(nx, x, y)] - cap[h_idx(nx, x, y)]).max(0.0);
+                    let e = h_idx(nx, x, y);
+                    if cap[e] <= 1e-9 {
+                        continue;
+                    }
+                    let ov = (demand[e] - cap[e]).max(0.0);
                     if ov > 1e-9 {
                         best_cell_ov[y * nx + x] += 0.5 * ov;
                         best_cell_ov[y * nx + x + 1] += 0.5 * ov;
@@ -386,7 +410,11 @@ pub fn estimate(
             }
             for y in 0..ny.saturating_sub(1) {
                 for x in 0..nx {
-                    let ov = (demand[v_idx(nx, nh, x, y)] - cap[v_idx(nx, nh, x, y)]).max(0.0);
+                    let e = v_idx(nx, nh, x, y);
+                    if cap[e] <= 1e-9 {
+                        continue;
+                    }
+                    let ov = (demand[e] - cap[e]).max(0.0);
                     if ov > 1e-9 {
                         best_cell_ov[y * nx + x] += 0.5 * ov;
                         best_cell_ov[(y + 1) * nx + x] += 0.5 * ov;
@@ -395,14 +423,15 @@ pub fn estimate(
             }
         }
 
-        if total_ov <= 1e-9 {
+        if iter_unrouted == 0 && total_ov <= 1e-9 {
             break;
         }
         p_fac *= present_mult;
     }
 
     let denom = (total_conns as f64 * 0.25).max(1.0);
-    let score = (100.0 * (-best_total_ov / denom).exp()).clamp(0.0, 100.0);
+    let eff_ov = best_total_ov + (best_unrouted as f64) * 5.0;
+    let score = (100.0 * (-eff_ov / denom).exp()).clamp(0.0, 100.0);
     Ok(PathFinderResult {
         total_overflow: best_total_ov,
         max_overflow: best_max_ov,
@@ -410,7 +439,8 @@ pub fn estimate(
         peak_utilization: best_peak_util,
         congestion_energy: best_energy,
         total_wirelength_cells: best_wl,
-        routed_connections: total_conns,
+        routed_connections: best_routed,
+        unrouted_connections: best_unrouted,
         iterations_run: iters_run,
         cell_overflow: best_cell_ov,
         congestion_score: (score * 100.0).round() / 100.0,
@@ -480,5 +510,37 @@ mod tests {
         assert!(a.cell_overflow[2 * nx + 2] > 0.0);
         assert_eq!(a.total_overflow.to_bits(), b.total_overflow.to_bits());
         assert_eq!(a.cell_overflow, b.cell_overflow);
+    }
+
+    #[test]
+    fn zero_capacity_blocks_connection_and_reports_unrouted() {
+        let nx = 4;
+        let ny = 4;
+        let cap_h = vec![0.0; (nx - 1) * ny];
+        let cap_v = vec![0.0; nx * (ny - 1)];
+        let nets = vec![vec![(0, 0), (3, 3)]];
+        let res = estimate(nx, ny, &cap_h, &cap_v, &nets, 4, 0.5, 1.0, 1.5).unwrap();
+        assert_eq!(res.routed_connections, 0);
+        assert_eq!(res.unrouted_connections, 1);
+        assert!(res.congestion_score < 100.0);
+    }
+
+    #[test]
+    fn keepout_wall_forces_detour_around_impassable_barrier() {
+        let nx = 5;
+        let ny = 5;
+        let mut cap_h = vec![4.0; (nx - 1) * ny];
+        let cap_v = vec![4.0; nx * (ny - 1)];
+        // Block x=2..3 on y=1..4, leaving ONLY y=0 open
+        for y in 1..ny {
+            cap_h[h_idx(nx, 2, y)] = 0.0;
+        }
+        let nets = vec![vec![(0, 3), (4, 3)]];
+        let res = estimate(nx, ny, &cap_h, &cap_v, &nets, 4, 0.5, 1.0, 1.5).unwrap();
+        assert_eq!(res.routed_connections, 1);
+        assert_eq!(res.unrouted_connections, 0);
+        assert_eq!(res.total_overflow, 0.0);
+        // Must detour up to y=0 and back down: 4 horizontal + 6 vertical = 10 cells (vs 4 direct)
+        assert!(res.total_wirelength_cells >= 10.0);
     }
 }

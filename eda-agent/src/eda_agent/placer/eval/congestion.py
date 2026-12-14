@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 
-from shapely.geometry import Point, Polygon
+from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 from shapely.prepared import prep
 
@@ -44,26 +44,58 @@ def _layer_zone_areas(board: Board, cl) -> dict[str, float]:
     return {net: float(unary_union(polys).area) for net, polys in by_net.items()}
 
 
-def _effective_signal_layers(board: Board) -> float:
-    """Routing-invariant signal layer count derived from stackup + zone pours (not existing tracks)."""
+def _signal_layer_weights(board: Board) -> dict[str, float]:
+    """Per-copper-layer signal routing capacity weight (outer/signal=1.0, split-plane=0.25, full-plane=0.0)."""
     n_layers = len(board.copper_layers)
+    if n_layers == 0:
+        return {"F.Cu": 1.0}
     if n_layers <= 2:
-        return float(max(1, n_layers))
+        return {cl.canonical: 1.0 for cl in board.copper_layers}
     area = board.board_area_mm2 or 0.0
     last = n_layers - 1
-    total = 0.0
+    weights: dict[str, float] = {}
     for cl in board.copper_layers:
         if cl.index == 0 or cl.index == last:
-            total += 1.0
+            weights[cl.canonical] = 1.0
             continue
         fills = _layer_zone_areas(board, cl)
         counted = {n: a for n, a in fills.items() if n and area and a / area >= ROLE_MIN_NET_FRACTION}
         frac = sum(counted.values()) / area if area else 0.0
         if frac < ROLE_POUR_FRACTION:
-            total += 1.0
+            weights[cl.canonical] = 1.0
         elif len(counted) >= 2:
-            total += SPLIT_PLANE_WEIGHT
-    return max(1.0, total)
+            weights[cl.canonical] = SPLIT_PLANE_WEIGHT
+        else:
+            weights[cl.canonical] = 0.0
+    return weights
+
+
+def _effective_signal_layers(board: Board) -> float:
+    """Routing-invariant signal layer count derived from stackup + zone pours (not existing tracks)."""
+    return max(1.0, sum(_signal_layer_weights(board).values()))
+
+
+def _rule_area_blocked_layers(board: Board, area_layers: list[str] | tuple[str, ...]) -> set[str]:
+    """Resolve KiCad rule-area layer specs (exact, canonical, '*.Cu', 'F&B.Cu') to canonical layer names."""
+    raw = set(area_layers or ())
+    if not raw:
+        return set()
+    by_name = {cl.name: cl.canonical for cl in board.copper_layers}
+    all_canon = {cl.canonical for cl in board.copper_layers}
+    if "*.Cu" in raw:
+        return set(all_canon)
+    out: set[str] = set()
+    for lyr in raw:
+        if lyr == "F&B.Cu":
+            if "F.Cu" in all_canon:
+                out.add("F.Cu")
+            if "B.Cu" in all_canon:
+                out.add("B.Cu")
+        elif lyr in by_name:
+            out.add(by_name[lyr])
+        elif lyr in all_canon:
+            out.add(lyr)
+    return out
 
 
 def _plane_nets(board: Board) -> set[str]:
@@ -123,7 +155,8 @@ def estimate(board: Board, *, iterations: int = 8, capacity_scale: float = 1.0) 
         return {"available": False}
 
     x0, y0, cell, nx, ny = spec
-    sig_layers = _effective_signal_layers(board)
+    layer_weights = _signal_layer_weights(board)
+    sig_layers = max(1.0, sum(layer_weights.values()))
     scale = max(0.25, min(1.0, float(capacity_scale)))
     base_cap = max(1.0, sig_layers * (cell / pitch) * CAPACITY_EFFICIENCY * scale)
 
@@ -139,31 +172,116 @@ def estimate(board: Board, *, iterations: int = 8, capacity_scale: float = 1.0) 
                     inside[gy * nx + gx] = False
 
     # Pad blockage reduces local edge capacity proportionally to pad footprint / track pitch.
+    # Also ensure cells holding real pads remain marked inside so boundary-pad discretization
+    # never orphans edge-connector pins.
     cell_block = [0.0] * (nx * ny)
     for fp in board.footprints:
         for pad, (px, py) in fp.pads_world():
             gx = min(nx - 1, max(0, int((px - x0) // cell)))
             gy = min(ny - 1, max(0, int((py - y0) // cell)))
+            inside[gy * nx + gx] = True
             layer_factor = sig_layers if pad.kind in ("thru_hole", "np_thru_hole") else 1.0
             span = max(pad.size[0], pad.size[1]) / pitch
             cell_block[gy * nx + gx] += 0.25 * layer_factor * min(span, cell / pitch)
+
+    # Rasterize locked copper tracks into local channel blockage so pre-routed/locked buses
+    # consume real routing capacity.
+    name_to_canon = {cl.name: cl.canonical for cl in board.copper_layers}
+    for trk in (board.routing or {}).get("tracks") or ():
+        if not trk.get("locked"):
+            continue
+        canon = name_to_canon.get(trk.get("layer", ""), trk.get("layer", ""))
+        if layer_weights.get(canon, 0.0) <= 0.0:
+            continue
+        pts = trk.get("points") or ()
+        if len(pts) < 2:
+            continue
+        tr_w = float(trk.get("width") or pitch)
+        tr_cost = max(0.5, (tr_w + board.rules.get("min_clearance", 0.15)) / pitch) * 0.5
+        for k in range(len(pts) - 1):
+            ax, ay = float(pts[k][0]), float(pts[k][1])
+            bx, by = float(pts[k + 1][0]), float(pts[k + 1][1])
+            steps = max(1, math.ceil(math.hypot(bx - ax, by - ay) / (0.5 * cell)))
+            seen_cells: set[int] = set()
+            for s in range(steps + 1):
+                t = s / steps
+                gx = min(nx - 1, max(0, int((ax + t * (bx - ax) - x0) // cell)))
+                gy = min(ny - 1, max(0, int((ay + t * (by - ay) - y0) // cell)))
+                cidx = gy * nx + gx
+                if cidx not in seen_cells:
+                    seen_cells.add(cidx)
+                    cell_block[cidx] += tr_cost
+
+    # Pre-build track-keepout and via-keepout polygons per rule area so physically impassable
+    # keepouts zero out blocked signal layers (setting cap=0.0 when all signal layers are blocked).
+    track_keepouts: list[tuple[set[str], object, tuple[float, float, float, float]]] = []
+    via_keepouts: list[tuple[object, tuple[float, float, float, float]]] = []
+    for area in board.rule_areas:
+        ko = area.get("keepout") or {}
+        if not (ko.get("tracks") or ko.get("vias")):
+            continue
+        blocked_lyrs = _rule_area_blocked_layers(board, area.get("layers") or ())
+        if not blocked_lyrs:
+            continue
+        for poly in legality.rule_area_polygons(area):
+            if poly.is_empty:
+                continue
+            p_prep = prep(poly)
+            p_bounds = poly.bounds
+            if ko.get("tracks"):
+                track_keepouts.append((blocked_lyrs, p_prep, p_bounds))
+            elif ko.get("vias"):
+                via_keepouts.append((p_prep, p_bounds))
+
+    def _edge_cap(ax: float, ay: float, bx: float, by: float, blk: float) -> float:
+        avail_layers = sig_layers
+        via_scale = 1.0
+        if track_keepouts or via_keepouts:
+            ex0, ex1 = (ax, bx) if ax <= bx else (bx, ax)
+            ey0, ey1 = (ay, by) if ay <= by else (by, ay)
+            seg = LineString([(ax, ay), (bx, by)])
+            blocked_here: set[str] = set()
+            for b_lyrs, p_prep, (px0, py0, px1, py1) in track_keepouts:
+                if ex1 < px0 or ex0 > px1 or ey1 < py0 or ey0 > py1:
+                    continue
+                if p_prep.intersects(seg):
+                    blocked_here.update(b_lyrs)
+            if blocked_here:
+                blocked_w = sum(layer_weights.get(lyr, 0.0) for lyr in blocked_here)
+                avail_layers = max(0.0, sig_layers - blocked_w)
+                if avail_layers <= 1e-6:
+                    return 0.0
+            for p_prep, (px0, py0, px1, py1) in via_keepouts:
+                if ex1 < px0 or ex0 > px1 or ey1 < py0 or ey0 > py1:
+                    continue
+                if p_prep.intersects(seg):
+                    via_scale = 0.8
+                    break
+        eff_base = base_cap * (avail_layers / sig_layers) * via_scale
+        return max(0.5 if blk > 0 else 1.0, eff_base - blk) if avail_layers >= 0.99 else max(0.25, eff_base - blk * (avail_layers / sig_layers))
 
     nh = max(0, nx - 1) * ny
     nv = nx * max(0, ny - 1)
     cap_h = [0.0] * nh
     cap_v = [0.0] * nv
     for gy in range(ny):
+        cy = y0 + (gy + 0.5) * cell
         for gx in range(nx - 1):
             a, b = gy * nx + gx, gy * nx + gx + 1
             if inside[a] and inside[b]:
                 blk = 0.5 * (cell_block[a] + cell_block[b])
-                cap_h[gy * (nx - 1) + gx] = max(0.5 if blk > 0 else 1.0, base_cap - blk)
+                cap_h[gy * (nx - 1) + gx] = _edge_cap(
+                    x0 + (gx + 0.5) * cell, cy, x0 + (gx + 1.5) * cell, cy, blk,
+                )
     for gy in range(ny - 1):
+        cy0 = y0 + (gy + 0.5) * cell
+        cy1 = y0 + (gy + 1.5) * cell
         for gx in range(nx):
             a, b = gy * nx + gx, (gy + 1) * nx + gx
             if inside[a] and inside[b]:
+                cx = x0 + (gx + 0.5) * cell
                 blk = 0.5 * (cell_block[a] + cell_block[b])
-                cap_v[gy * nx + gx] = max(0.5 if blk > 0 else 1.0, base_cap - blk)
+                cap_v[gy * nx + gx] = _edge_cap(cx, cy0, cx, cy1, blk)
 
     planes = _plane_nets(board)
     nc_by_name = {nc.name: nc for nc in board.netclasses}
@@ -199,9 +317,10 @@ def estimate(board: Board, *, iterations: int = 8, capacity_scale: float = 1.0) 
     hotspots.sort(key=lambda h: (-h["overflow"], h["gy"], h["gx"]))
 
     total_ov = float(raw["total_overflow"])
+    unrouted_conns = int(raw.get("unrouted_connections", 0))
     energy = float(raw["congestion_energy"])
     wl_mm = float(raw["total_wirelength_cells"]) * cell
-    routability_cost = round(total_ov * 10.0 + energy + 0.05 * wl_mm, 3)
+    routability_cost = round(total_ov * 10.0 + unrouted_conns * 25.0 + energy + 0.05 * wl_mm, 3)
 
     return {
         "available": True,
@@ -217,6 +336,7 @@ def estimate(board: Board, *, iterations: int = 8, capacity_scale: float = 1.0) 
         "congestion_energy": round(energy, 3),
         "total_wirelength_mm": round(wl_mm, 2),
         "routed_connections": int(raw["routed_connections"]),
+        "unrouted_connections": unrouted_conns,
         "iterations_run": int(raw["iterations_run"]),
         "congestion_score": float(raw["congestion_score"]),
         "routability_cost": routability_cost,
