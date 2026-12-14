@@ -656,20 +656,16 @@ def assign_identical_decaps(board: Board, intent: dict | None) -> dict[str, str]
         # If more decaps than pins, tile pins cyclically so every decap gets a pin.
         cols = [ic_pads_sorted[k % n_pin] for k in range(max(n_dec, n_pin))]
         cost = np.zeros((n_dec, len(cols)), dtype=float)
-        use_sch = all(by_ref[r].schematic_position is not None for r in decap_sorted) and ic.schematic_position is not None
+        # Match identical decaps to distinct IC supply pins by actual PCB pad-to-pad Euclidean
+        # distance (schematic symbol pin angles do not correspond to physical QFP/QFN pad sides).
         for r_i, dref in enumerate(decap_sorted):
             dfp = by_ref[dref]
-            for c_i, (pad, pxy) in enumerate(cols):
-                if use_sch:
-                    # Schematic proximity tie-broken by natural pin order
-                    sx, sy = dfp.schematic_position
-                    ix, iy = ic.schematic_position
-                    ang_d = math.atan2(sy - iy, sx - ix)
-                    ang_p = math.atan2(pxy[1] - cy, pxy[0] - cx)
-                    da = abs(math.atan2(math.sin(ang_d - ang_p), math.cos(ang_d - ang_p)))
-                    cost[r_i, c_i] = da + 1e-4 * c_i
-                else:
-                    cost[r_i, c_i] = math.hypot(dfp.x - pxy[0], dfp.y - pxy[1]) + 1e-4 * c_i
+            dpads = [pt for pad, pt in dfp.pads_world() if pad.net == net]
+            if not dpads:
+                dpads = [(dfp.x, dfp.y)]
+            for c_i, (_pad, pxy) in enumerate(cols):
+                d_mm = min(math.hypot(dx - pxy[0], dy - pxy[1]) for dx, dy in dpads)
+                cost[r_i, c_i] = d_mm + 1e-4 * c_i
         row_ind, col_ind = linear_sum_assignment(cost)
         for r_i, c_i in zip(row_ind, col_ind, strict=True):
             assigned[decap_sorted[r_i]] = str(cols[c_i][0].number)
