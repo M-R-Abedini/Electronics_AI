@@ -16,7 +16,7 @@ from ..eval import legality, metrics
 from ..geometry import box_union, rotated_box, transform
 from ..intent import model
 from ..ir import Board, Box, Footprint
-from . import domains
+from . import domains, problem
 
 
 def _tail(distances: dict[str, float]) -> float:
@@ -642,6 +642,7 @@ def refine(board: Board, intent: dict, fixed: set[str], *, max_trials: int = 240
     if not distances and not cand_dists:
         return board, report
     result = board.copy()
+    decap_pin_assign = problem.assign_identical_decaps(result, intent)
     dom_regions = domains.ref_regions(result, fixed)
     clr_guard = domains.make_clearance_guard(result)
     room_guard = _make_room_guard(result, room_plan)
@@ -695,6 +696,8 @@ def refine(board: Board, intent: dict, fixed: set[str], *, max_trials: int = 240
             target_refs = [target["ref"]]
             req_net = target.get("net")
             numbers = set(target.get("pins", []))
+            if ref in decap_pin_assign:
+                numbers = {decap_pin_assign[ref]}
         original = fp.x, fp.y, fp.rotation
         ocx, ocy = _body_center_world(fp)
         query_one, commit_one = tracker.prepare((fp,))
@@ -725,6 +728,7 @@ def refine(board: Board, intent: dict, fixed: set[str], *, max_trials: int = 240
                     continue
                 distances, cand_dists = trial, trial_cand
                 all_dists = {**trial, **{r: info[0] for r, info in trial_cand.items()}}
+                decap_pin_assign = problem.assign_identical_decaps(result, intent)
                 commit_one(next_cross, nmap)
                 report["after"], report["after_all"] = stats, stats_all
                 moved.append(ref)

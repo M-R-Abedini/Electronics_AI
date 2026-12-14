@@ -154,9 +154,11 @@ def critical_loops_intent(board: Board, intent: dict, *, resolved_by_ref: dict[s
                           witnesses: dict | None = None) -> dict:
     """Distances that the roles in ``intent`` make critical, measured pad to pad on the same net."""
     from ..intent import model
+    from ..place.problem import assign_identical_decaps
 
     fps = {fp.ref: fp for fp in board.footprints}
     parts = intent.get("parts", {})
+    decap_pin_assign = assign_identical_decaps(board, intent)
     pads_cache: dict[str, list[tuple]] = {}
 
     def fp_pads(ref: str) -> list[tuple]:
@@ -192,6 +194,8 @@ def critical_loops_intent(board: Board, intent: dict, *, resolved_by_ref: dict[s
         if not targets:
             continue
         numbers = set(tv.get("pins", ())) if tv.get("ref") else set()
+        if role == "decap" and tv.get("ref") and ref in decap_pin_assign:
+            numbers = {decap_pin_assign[ref]}
         match = nearest(ref, targets, tv.get("net"), numbers)
         if match is None:
             continue
@@ -272,9 +276,54 @@ def regularity(board: Board) -> dict:
                 aligned += 1
                 break
     axis = Counter(round(fp.rotation) % 180 for fp in passives)
+    # Measure spacing uniformity along shared aligned rows/columns of >= 3 same-package passives
+    uniform_scores: list[float] = []
+    for members in groups.values():
+        if len(members) < 3:
+            continue
+        for axis_idx in (0, 1):
+            buckets: list[list[Footprint]] = []
+            for fp in sorted(members, key=lambda f: f.x if axis_idx == 0 else f.y):
+                coord = fp.x if axis_idx == 0 else fp.y
+                placed_b = False
+                for b in buckets:
+                    ref_c = b[0].x if axis_idx == 0 else b[0].y
+                    if abs(coord - ref_c) <= ALIGN_TOL_MM:
+                        b.append(fp)
+                        placed_b = True
+                        break
+                if not placed_b:
+                    buckets.append([fp])
+            for b in buckets:
+                if len(b) < 3:
+                    continue
+                pos = sorted(f.y if axis_idx == 0 else f.x for f in b)
+                # Split into local runs (gaps <= 4 * ALIGN_RADIUS_MM) so distant unrelated blocks
+                # do not pollute a row, while uneven spacing within a row is faithfully penalized.
+                run_gap_limit = 4.0 * ALIGN_RADIUS_MM
+                run: list[float] = [pos[0]]
+                runs: list[list[float]] = []
+                for p in pos[1:]:
+                    if p - run[-1] <= run_gap_limit:
+                        run.append(p)
+                    else:
+                        runs.append(run)
+                        run = [p]
+                runs.append(run)
+                for rpos in runs:
+                    if len(rpos) < 3:
+                        continue
+                    gaps = [rpos[k + 1] - rpos[k] for k in range(len(rpos) - 1)]
+                    mean_g = sum(gaps) / len(gaps)
+                    if mean_g > 1e-6:
+                        var_g = sum((g - mean_g) ** 2 for g in gaps) / len(gaps)
+                        cv = math.sqrt(var_g) / mean_g
+                        uniform_scores.append(1.0 / (1.0 + cv))
+    spacing_uniformity = round(sum(uniform_scores) / len(uniform_scores), 4) if uniform_scores else 1.0
     return {"n": len(passives), "aligned_fraction": round(aligned / len(passives), 4),
             "rotation_on_90_grid": round(on_grid / len(board.footprints), 4),
-            "dominant_axis_fraction": round(axis.most_common(1)[0][1] / len(passives), 4)}
+            "dominant_axis_fraction": round(axis.most_common(1)[0][1] / len(passives), 4),
+            "spacing_uniformity": spacing_uniformity}
 
 
 def board_utilization(board: Board) -> dict:

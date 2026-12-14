@@ -842,12 +842,18 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
             modes.extend([("reserve", False, True), ("combined", True, True)])
         if active_room_plan is not None:
             modes.append(("rooms", True, False))
+            if selected:
+                modes.append(("rooms_reserve", True, True))
         if apron_only_plan is not None:
             modes.append(("aprons", True, False))
     # Phase 1A: Never starve SA on large (>= 175 movable) boards by dividing SA budget by 4;
     # instead drop redundant variants and keep full/high SA depth.
     if len(modes) >= 3 and movable_est >= 175:
-        keep_names = {"blocks", "rigid", "combined", "rooms", "aprons"} if selected else {"blocks", "rigid", "rooms", "aprons"}
+        keep_names = (
+            {"blocks", "rigid", "combined", "rooms", "rooms_reserve", "aprons"}
+            if selected
+            else {"blocks", "rigid", "rooms", "aprons"}
+        )
         modes = [m for m in modes if m[0] in keep_names]
         divisor = 2 if movable_est >= 400 else 1
     else:
@@ -902,17 +908,22 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
     ]
     extra_mode_names: list[tuple[str, bool, bool]] = []
     if use_floorplan and eff_restarts >= 2:
-        seed2 = seed + 17
-        specs.append(("baseline_s2", False, False, False, seed2))
-        extra_mode_names.append(("baseline_s2", False, False))
-        specs.append(("blocks_s2", True, False, False, seed2))
-        extra_mode_names.append(("blocks_s2", True, False))
-        if selected:
-            specs.append(("combined_s2", True, True, False, seed2))
-            extra_mode_names.append(("combined_s2", True, True))
-        if active_room_plan is not None:
-            specs.append(("rooms_s2", True, False, False, seed2))
-            extra_mode_names.append(("rooms_s2", True, False))
+        for r_idx in range(2, int(eff_restarts) + 1):
+            seed_r = seed + 17 * (r_idx - 1)
+            sfx = f"_s{r_idx}"
+            specs.append((f"baseline{sfx}", False, False, False, seed_r))
+            extra_mode_names.append((f"baseline{sfx}", False, False))
+            specs.append((f"blocks{sfx}", True, False, False, seed_r))
+            extra_mode_names.append((f"blocks{sfx}", True, False))
+            if selected:
+                specs.append((f"combined{sfx}", True, True, False, seed_r))
+                extra_mode_names.append((f"combined{sfx}", True, True))
+            if active_room_plan is not None:
+                specs.append((f"rooms{sfx}", True, False, False, seed_r))
+                extra_mode_names.append((f"rooms{sfx}", True, False))
+                if selected and r_idx == 2:
+                    specs.append((f"rooms_reserve{sfx}", True, True, False, seed_r))
+                    extra_mode_names.append((f"rooms_reserve{sfx}", True, True))
     def _plan_for_variant(v_name: str):
         if v_name.startswith("rooms"):
             return active_room_plan
@@ -1019,7 +1030,7 @@ def solve(board, *, side_policy: str = "expert", mode: str = "best", seed: int =
                 )
 
     def _finalize_candidate(cand_variant: str, cand_placed, cand_info: dict, cand_audit: dict, cand_tail):
-        cand_res_used = cand_variant in ("reserve", "combined", "combined_s2")
+        cand_res_used = cand_variant.startswith(("reserve", "combined", "rooms_reserve"))
         cand_room_plan = _plan_for_variant(cand_variant)
         congestion_refinement = None
         passive_alignment = None
@@ -1544,24 +1555,108 @@ def _esd_max_connector_mm(board, intent: dict | None) -> float | None:
     return round(worst, 3) if worst is not None else None
 
 
+def _sensitive_net_hpwl_mm(board, intent: dict) -> float | None:
+    """Total HPWL (mm) across SENSITIVE_ANALOG, POWER_HIGH_CURRENT, and SW_NODE nets."""
+    sens_nets: set[str] = set()
+    for net_name, meta in ((intent or {}).get("nets") or {}).items():
+        if not isinstance(meta, dict):
+            continue
+        cls_claim = meta.get("class")
+        if cls_claim and not model.is_uncertain(cls_claim):
+            cval = str(cls_claim.get("value") or "").upper()
+            if cval in ("SENSITIVE_ANALOG", "POWER_HIGH_CURRENT", "SW_NODE"):
+                sens_nets.add(net_name)
+    if not sens_nets:
+        return None
+    pts_by_net: dict[str, list[tuple[float, float]]] = {}
+    for fp in board.footprints:
+        for pad, pt in fp.pads_world():
+            if pad.net in sens_nets:
+                pts_by_net.setdefault(pad.net, []).append(pt)
+    total = 0.0
+    counted = 0
+    for pts in pts_by_net.values():
+        if len(pts) < 2:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        total += (max(xs) - min(xs)) + (max(ys) - min(ys))
+        counted += 1
+    return round(total, 2) if counted > 0 else None
+
+
+def _pin_affinity_max_mm(board, intent: dict) -> float | None:
+    """Maximum world-pad distance (mm) across active pin_affinities constraints."""
+    p_affs = (intent or {}).get("pin_affinities") or ()
+    if not p_affs:
+        return None
+    by_ref = {fp.ref: fp for fp in board.footprints}
+    pad_cache: dict[str, dict[str, tuple[float, float]]] = {}
+
+    def _pad_xy(spec: str) -> tuple[float, float] | None:
+        if "." not in spec:
+            return None
+        ref, pin = spec.split(".", 1)
+        fp = by_ref.get(ref)
+        if fp is None:
+            return None
+        pmap = pad_cache.get(ref)
+        if pmap is None:
+            pmap = pad_cache[ref] = {str(p.number): pt for p, pt in fp.pads_world()}
+        return pmap.get(pin)
+
+    worst: float | None = None
+    for pac in p_affs:
+        if model.is_uncertain(pac):
+            continue
+        pv = pac.get("value") or {}
+        pa = _pad_xy(str(pv.get("pin_a") or ""))
+        pb = _pad_xy(str(pv.get("pin_b") or ""))
+        if pa is not None and pb is not None:
+            d = math.hypot(pa[0] - pb[0], pa[1] - pb[1])
+            worst = d if worst is None else max(worst, d)
+    return round(worst, 3) if worst is not None else None
+
+
 def _floorplan_metrics(board, intent: dict) -> dict:
     loops = critical_loops_intent(board, intent)
     distance = loops["resolved_decap_pin_distance"]
+    xtal_ic = loops.get("crystal_ic_distance") or {}
+    xtal_ld = loops.get("crystal_load_distance") or {}
     xings = crossings(board)
     reg = regularity(board)
     rudy_m = rudy(board)
     pf_m = congestion.estimate(board)
     hpwl_sig = float(hpwl(board).get("signal_mm") or 0.0)
     reg_score = (
-        100.0 * (0.5 * reg["aligned_fraction"] + 0.3 * reg["rotation_on_90_grid"] + 0.2 * reg["dominant_axis_fraction"])
+        100.0 * (
+            0.40 * reg["aligned_fraction"]
+            + 0.25 * reg["rotation_on_90_grid"]
+            + 0.15 * reg["dominant_axis_fraction"]
+            + 0.20 * reg.get("spacing_uniformity", 1.0)
+        )
         if reg.get("n") else None
     )
     ratsnest_score = 100.0 / (1.0 + 4.0 * xings["per_edge"])
     d_all = loops["decap_pin_distance"]
-    loop_score = (
-        max(0.0, min(100.0, 100.0 * (DECAP_BAD_MM - d_all["median_mm"]) / (DECAP_BAD_MM - DECAP_GOOD_MM)))
-        if d_all.get("n") else None
-    )
+    decap_score = None
+    if d_all.get("n"):
+        med_s = max(0.0, min(100.0, 100.0 * (DECAP_BAD_MM - d_all["median_mm"]) / (DECAP_BAD_MM - DECAP_GOOD_MM)))
+        p90_v = d_all.get("p90_mm", d_all["median_mm"])
+        p90_s = max(0.0, min(100.0, 100.0 * (DECAP_BAD_MM - p90_v) / (DECAP_BAD_MM - DECAP_GOOD_MM)))
+        decap_score = 0.65 * med_s + 0.35 * p90_s
+    xtal_terms: list[float] = []
+    if xtal_ic.get("n"):
+        xtal_terms.append(max(0.0, min(100.0, 100.0 * (DECAP_BAD_MM - xtal_ic["max_mm"]) / (DECAP_BAD_MM - DECAP_GOOD_MM))))
+    if xtal_ld.get("n"):
+        xtal_terms.append(max(0.0, min(100.0, 100.0 * (DECAP_BAD_MM - xtal_ld["max_mm"]) / (DECAP_BAD_MM - DECAP_GOOD_MM))))
+    xtal_score = (sum(xtal_terms) / len(xtal_terms)) if xtal_terms else None
+    if decap_score is not None and xtal_score is not None:
+        loop_score = 0.70 * decap_score + 0.30 * xtal_score
+    elif decap_score is not None:
+        loop_score = decap_score
+    else:
+        loop_score = xtal_score
     rout_score = (100.0 * (1.0 - rudy_m["over_capacity_fraction"])) if rudy_m.get("available") else None
     weighted_terms = [
         (rout_score, 35.0),
@@ -1582,7 +1677,13 @@ def _floorplan_metrics(board, intent: dict) -> dict:
         "decap_p90_mm": distance.get("p90_mm"),
         "resolved_decaps": distance["n"],
         "all_decap_p90_mm": d_all.get("p90_mm"),
+        "decap_max_mm": d_all.get("max_mm"),
         "decap_median_mm": d_all.get("median_mm"),
+        "crystal_ic_max_mm": xtal_ic.get("max_mm"),
+        "crystal_ic_median_mm": xtal_ic.get("median_mm"),
+        "crystal_load_max_mm": xtal_ld.get("max_mm"),
+        "sensitive_hpwl_mm": _sensitive_net_hpwl_mm(board, intent),
+        "pin_affinity_max_mm": _pin_affinity_max_mm(board, intent),
         "regularity_score": round(reg_score, 2) if reg_score is not None else None,
         "placement_pro_score": pro_est,
         "esd_max_mm": _esd_max_connector_mm(board, intent),
@@ -1598,11 +1699,22 @@ def _floorplan_metrics(board, intent: dict) -> dict:
 def _floorplan_rank(info: dict, metrics: dict, audit: dict, *, baseline_metrics: dict | None = None) -> tuple:
     tail = metrics["decap_p90_mm"]
     med = metrics.get("decap_median_mm")
-    decap_bucket = round(max(0.0, (med or 0.0) - 3.5), 1)
+    all_p90 = metrics.get("all_decap_p90_mm")
+    xtal_max = metrics.get("crystal_ic_max_mm")
+    xtal_ld_max = metrics.get("crystal_load_max_mm")
+    sens_hpwl = metrics.get("sensitive_hpwl_mm")
+    # Electrical integrity gate anchored to existing DECAP_BAD_MM (6.0 mm):
+    # prevents a candidate with blown-out decap p90 or crystal loop from winning on cosmetic/geometric gains.
+    decap_med_excess = max(0.0, (med or 0.0) - 3.5)
+    decap_p90_excess = max(0.0, (all_p90 or 0.0) - DECAP_BAD_MM)
+    xtal_excess = (
+        max(0.0, (xtal_max or 0.0) - DECAP_BAD_MM)
+        + max(0.0, (xtal_ld_max or 0.0) - DECAP_BAD_MM)
+    )
+    electrical_bucket = round(decap_med_excess + 0.75 * decap_p90_excess + xtal_excess, 1)
     esd_pen = 1 if (metrics.get("esd_max_mm") or 0.0) > 10.0 else 0
     pro = float(metrics.get("placement_pro_score") or 0.0)
-    # Precision, escape, and Rust PathFinder global routability adjustment so unobstructed exits,
-    # lower PathFinder overflow/congestion, shorter wirelength, and clear IC fronts win over cosmetic gaps.
+    # Precision, escape, electrical-relative, and Rust PathFinder global routability adjustment.
     pol_b = int(metrics.get("pad_polarity_backwards") or 0)
     fr_b = int(metrics.get("ic_fronts_blocked") or 0)
     vg_f = int(metrics.get("via_gap_failed") or 0)
@@ -1612,28 +1724,38 @@ def _floorplan_rank(info: dict, metrics: dict, audit: dict, *, baseline_metrics:
     tot_exits = int(audit.get("total") or 0)
     clr_exits = int(audit.get("clear") or 0)
     blk_exit_rate = max(0, tot_exits - clr_exits) / tot_exits if tot_exits > 0 else 0.0
-    pf_rel_bonus = 0.0
+    rel_bonus = 0.0
     if baseline_metrics is not None:
         base_rc = float(baseline_metrics.get("pf_rcost") or 0.0)
         base_hp = float(baseline_metrics.get("hpwl_mm") or 0.0)
+        base_sens = baseline_metrics.get("sensitive_hpwl_mm")
+        base_xtal = baseline_metrics.get("crystal_ic_max_mm")
+        base_p90 = baseline_metrics.get("all_decap_p90_mm")
         if base_rc > 10.0 and pf_rc > 0.0:
-            pf_rel_bonus += max(-12.0, min(14.0, 45.0 * (base_rc - pf_rc) / base_rc))
+            rel_bonus += max(-12.0, min(14.0, 45.0 * (base_rc - pf_rc) / base_rc))
         if base_hp > 30.0 and hp_mm > 0.0:
-            pf_rel_bonus += max(-8.0, min(10.0, 35.0 * (base_hp - hp_mm) / base_hp))
+            rel_bonus += max(-8.0, min(10.0, 35.0 * (base_hp - hp_mm) / base_hp))
+        if base_sens is not None and sens_hpwl is not None and base_sens > 5.0 and sens_hpwl > 0.0:
+            rel_bonus += max(-10.0, min(12.0, 30.0 * (base_sens - sens_hpwl) / base_sens))
+        if base_xtal is not None and xtal_max is not None and base_xtal > 1.0 and xtal_max > 0.0:
+            rel_bonus += max(-8.0, min(8.0, 20.0 * (base_xtal - xtal_max) / base_xtal))
+        if base_p90 is not None and all_p90 is not None and base_p90 > 1.5 and all_p90 > 0.0:
+            rel_bonus += max(-8.0, min(8.0, 20.0 * (base_p90 - all_p90) / base_p90))
     adj_pro = (
         pro
-        + pf_rel_bonus
+        + rel_bonus
         - min(10.0, 3.0 * pf_ov)
         - min(4.0, 0.35 * pol_b)
         - min(6.0, 0.20 * fr_b)
         - min(5.0, 0.75 * vg_f)
         - min(12.0, 12.0 * blk_exit_rate)
     )
-    # Primary ranker: legality -> ESD safety -> decap median gate -> PathFinder+escape-adjusted Pro Score -> clear exits -> crossings.
+    # Primary ranker: legality -> ESD safety -> electrical integrity bucket (decap + crystal)
+    # -> PathFinder+electrical+escape-adjusted Pro Score -> clear exits -> crossings -> decap p90 tail.
     return (
         *_legality_key(info),
         esd_pen,
-        decap_bucket,
+        electrical_bucket,
         -round(adj_pro, 2),
         -clr_exits,
         metrics["crossings"],
@@ -1662,10 +1784,31 @@ def _compare_floorplans(
         and trial["crossings"] <= int(base["crossings"] * 0.95)
     )
     big_decap_win = (
-        base.get("decap_median_mm") is not None
-        and trial.get("decap_median_mm") is not None
-        and base["decap_median_mm"] - trial["decap_median_mm"] >= 1.5
-        and (trial.get("all_decap_p90_mm") or 0.0) <= (base.get("all_decap_p90_mm") or math.inf) - 1.5
+        base.get("all_decap_p90_mm") is not None
+        and trial.get("all_decap_p90_mm") is not None
+        and (
+            (
+                base.get("decap_median_mm") is not None
+                and trial.get("decap_median_mm") is not None
+                and base["decap_median_mm"] - trial["decap_median_mm"] >= 1.5
+                and trial["all_decap_p90_mm"] <= base["all_decap_p90_mm"] - 1.5
+            )
+            or (
+                base["all_decap_p90_mm"] - trial["all_decap_p90_mm"] >= 1.5
+                and (trial.get("decap_median_mm") or 0.0) <= (base.get("decap_median_mm") or 0.0) + 0.35
+            )
+        )
+    )
+    xtal_win = (
+        base.get("crystal_ic_max_mm") is not None
+        and trial.get("crystal_ic_max_mm") is not None
+        and base["crystal_ic_max_mm"] - trial["crystal_ic_max_mm"] >= 1.5
+    )
+    sens_win = (
+        base.get("sensitive_hpwl_mm") is not None
+        and trial.get("sensitive_hpwl_mm") is not None
+        and base["sensitive_hpwl_mm"] > 10.0
+        and trial["sensitive_hpwl_mm"] <= 0.85 * base["sensitive_hpwl_mm"]
     )
     pro_win = (
         float(trial.get("placement_pro_score") or 0.0) >= float(base.get("placement_pro_score") or 0.0) + 1.0
@@ -1679,6 +1822,11 @@ def _compare_floorplans(
     base_hp = float(base.get("hpwl_mm") or 0.0)
     trial_hp = float(trial.get("hpwl_mm") or 0.0)
     rc_bloated = base_rc > 10.0 and trial_rc > base_rc * 1.08 and not (base_ov >= 0.4 and trial_ov <= 0.55 * base_ov)
+    big_electrical_win = (
+        (xtal_win or sens_win)
+        and not rc_bloated
+        and (trial.get("all_decap_p90_mm") or 0.0) <= max((base.get("all_decap_p90_mm") or 0.0) + 0.5, DECAP_BAD_MM)
+    )
     pf_ov_cut = base_ov >= 0.4 and trial_ov <= 0.55 * base_ov
     pf_rc_win = base_rc > 10.0 and trial_rc > 0.0 and trial_rc <= 0.94 * base_rc
     hpwl_rc_win = (
@@ -1707,7 +1855,7 @@ def _compare_floorplans(
     p90_tol = 1.6 if routability_win else (1.2 if (pro_win or big_escape_win) else (0.15 if big_xing_win else 0.0))
     xing_tol = (
         max(6, int((base.get("crossings") or 0) * 0.25))
-        if (routability_win or (big_decap_win and base.get("crossings")))
+        if (routability_win or ((big_decap_win or big_electrical_win) and base.get("crossings")))
         else (max(2, int((base.get("crossings") or 0) * 0.15)) if big_escape_win else (2 if pro_win else 0))
     )
     regressions = []
@@ -1719,6 +1867,10 @@ def _compare_floorplans(
         tol = xing_tol if key == "crossings" else p90_tol
         if tval is None or tval > bval + tol:
             regressions.append(key)
+    b_xtal = base.get("crystal_ic_max_mm")
+    t_xtal = trial.get("crystal_ic_max_mm")
+    if b_xtal is not None and (t_xtal is None or t_xtal > max(b_xtal + 1.0, DECAP_BAD_MM)):
+        regressions.append("crystal_ic_max_mm")
     if trial["resolved_decaps"] < base["resolved_decaps"]:
         regressions.append("resolved_decap_coverage")
     if rc_bloated:

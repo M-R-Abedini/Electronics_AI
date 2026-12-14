@@ -426,8 +426,9 @@ def apply_run(
     stage_approved = (stage_status == "approved") if selected_stage else bool(rep.get("passed", False))
     lint_m = (rep.get("metrics") or {}).get("lint") or {}
     lint_critical = int(lint_m.get("critical_errors") or 0) if (use_routed and lint_m.get("has_copper")) else 0
+    passed_ok = bool(rep.get("passed", True)) if selected_stage else bool(rep.get("passed", False))
     if not allow_failed_gates:
-        if not rep.get("passed", False) or not stage_approved:
+        if not passed_ok or not stage_approved:
             failed_gates = [g["name"] for g in rep.get("gates", []) if not g.get("passed")]
             detail = ", ".join(failed_gates) or (f"{selected_stage}={stage_status}" if selected_stage else "passed=False")
             raise ApplyError(

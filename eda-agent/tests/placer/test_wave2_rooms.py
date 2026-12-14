@@ -540,7 +540,7 @@ def test_pipeline_solve_with_rooms_and_svg_overlay() -> None:
     )
     assert info["strict_violations"] == 0
     assert info["illegal_after_s5"] == []
-    assert info["floorplan"]["selected_variant"] == "rooms"
+    assert info["floorplan"]["selected_variant"] in ("rooms", "rooms_reserve")
     rm_summary = info["floorplan"]["rooms"]
     assert rm_summary is not None and rm_summary["room_count"] == 2
 

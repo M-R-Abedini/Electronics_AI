@@ -246,28 +246,55 @@ def assign_sides(board: Board, policy: str, fixed: dict[str, str], intent: dict 
     if policy in ("level2_passives_back", "level3_two_sided"):
         parts_meta = (intent or {}).get("parts", {})
         area = board.board_area_mm2 or 0.0
-        top_used = sum(fp.courtyard_area for fp in board.footprints if fp.ref in fixed and fp.side == "F")
+        l2_roles = frozenset({"decap", "pull_up", "pull_down", "series_resistor", "signal_passive", "test_point"})
+        thresh = 0.50 if policy == "level2_passives_back" else 0.55
+
+        def _is_offloadable(fp: Footprint) -> bool:
+            if fp.ref in fixed or fp.is_through_hole or not is_shield_cavity_eligible(fp):
+                return False
+            if policy == "level3_two_sided":
+                return True
+            role = ((parts_meta.get(fp.ref, {}).get("role") or {}).get("value")) or ""
+            return role in l2_roles
+
+        # Order-invariant pass 1: fixed parts keep side; non-offloadable parts stay on F and reserve top area first.
         sides: dict[str, str] = {}
+        top_used = 0.0
+        offload_cands: list[Footprint] = []
         for fp in board.footprints:
             if fp.ref in fixed:
                 sides[fp.ref] = fp.side
-                continue
-            role = ((parts_meta.get(fp.ref, {}).get("role") or {}).get("value")) or ""
-            is_low_smd = is_shield_cavity_eligible(fp) and not fp.is_through_hole
-            if policy == "level2_passives_back":
-                if is_low_smd and role in ("decap", "pull_up", "pull_down", "series_resistor", "signal_passive", "test_point") and (
-                    area > 0 and top_used > 0.50 * area
-                ):
-                    sides[fp.ref] = "B"
-                else:
-                    sides[fp.ref] = "F"
+                if fp.side == "F":
                     top_used += fp.courtyard_area
+            elif not _is_offloadable(fp):
+                sides[fp.ref] = "F"
+                top_used += fp.courtyard_area
             else:
-                if is_low_smd and area > 0 and top_used > 0.55 * area:
-                    sides[fp.ref] = "B"
-                else:
-                    sides[fp.ref] = "F"
-                    top_used += fp.courtyard_area
+                offload_cands.append(fp)
+
+        # Order-invariant pass 2: sort offload candidates deterministically by role priority, size, and natural ref
+        # (non-critical passives offload before decaps; independent of input .kicad_pcb footprint ordering).
+        _role_keep_prio = {
+            "decap": 0,
+            "series_resistor": 1,
+            "pull_up": 2,
+            "pull_down": 2,
+            "signal_passive": 3,
+            "test_point": 4,
+        }
+        offload_cands.sort(
+            key=lambda fp: (
+                _role_keep_prio.get(((parts_meta.get(fp.ref, {}).get("role") or {}).get("value")) or "", 5),
+                -round(fp.courtyard_area, 4),
+                model.natural_key(fp.ref),
+            )
+        )
+        for fp in offload_cands:
+            if area > 0 and top_used > thresh * area:
+                sides[fp.ref] = "B"
+            else:
+                sides[fp.ref] = "F"
+                top_used += fp.courtyard_area
         return sides
     if policy == "auto_bga_backside":
         from ..route.bga_escape import detect_bga
@@ -592,22 +619,27 @@ def assign_identical_decaps(board: Board, intent: dict | None) -> dict[str, str]
             continue
         tv = claim.get("value") or {}
         tref, net = tv.get("ref"), tv.get("net")
-        if not tref or not net or is_ground_net(net) or tv.get("pins"):
+        explicit_pins = [str(p) for p in (tv.get("pins") or ())]
+        # Skip ONLY when a single exact supply pin is already locked; when >=2 pins are listed
+        # (the standard output of infer.draft), spread identical decaps 1-to-1 across those pins.
+        if not tref or not net or is_ground_net(net) or len(explicit_pins) == 1:
             continue
         if ref not in by_ref or tref not in by_ref:
             continue
         fp = by_ref[ref]
         if fp.locked or len(fp.pads) != 2:
             continue
-        key = (tref, net, fp.lib_id, _normalize_value_key(fp.value))
+        pin_scope = tuple(sorted(explicit_pins, key=model.natural_key))
+        key = (tref, net, fp.lib_id, _normalize_value_key(fp.value), pin_scope)
         groups.setdefault(key, []).append(ref)
 
     assigned: dict[str, str] = {}
-    for (tref, net, _lib, _val), decap_refs in sorted(groups.items()):
+    for (tref, net, _lib, _val, pin_scope), decap_refs in sorted(groups.items()):
         if len(decap_refs) < 2:
             continue
         ic = by_ref[tref]
-        ic_pads = [p for p in ic.pads if p.net == net]
+        scope_set = set(pin_scope)
+        ic_pads = [p for p in ic.pads if p.net == net and (not scope_set or str(p.number) in scope_set)]
         if len(ic_pads) < 2:
             continue
         # Deterministic angular order of IC supply pins around IC pad centroid
@@ -1321,13 +1353,17 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
     parts = (intent or {}).get("parts", {})
     ref_to_idx = {ref: idx for idx, ref in enumerate(pb.refs)}
     use_precision = floorplan if precision_terms is None else bool(precision_terms)
-    decap_pin_assign = assign_identical_decaps(board, intent) if use_precision else {}
+    decap_pin_assign = assign_identical_decaps(board, intent)
+    _ALWAYS_ACTIVE_ROLES = frozenset({"decap", "esd"})
+    _CRYSTAL_ROLES = frozenset({"crystal", "crystal_load_cap", "crystal_aux"})
     for ref, part in sorted(parts.items()):
         role, claim = part.get("role"), part.get("target")
         if model.is_uncertain(role) or not claim:
             continue
         kind = role["value"]
-        if kind not in ("decap", "esd") and (not floorplan or kind not in LOCAL_BLOCK_ROLES):
+        if kind not in _ALWAYS_ACTIVE_ROLES and not (
+            (floorplan and kind in LOCAL_BLOCK_ROLES) or ((floorplan or reserve) and kind in _CRYSTAL_ROLES)
+        ):
             continue
         target = claim["value"]
         net, target_ref = target.get("net"), target.get("ref")
@@ -1347,7 +1383,7 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
         if model.is_uncertain(claim) or target_ref == ref or target_ref not in boxes:
             continue
         numbers = set(target.get("pins") or [])
-        if kind == "decap" and not numbers and ref in decap_pin_assign:
+        if kind == "decap" and ref in decap_pin_assign:
             numbers = {decap_pin_assign[ref]}
         shared = {net} if net else board.fp(ref).nets & board.fp(target_ref).nets
         if kind == "decap" and not net:
@@ -1359,7 +1395,7 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
             pins = [index for number, index in part_pins.get((target_ref, common_net), [])
                     if not numbers or number in numbers]
             if len(source) == 1 and pins:
-                if kind == "decap":
+                if kind in ("decap", "crystal", "crystal_load_cap", "crystal_aux"):
                     aff_w = DECAP_AFFINITY_WEIGHT
                 elif kind == "esd":
                     # IEC 61000-4-2: anchor ESD protection tightly to its protected connector pin.
@@ -1511,6 +1547,17 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
         from ..eval.emc_safety import classify_instrumentation_thermal_parts
 
         analog_refs, hot_power_refs = classify_instrumentation_thermal_parts(board, intent)
+        # Do not inject a 10 mm thermal wall between parts explicitly coupled by Kelvin/pin_affinities
+        # (e.g. a 4-terminal current-sense shunt and its own sense amplifier).
+        pin_aff_ref_pairs: set[tuple[str, str]] = set()
+        for pac in (intent or {}).get("pin_affinities") or ():
+            if model.is_uncertain(pac):
+                continue
+            pv = pac.get("value") or {}
+            pa_s, pb_s = str(pv.get("pin_a") or ""), str(pv.get("pin_b") or "")
+            if "." in pa_s and "." in pb_s:
+                ra, rb = pa_s.split(".", 1)[0], pb_s.split(".", 1)[0]
+                pin_aff_ref_pairs.add((min(ra, rb), max(ra, rb)))
         if analog_refs and hot_power_refs and board.board_area_mm2 and board.board_area_mm2 >= 2500.0:
             existing_max_mm: dict[tuple[int, int], float] = {}
             for a, b, d_mm, _w in pb.repulsions:
@@ -1523,6 +1570,8 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
                 for href in sorted(hot_power_refs):
                     hi = ref_to_idx.get(href)
                     if hi is None or hi == ai:
+                        continue
+                    if (min(aref, href), max(aref, href)) in pin_aff_ref_pairs:
                         continue
                     if pb.parts[ai][5] and pb.parts[hi][5]:
                         continue
