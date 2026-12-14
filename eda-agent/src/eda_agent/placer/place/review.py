@@ -303,8 +303,21 @@ def routed_evidence(path, board, reviewer, report, placement, folder, *, taps=No
         if row["severity"] != "critical" or critical_key(row) in old:
             continue
         net = row.get("net")
-        claim = reviewer.intent.get("nets", {}).get(net, {}).get("class")
-        hard = model.is_hard(claim) and claim["source"]["kind"] in ("board", "user", "datasheet")
+        claim = reviewer.intent.get("nets", {}).get(net, {}).get("class") if net else None
+        # Any new critical net-independent safety/plane/loop rule (net is None) is always a hard error;
+        # net-scoped critical rules are hard errors when the net class is authoritative or rule is life-safety/HV.
+        hard = (
+            net is None
+            or row["rule"] in (
+                "mounting_hole_copper_clearance",
+                "copper_pour_under_unfused_mains",
+                "hv_pad_creepage_undersized",
+                "prefuse_mains_trace_undersized",
+                "hv_vertical_prepreg_overlap",
+                "tvs_surge_trace_width",
+            )
+            or (model.is_hard(claim) and claim["source"]["kind"] in ("board", "user", "datasheet"))
+        )
         findings.append(quality.finding(row["rule"], row.get("refs") or (), detail=row["detail"],
                                         location=row.get("location_mm"), net=net, severity="error" if hard else "warning"))
     views = save_review_views(path, board, board, reviewer.interfaces, findings, folder,

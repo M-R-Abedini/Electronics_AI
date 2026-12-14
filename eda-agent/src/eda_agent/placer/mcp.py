@@ -132,7 +132,12 @@ def _drc_signoff(rep: dict) -> dict | None:
     dangling_tracks = int(route_m.get("drc_track_dangling") or 0)
     dangling_vias = int(route_m.get("drc_via_dangling") or 0)
     mirror_warns = int(route_m.get("drc_text_mirror_warnings") or 0)
+    lint_m = (rep.get("metrics") or {}).get("lint") or {}
+    lint_critical = int(lint_m.get("critical_errors") or 0)
+    acc_gates = (rep.get("metrics") or {}).get("acceptance_gates") or {}
+    acc_approved = acc_gates.get("approved")
     unconn_nets = sorted({str(f["net"]) for f in (rep.get("failures") or []) if f.get("net")})
+    quality_ok = not rep.get("quality") or rep["quality"].get("routing", {}).get("status") == "approved"
     fab_ready = (
         legality_v == 0
         and drc_router == 0
@@ -141,7 +146,9 @@ def _drc_signoff(rep: dict) -> dict | None:
         and dangling_tracks == 0
         and dangling_vias == 0
         and route_m.get("drc_absolute_errors", 0) == 0
-        and (not rep.get("quality") or rep["quality"].get("routing", {}).get("status") == "approved")
+        and lint_critical == 0
+        and (acc_approved is not False)
+        and quality_ok
     )
     drc_abs = route_m.get("drc_absolute_errors", 0)
     return {
@@ -152,13 +159,15 @@ def _drc_signoff(rep: dict) -> dict | None:
         "drc_absolute_errors": route_m.get("drc_absolute_errors"),
         "drc_via_dangling": dangling_vias,
         "drc_text_mirror_warnings": mirror_warns,
+        "lint_critical_errors": lint_critical,
+        "acceptance_approved": acc_approved,
         "unconnected_nets": unconn_nets,
         "note": (
-            "DRC clean and 100% connected (0 violations, 0 unconnected items, 0 dangling tracks/vias)."
+            "DRC clean, 0 critical lint errors, and 100% connected (0 violations, 0 unconnected items, 0 dangling tracks/vias)."
             if fab_ready else
-            f"NOT fab-ready: {drc_router + drc_new} DRC errors ({drc_abs} absolute), {unrouted} Unconnected Items, "
-            f"{dangling_tracks} dangling tracks, {dangling_vias} dangling vias "
-            f"({', '.join(unconn_nets[:8]) or 'see failures'}). Run a closed diagnose -> fix -> re-route loop "
+            f"NOT fab-ready: {drc_router + drc_new} DRC errors ({drc_abs} absolute), {lint_critical} critical lint errors, "
+            f"{unrouted} Unconnected Items, {dangling_tracks} dangling tracks, {dangling_vias} dangling vias "
+            f"({', '.join(unconn_nets[:8]) or 'see lint/failures'}). Run a closed diagnose -> fix -> re-route loop "
             "before declaring the board DRC-clean or ready for fabrication."
         ),
     }

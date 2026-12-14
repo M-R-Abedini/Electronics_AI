@@ -194,6 +194,8 @@ def validate(intent: dict, board: Board) -> dict:
                 errors.append(f"edge_rails/{val['name']}: duplicate footprint {r} across edge_rails")
             elif r in preserved_mech:
                 errors.append(f"edge_rails/{val['name']}: {r} conflicts with mechanical preserve lock")
+            elif fps[r].locked:
+                errors.append(f"edge_rails/{val['name']}: {r} is locked in the board file and cannot be moved")
             seen_rail_refs.add(r)
     seen_arr_refs: set[str] = set()
     for idx, item in enumerate(intent.get("arrays", [])):

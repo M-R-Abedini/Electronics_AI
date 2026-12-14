@@ -1343,6 +1343,15 @@ def enforce_tvs_and_power_width_floor(
     buckets: dict[tuple[str, float], set[str]] = {}
     if tvs_min_width_mm > 0.0:
         for nname in sorted(groups["tvs_surge"] - mains_nets):
+            # Only apply net-wide surge width when the net does not also branch directly
+            # into fine-pitch protected IC pins (which need narrower post-TVS branches).
+            net_fps = [fp for fp in board.footprints if nname in fp.nets]
+            has_fine_downstream_ic = any(
+                fp.prefix in ("U", "IC") and len(fp.pads) >= 8
+                for fp in net_fps
+            )
+            if has_fine_downstream_ic:
+                continue
             smd_min = _narrowest_smd_pad(nname, tvs_min_width_mm)
             if smd_min < 0.40:
                 continue

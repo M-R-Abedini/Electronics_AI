@@ -260,22 +260,64 @@ def build_fab_release(
     waiver_list = list(waivers or [])
     blocking: list[str] = []
 
-    # 1. Strict DRC check
+    # 1. Strict DRC check (fail closed if kicad-cli fails or omits report)
     drc_json = out / "drc_report.json"
-    _run_cli(cli, ["pcb", "drc", "--format", "json", "--severity-all", "-o", str(drc_json), str(bp)])
-    drc_total, drc_unwaived, _ = _count_drc_erc_errors(drc_json, waiver_list, "drc")
-    if drc_unwaived > 0 and not allow_unwaived_drc:
-        blocking.append(f"DRC has {drc_unwaived} unwaived error(s) (total={drc_total}).")
+    if drc_json.exists():
+        drc_json.unlink()
+    drc_proc = _run_cli(cli, ["pcb", "drc", "--format", "json", "--severity-all", "-o", str(drc_json), str(bp)])
+    if drc_proc.returncode != 0 or not drc_json.is_file():
+        drc_total = -1
+        drc_unwaived = -1
+        err_msg = (drc_proc.stderr or drc_proc.stdout or "").strip()
+        blocking.append(
+            f"DRC check failed to produce a valid report (exit={drc_proc.returncode}"
+            + (f": {err_msg[:200]}" if err_msg else "")
+            + ")."
+        )
+    else:
+        try:
+            drc_total, drc_unwaived, _ = _count_drc_erc_errors(drc_json, waiver_list, "drc")
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            drc_total = -1
+            drc_unwaived = -1
+            blocking.append(f"DRC report could not be parsed: {exc}")
+        else:
+            if drc_unwaived > 0 and not allow_unwaived_drc:
+                blocking.append(f"DRC has {drc_unwaived} unwaived error(s) (total={drc_total}).")
 
-    # 2. Optional strict ERC check
+    # 2. Optional strict ERC check (fail closed if schematic was provided but missing/unreadable)
     erc_total: int | None = None
     erc_unwaived: int | None = None
-    if schematic_path is not None and Path(schematic_path).is_file():
-        erc_json = out / "erc_report.json"
-        _run_cli(cli, ["sch", "erc", "--format", "json", "--severity-all", "-o", str(erc_json), str(Path(schematic_path).resolve())])
-        erc_total, erc_unwaived, _ = _count_drc_erc_errors(erc_json, waiver_list, "erc")
-        if erc_unwaived > 0 and not allow_unwaived_erc:
-            blocking.append(f"ERC has {erc_unwaived} unwaived error(s) (total={erc_total}).")
+    if schematic_path is not None:
+        sp = Path(schematic_path)
+        if not sp.is_file():
+            erc_total = -1
+            erc_unwaived = -1
+            blocking.append(f"Schematic file not found for ERC check: {sp}")
+        else:
+            erc_json = out / "erc_report.json"
+            if erc_json.exists():
+                erc_json.unlink()
+            erc_proc = _run_cli(cli, ["sch", "erc", "--format", "json", "--severity-all", "-o", str(erc_json), str(sp.resolve())])
+            if erc_proc.returncode != 0 or not erc_json.is_file():
+                erc_total = -1
+                erc_unwaived = -1
+                err_msg = (erc_proc.stderr or erc_proc.stdout or "").strip()
+                blocking.append(
+                    f"ERC check failed to produce a valid report (exit={erc_proc.returncode}"
+                    + (f": {err_msg[:200]}" if err_msg else "")
+                    + ")."
+                )
+            else:
+                try:
+                    erc_total, erc_unwaived, _ = _count_drc_erc_errors(erc_json, waiver_list, "erc")
+                except (OSError, json.JSONDecodeError, ValueError) as exc:
+                    erc_total = -1
+                    erc_unwaived = -1
+                    blocking.append(f"ERC report could not be parsed: {exc}")
+                else:
+                    if erc_unwaived > 0 and not allow_unwaived_erc:
+                        blocking.append(f"ERC has {erc_unwaived} unwaived error(s) (total={erc_total}).")
 
     # 3. Export Gerbers + Drill + Position + Assembly PDF + IPC-D-356
     g_res = _run_cli(cli, ["pcb", "export", "gerbers", "-o", str(gerber_dir) + "/", str(bp)])

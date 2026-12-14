@@ -475,10 +475,6 @@ def audit(board: Board, intent: dict | None = None) -> dict[str, Any]:
     for t in tracks:
         if t.get("net"):
             tracks_by_net[t["net"]].append(t)
-    gnd_vias = [
-        (float(v["x"]), float(v["y"]), _via_layer_set(v, name_to_canon, canon_to_idx, ordered_layers))
-        for v in vias if is_ground_net(v.get("net"))
-    ]
     vias_by_net: dict[str, list[tuple[float, float, frozenset[str]]]] = defaultdict(list)
     for v in vias:
         if v.get("net"):
@@ -906,12 +902,24 @@ def audit(board: Board, intent: dict | None = None) -> dict[str, Any]:
                 # a standalone through-via on that net touches only 1 layer (dangling stub).
                 if len(req_ref_layers) < 2:
                     continue
-                ref_vias = vias_by_net.get(rn) or gnd_vias
-                nearest = min(
-                    (math.hypot(vx - gx, vy - gy) for gx, gy, g_lyrs in ref_vias
-                     if not req_ref_layers or "*.Cu" in g_lyrs or req_ref_layers.issubset(g_lyrs)),
-                    default=math.inf,
-                )
+                # Strict exact-net return via lookup: NEVER fall back to pooled gnd_vias across
+                # isolated domains (e.g. GND2 satisfying GND1) or power reference planes.
+                ref_vias = vias_by_net.get(rn) or ()
+                valid_dists: list[float] = []
+                for gx, gy, g_lyrs in ref_vias:
+                    if req_ref_layers and "*.Cu" not in g_lyrs and not req_ref_layers.issubset(g_lyrs):
+                        continue
+                    vpt = Point(gx, gy)
+                    # Confirm the return via actually sits on filled copper of net rn on each required plane.
+                    touches_planes = True
+                    for r_lyr in req_ref_layers:
+                        pgeom = (ref_planes.get(r_lyr) or {}).get(rn)
+                        if pgeom is not None and not pgeom.is_empty and pgeom.distance(vpt) > 0.35:
+                            touches_planes = False
+                            break
+                    if touches_planes:
+                        valid_dists.append(math.hypot(vx - gx, vy - gy))
+                nearest = min(valid_dists, default=math.inf)
                 if nearest > RETURN_VIA_MAX_MM:
                     transitions_missing_return += 1
                     if net in fast_nets:

@@ -420,13 +420,25 @@ def apply_run(
 
     resolved = resolve_run(run, use_routed=use_routed)
     rep = resolved["report"]
-    stage_approved = rep.get("quality") is not None
-    if not stage_approved and not rep.get("passed", False) and not allow_failed_gates:
-        failed_gates = [g["name"] for g in rep.get("gates", []) if not g.get("passed")]
-        raise ApplyError(
-            f"refusing to apply run with failed gates ({', '.join(failed_gates) or 'passed=False'}); "
-            "fix the run or pass allow_failed_gates=True explicitly"
-        )
+    q = rep.get("quality") or {}
+    selected_stage = "routing" if (use_routed and "routing" in q) else ("placement" if "placement" in q else None)
+    stage_status = (q.get(selected_stage) or {}).get("status") if selected_stage else None
+    stage_approved = (stage_status == "approved") if selected_stage else bool(rep.get("passed", False))
+    lint_m = (rep.get("metrics") or {}).get("lint") or {}
+    lint_critical = int(lint_m.get("critical_errors") or 0) if (use_routed and lint_m.get("has_copper")) else 0
+    if not allow_failed_gates:
+        if not rep.get("passed", False) or not stage_approved:
+            failed_gates = [g["name"] for g in rep.get("gates", []) if not g.get("passed")]
+            detail = ", ".join(failed_gates) or (f"{selected_stage}={stage_status}" if selected_stage else "passed=False")
+            raise ApplyError(
+                f"refusing to apply run with failed gates ({detail}); "
+                "fix the run or pass allow_failed_gates=True explicitly"
+            )
+        if in_place and lint_critical > 0:
+            raise ApplyError(
+                f"refusing in-place apply with {lint_critical} critical lint error(s); "
+                "resolve critical electrical/safety lint or pass allow_failed_gates=True explicitly"
+            )
 
     input_path: Path = resolved["input_board_path"]
     input_sha: str | None = resolved["input_board_sha256"]

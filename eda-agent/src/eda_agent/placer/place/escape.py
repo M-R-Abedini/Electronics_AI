@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -114,8 +116,61 @@ def select_reservations(exits: dict[str, list[Escape]]) -> dict[str, list[Escape
     return selected
 
 
-_KEEPOUTS_CACHE: dict[tuple, dict] = {}
+_KEEPOUTS_CACHE: dict[str, dict] = {}
 _ESCAPE_GEOMS_CACHE: dict[tuple, list] = {}
+
+
+def _outline_signature(board: Board) -> str:
+    payload = [
+        {
+            "outer": [(round(float(x), 4), round(float(y), 4)) for x, y in o.outer],
+            "holes": [
+                [(round(float(x), 4), round(float(y), 4)) for x, y in h]
+                for h in (o.holes or ())
+            ],
+        }
+        for o in (board.outline or ())
+    ]
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+
+def _keepouts_signature(board: Board) -> str:
+    names = sorted((layer.name, layer.canonical) for layer in board.copper_layers)
+    areas = []
+    for row in board.rule_areas:
+        ko = row.get("keepout") or {}
+        if not (ko.get("tracks") or ko.get("vias")):
+            continue
+        polys = [
+            [(round(float(x), 4), round(float(y), 4)) for x, y in list(p.exterior.coords)]
+            for p in rule_area_polygons(row)
+        ]
+        areas.append({
+            "uuid": row.get("uuid"),
+            "layers": sorted(row.get("layers") or ()),
+            "tracks": bool(ko.get("tracks")),
+            "vias": bool(ko.get("vias")),
+            "polys": polys,
+        })
+    areas.sort(key=lambda a: (str(a["uuid"] or ""), tuple(a["layers"]), len(a["polys"])))
+    raw = json.dumps({"layers": names, "areas": areas}, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _exits_signature(rows: list[Escape]) -> str:
+    payload = [
+        (
+            e.pin,
+            round(float(e.start[0]), 4),
+            round(float(e.start[1]), 4),
+            round(float(e.end[0]), 4),
+            round(float(e.end[1]), 4),
+            round(float(e.width), 4),
+            round(float(e.via_space), 4),
+        )
+        for e in rows
+    ]
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
 
 
 def audit(board: Board, exits: dict[str, list[Escape]], *, flipped: set[str] | None = None) -> dict:
@@ -127,9 +182,10 @@ def audit(board: Board, exits: dict[str, list[Escape]], *, flipped: set[str] | N
     shapes = {side: [(fp.ref, geom) for fp in board.footprints if fp.side == side
                      and (geom := courtyard_polygon(fp)) is not None] for side in ("F", "B")}
     trees = {side: STRtree([geom for _, geom in rows]) for side, rows in shapes.items()}
-    ko_key = (board.name, len(board.rule_areas), tuple(r.get("uuid") for r in board.rule_areas))
-    if ko_key in _KEEPOUTS_CACHE:
-        keepouts = _KEEPOUTS_CACHE[ko_key]
+    outline_sig = _outline_signature(board)
+    ko_sig = _keepouts_signature(board)
+    if ko_sig in _KEEPOUTS_CACHE:
+        keepouts = _KEEPOUTS_CACHE[ko_sig]
     else:
         names = {layer.name: layer.canonical for layer in board.copper_layers}
         keepouts = {(side, kind): unary_union([poly for row in board.rule_areas
@@ -139,7 +195,7 @@ def audit(board: Board, exits: dict[str, list[Escape]], *, flipped: set[str] | N
                     for side in ("F", "B") for kind in ("tracks", "vias")}
         if len(_KEEPOUTS_CACHE) > 256:
             _KEEPOUTS_CACHE.clear()
-        _KEEPOUTS_CACHE[ko_key] = keepouts
+        _KEEPOUTS_CACHE[ko_sig] = keepouts
     blocked = []
     flipped = flipped or set()
     total = sum(map(len, exits.values()))
@@ -147,7 +203,7 @@ def audit(board: Board, exits: dict[str, list[Escape]], *, flipped: set[str] | N
         fp = board.fp(ref)
 
         mirror = -1 if ref in flipped else 1
-        g_key = (board.name, ref, fp.x, fp.y, fp.rotation, fp.side, mirror, len(rows))
+        g_key = (outline_sig, ko_sig, ref, round(fp.x, 4), round(fp.y, 4), round(fp.rotation, 4), fp.side, mirror, _exits_signature(rows))
         if g_key in _ESCAPE_GEOMS_CACHE:
             exit_geoms = _ESCAPE_GEOMS_CACHE[g_key]
         else:

@@ -204,10 +204,16 @@ def anchor(board: Board, intent: dict) -> tuple[Board, list[dict]]:
     if not constraints and not intent.get("edge_rails"):
         return board, []
     placed = board.copy()
-    if placed.placement_anchors is None:
-        placed.placement_anchors = {}
     outline = board_polygon(board) if board.outline_valid else None
+    # Seed placement_anchors with ALL auto-fixed mechanical parts BEFORE applying explicit
+    # constraints so preserving one connector never strips locks from other connectors,
+    # mounting holes, fiducials, or RF shields.
     fixed = fixed_parts(board, intent)
+    if placed.placement_anchors is None:
+        placed.placement_anchors = dict(fixed)
+    else:
+        for fref, freason in fixed.items():
+            placed.placement_anchors.setdefault(fref, freason)
     areas = {area["uuid"]: area for area in board.rule_areas}
     names = {layer.name: layer.canonical for layer in board.copper_layers}
     keepouts = {
@@ -270,6 +276,7 @@ def anchor(board: Board, intent: dict) -> tuple[Board, list[dict]]:
         if chosen is None:
             raise ValueError(f"mechanical/{ref}: no legal pose among the sampled positions and allowed orientations")
         fp.x, fp.y, fp.rotation, fp.locked = chosen.x, chosen.y, chosen.rotation, True
+        placed.placement_anchors[ref] = f"mechanical:{value['mode']}"
         results.append({"ref": ref, "mode": value["mode"], "position_mm": list(fp.position),
                         "angle_deg": fp.rotation, "side": fp.side, "source": claim["source"],
                         **({"region": value["region"]} if value["mode"] == "region" else {})})
@@ -312,6 +319,10 @@ def anchor(board: Board, intent: dict) -> tuple[Board, list[dict]]:
             rail_gap = max(clearance, 0.4)
             for r, rot, a, b, c, d in spans:
                 fp = placed.fp(r)
+                # File-locked or preserved footprints are immutable: never relocate via edge_rails.
+                if fp.locked or r in preserve:
+                    occupied[r] = courtyard_polygon(fp)
+                    continue
                 w_axis = (c - a) if horizontal else (d - b)
                 h_perp = (d - b) if horizontal else (c - a)
                 # Ensure body stays strictly inside board outline with at least 0.35 mm edge margin
