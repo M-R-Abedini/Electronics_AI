@@ -1699,6 +1699,7 @@ def _floorplan_metrics(board, intent: dict) -> dict:
         "via_gap_failed": vg["failed"],
         "hpwl_mm": round(hpwl_sig, 2),
         "pf_overflow": round(float(pf_m.get("total_overflow") or 0.0), 3),
+        "pf_unrouted": int(pf_m.get("unrouted_connections") or 0),
         "pf_rcost": round(float(pf_m.get("routability_cost") or 0.0), 2),
     }
 
@@ -1727,6 +1728,7 @@ def _floorplan_rank(info: dict, metrics: dict, audit: dict, *, baseline_metrics:
     # prevents a candidate with blown-out decap p90 or crystal loop from winning on cosmetic/geometric gains.
     electrical_bucket = round(_electrical_excess_mm(metrics), 1)
     esd_pen = 1 if (metrics.get("esd_max_mm") or 0.0) > 10.0 else 0
+    pf_unrouted = int(metrics.get("pf_unrouted") or 0)
     pro = float(metrics.get("placement_pro_score") or 0.0)
     # Precision, escape, electrical-relative, and Rust PathFinder global routability adjustment.
     pol_b = int(metrics.get("pad_polarity_backwards") or 0)
@@ -1764,11 +1766,13 @@ def _floorplan_rank(info: dict, metrics: dict, audit: dict, *, baseline_metrics:
         - min(5.0, 0.75 * vg_f)
         - min(12.0, 12.0 * blk_exit_rate)
     )
-    # Primary ranker: legality -> ESD safety -> electrical integrity bucket (decap + crystal)
-    # -> PathFinder+electrical+escape-adjusted Pro Score -> clear exits -> crossings -> decap p90 tail.
+    # Primary ranker: legality -> ESD safety -> hard keepout routability (pf_unrouted)
+    # -> electrical integrity bucket (decap + crystal) -> PathFinder+electrical+escape-adjusted Pro Score
+    # -> clear exits -> crossings -> decap p90 tail.
     return (
         *_legality_key(info),
         esd_pen,
+        pf_unrouted,
         electrical_bucket,
         -round(adj_pro, 2),
         -clr_exits,

@@ -207,3 +207,31 @@ def test_mcp_place_board_exposes_trial_route_select_and_floorplan_rooms() -> Non
     norm = pipeline.normalize_strategy({"trial_route_select": "auto", "floorplan_rooms": "on"})
     assert norm["trial_route_select"] == "auto"
     assert norm["floorplan_rooms"] == "on"
+
+
+def test_floorplan_rank_penalizes_physically_unrouted_keepout_stranding() -> None:
+    """A candidate with pf_unrouted=0 must strictly beat one with stranded nets across a keepout."""
+    legal = {"strict_violations": 0, "illegal_after_s5": [], "s4_failed": []}
+    audit = {"total": 10, "clear": 10}
+    base_m = {
+        "decap_p90_mm": 3.0,
+        "all_decap_p90_mm": 3.0,
+        "decap_median_mm": 2.0,
+        "crystal_ic_max_mm": None,
+        "crystal_load_max_mm": None,
+        "sensitive_hpwl_mm": None,
+        "placement_pro_score": 82.0,
+        "esd_max_mm": None,
+        "pad_polarity_backwards": 0,
+        "ic_fronts_blocked": 0,
+        "via_gap_failed": 0,
+        "hpwl_mm": 400.0,
+        "pf_overflow": 0.0,
+        "pf_unrouted": 0,
+        "pf_rcost": 80.0,
+        "crossings": 20,
+    }
+    stranded_m = {**base_m, "pf_unrouted": 3, "placement_pro_score": 95.0, "crossings": 5}
+    r_ok = pipeline._floorplan_rank(legal, base_m, audit, baseline_metrics=base_m)
+    r_bad = pipeline._floorplan_rank(legal, stranded_m, audit, baseline_metrics=base_m)
+    assert r_ok < r_bad, f"pf_unrouted=0 must beat pf_unrouted=3: ok={r_ok} vs bad={r_bad}"
