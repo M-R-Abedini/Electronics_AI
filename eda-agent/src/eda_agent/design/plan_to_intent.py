@@ -320,12 +320,12 @@ def design_plan_to_intent(
     crystals = [r for r, rl in mapped_roles.items() if rl == "crystal"]
     connectors = [r for r, rl in mapped_roles.items() if rl == "connector"]
 
-    def _pick_target(ref: str, candidates: list[str], preferred_nets: list[str]) -> tuple[str, str] | None:
+    def _pick_target(ref: str, candidates: list[str], preferred_nets: list[str]) -> tuple[str | None, str, list[str]] | None:
         if not candidates:
             return None
         p = part_by_ref[ref]
-        # Score candidates: shared non-GND net > same zone > same sheet > natural order
-        scored: list[tuple[int, int, int, tuple, str, str]] = []
+        # Score candidates: shared non-GND net > same zone > same sheet
+        scored: list[tuple[int, int, int, list, str, str]] = []
         for cand in candidates:
             if cand == ref:
                 continue
@@ -339,7 +339,12 @@ def design_plan_to_intent(
         if not scored:
             return None
         scored.sort()
-        return scored[0][4], scored[0][5]
+        best_tier = scored[0][:3]
+        tied = [row for row in scored if row[:3] == best_tier]
+        if len(tied) > 1:
+            # Ambiguous multi-IC tie on the same rail/zone/sheet: do NOT arbitrarily lock to U1 at 0.95!
+            return None, scored[0][5], [row[4] for row in tied]
+        return scored[0][4], scored[0][5], []
 
     # 2. Targets (resolving multi-IC ambiguity via zone/sheet/topology!)
     conv_passives = frozenset({
@@ -350,7 +355,7 @@ def design_plan_to_intent(
         non_gnd = [n for n in part_nets.get(ref, []) if not _is_gnd(n)]
         if board_net_names is not None:
             non_gnd = [n for n in non_gnd if n in board_net_names]
-        picked: tuple[str, str] | None = None
+        picked: tuple[str | None, str, list[str]] | None = None
         if role in conv_passives:
             picked = _pick_target(ref, converter_ics or all_ics, non_gnd)
         elif role in ("decap", "pin_cap"):
@@ -361,11 +366,20 @@ def design_plan_to_intent(
         elif role == "esd":
             picked = _pick_target(ref, connectors, non_gnd)
         if picked is not None:
-            t_ref, t_net = picked
-            t_val: dict[str, Any] = {"ref": t_ref, "net": t_net}
-            intent["parts"][ref]["target"] = model.claim(
-                t_val, "schematic", 0.95, ref=src_ref, confirmed=confirmed,
-            )
+            t_ref, t_net, tied_cands = picked
+            if t_ref is not None:
+                t_val: dict[str, Any] = {"ref": t_ref, "net": t_net}
+                intent["parts"][ref]["target"] = model.claim(
+                    t_val, "schematic", 0.95, ref=src_ref, confirmed=confirmed,
+                )
+            elif tied_cands:
+                intent["parts"][ref]["target"] = model.claim(
+                    {"ref": None, "net": t_net, "candidates": tied_cands},
+                    "schematic",
+                    0.35,
+                    ref=f"{src_ref}: ambiguous shared rail across {', '.join(tied_cands)}",
+                    confirmed=False,
+                )
 
     # 3. Nets (class + rail)
     nets_dict = intent.setdefault("nets", {})
@@ -491,7 +505,7 @@ def design_plan_to_intent(
     kept_questions: list[dict] = []
     for q in intent.get("questions") or ():
         q_ref = q.get("ref")
-        q_kind = q.get("kind") or ""
+        q_kind = q.get("about") or q.get("kind") or ""
         if q_ref and q_ref in intent["parts"]:
             p_claims = intent["parts"][q_ref]
             if "target" in q_kind and p_claims.get("target") and not model.is_uncertain(p_claims["target"]):

@@ -219,6 +219,24 @@ def validate(intent: dict, board: Board) -> dict:
         for r in val["refs"]:
             if r not in fps:
                 errors.append(f"chains/{val['name']}: {r} is not on the board")
+    for idx, item in enumerate(intent.get("pin_affinities", [])):
+        val = item["value"]
+        pa = str(val.get("pin_a") or "")
+        pb_s = str(val.get("pin_b") or "")
+        if pa == pb_s:
+            errors.append(f"pin_affinities/{idx}: pin_a and pin_b must differ ({pa})")
+            continue
+        for key, spec in (("pin_a", pa), ("pin_b", pb_s)):
+            if "." not in spec:
+                errors.append(f"pin_affinities/{idx}: {key} '{spec}' must have REF.PIN format")
+                continue
+            ref_p, pad_num = spec.split(".", 1)
+            if ref_p not in fps:
+                errors.append(f"pin_affinities/{idx}: {key} footprint '{ref_p}' is not on the board")
+            else:
+                pad_nums = {str(p.number) for p in fps[ref_p].pads}
+                if pad_num not in pad_nums:
+                    errors.append(f"pin_affinities/{idx}: {key} pad '{pad_num}' does not exist on {ref_p}")
     for item in intent.get("matched_pairs", []):
         val = item["value"]
         if val["ref_a"] == val["ref_b"]:
@@ -254,6 +272,7 @@ def validate(intent: dict, board: Board) -> dict:
         + list(intent.get("mechanical", {}).values())
         + intent.get("custom_repulsions", [])
         + intent.get("custom_affinities", [])
+        + intent.get("pin_affinities", [])
         + intent.get("net_layer_rules", [])
         + intent.get("waivers", [])
         + intent.get("edge_rails", [])

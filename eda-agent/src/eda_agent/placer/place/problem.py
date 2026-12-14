@@ -1298,13 +1298,24 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
             part_pins.setdefault((fp.ref, pad.net), []).append((str(pad.number), len(pb.pins)))
             pb.pins.append((i, lx, ly))
     intent_nets = (intent or {}).get("nets", {})
-    _PRIORITY_NET_CLASSES = frozenset({"DIFF_PAIR", "RF", "CLOCK", "SW_NODE"})
+    _NET_CLASS_MULTIPLIER = {
+        "SENSITIVE_ANALOG": 2.5,
+        "POWER_HIGH_CURRENT": 2.2,
+        "SW_NODE": 2.2,
+        "DIFF_PAIR": 1.5,
+        "RF": 1.5,
+        "CLOCK": 1.5,
+    }
     for net, pins in sorted(pin_of.items()):
         if len(pins) < 2 or is_ground_net(net):
             continue
         plane = net in planes
-        net_cls = ((intent_nets.get(net, {}).get("class") or {}).get("value")) or "GENERAL"
-        w = WEIGHT_PLANE_NET if plane else (1.5 * WEIGHT_SIGNAL if (floorplan and net_cls in _PRIORITY_NET_CLASSES) else WEIGHT_SIGNAL)
+        cls_claim = intent_nets.get(net, {}).get("class")
+        net_cls = (cls_claim or {}).get("value") or "GENERAL"
+        mult = _NET_CLASS_MULTIPLIER.get(net_cls, 1.0)
+        # Honor authoritative/hard net classes even when floorplan=False; honor motif classes when floorplan=True.
+        apply_mult = mult > 1.0 and (floorplan or model.is_hard(cls_claim))
+        w = WEIGHT_PLANE_NET if plane else ((mult * WEIGHT_SIGNAL) if apply_mult else WEIGHT_SIGNAL)
         pb.nets.append((pins, w, not plane))
         pb.net_names.append(net)
     parts = (intent or {}).get("parts", {})
@@ -1628,13 +1639,56 @@ def build(board: Board, *, side_policy: str = "expert", intent: dict | None = No
             w_aff = float(aval.get("weight", 3.0))
             if not model.is_hard(ac):
                 w_aff *= 0.5
-            pins_b = [aff_center_pin[rb] for rb in aval.get("refs_b", ()) if rb in aff_center_pin]
-            if not pins_b:
+            refs_b = [rb for rb in aval.get("refs_b", ()) if rb in aff_center_pin]
+            if not refs_b:
                 continue
             for ra in aval.get("refs_a", ()):
-                pa = aff_center_pin.get(ra)
-                if pa is not None:
-                    pb.affinities.append(([pa, *pins_b], w_aff))
+                if ra not in aff_center_pin:
+                    continue
+                # If ra and rb share direct non-ground signal nets, pull those exact pins so
+                # orientation aligns naturally; fall back to center pins otherwise.
+                bound_shared = False
+                fa = board.fp(ra)
+                for rb in refs_b:
+                    if rb == ra:
+                        continue
+                    shared_sig = sorted(n for n in (fa.nets & board.fp(rb).nets) if n and not is_ground_net(n))
+                    if 1 <= len(shared_sig) <= 4:
+                        per_net_w = w_aff / len(shared_sig)
+                        for sn in shared_sig:
+                            pa_list = [idx for _num, idx in part_pins.get((ra, sn), ())]
+                            pb_list = [idx for _num, idx in part_pins.get((rb, sn), ())]
+                            if pa_list and pb_list:
+                                pb.affinities.append(([pa_list[0], *pb_list], per_net_w))
+                                bound_shared = True
+                if not bound_shared:
+                    pins_b = [aff_center_pin[rb] for rb in refs_b if rb != ra]
+                    if pins_b:
+                        pb.affinities.append(([aff_center_pin[ra], *pins_b], w_aff))
+    if (intent or {}).get("pin_affinities"):
+        # Build exact (ref, pad_number) -> pb.pins index lookup (including un-netted pads if needed)
+        exact_pad_pin: dict[tuple[str, str], int] = {}
+        for (pref, _pnet), plist in part_pins.items():
+            for pnum, pidx in plist:
+                exact_pad_pin.setdefault((pref, str(pnum)), pidx)
+        for pac in intent.get("pin_affinities", []):
+            if model.is_uncertain(pac):
+                continue
+            pval = pac.get("value") or {}
+            pa_s = str(pval.get("pin_a") or "")
+            pb_s = str(pval.get("pin_b") or "")
+            if "." not in pa_s or "." not in pb_s:
+                continue
+            ra, pna = pa_s.split(".", 1)
+            rb, pnb = pb_s.split(".", 1)
+            idx_a = exact_pad_pin.get((ra, pna))
+            idx_b = exact_pad_pin.get((rb, pnb))
+            if idx_a is None or idx_b is None or idx_a == idx_b:
+                continue
+            w_pa = float(pval.get("weight", 4.0))
+            if not model.is_hard(pac):
+                w_pa *= 0.5
+            pb.affinities.append(([idx_a, idx_b], w_pa))
     for o in board.outline:
         pb.outers.append([tuple(p) for p in o.outer])
         pb.holes += [[tuple(p) for p in h] for h in o.holes]

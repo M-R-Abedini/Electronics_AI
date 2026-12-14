@@ -960,7 +960,15 @@ class Inference:
                 net_to_nc[n.name] = nc
         return net_to_nc, def_w
 
-    def nets(self, pair_claims: list[dict] | None = None) -> dict:
+    def nets(
+        self,
+        pair_claims: list[dict] | None = None,
+        *,
+        kelvin_nets: set[str] | None = None,
+        power_trunk_nets: set[str] | None = None,
+    ) -> dict:
+        from ..eval.emc_safety import _PRECISION_AFE_NET_RE
+
         out = {}
         xtal = self.crystal_nets()
         net_to_nc, def_w = self._netclass_map()
@@ -969,14 +977,20 @@ class Inference:
             if not model.is_uncertain(pc):
                 dp_nets.add(pc["value"]["positive"])
                 dp_nets.add(pc["value"]["negative"])
+        kelvin_set = kelvin_nets or set()
+        trunk_set = power_trunk_nets or set()
         for net in sorted(self.f.on_net, key=natural_key):
             rail = "ground" if net in self.f.grounds else "power" if net in self.f.rails else "signal"
             nc = net_to_nc.get(net)
             nc_name = nc.name if nc is not None else ""
             if net in self.sw_nets:
                 cls, conf, why = "SW_NODE", 0.95, "converter switch node"
+            elif net in kelvin_set:
+                cls, conf, why = "SENSITIVE_ANALOG", 0.85, "4-terminal shunt Kelvin sense pair"
             elif net in self.control_nets or net in xtal:
                 cls, conf, why = "SENSITIVE_ANALOG", 0.85, "converter control or crystal net"
+            elif rail == "signal" and len(self.f.on_net[net]) >= 2 and not net.lower().startswith("unconnected-") and _PRECISION_AFE_NET_RE.search(net):
+                cls, conf, why = "SENSITIVE_ANALOG", 0.80, "precision analog/metrology net"
             elif nc is not None and self._NC_RF.search(nc_name):
                 cls, conf, why = "RF", 0.9, f"board netclass {nc_name}"
             elif net in dp_nets or (nc is not None and self._NC_DIFF.search(nc_name) and rail == "signal"):
@@ -986,11 +1000,13 @@ class Inference:
             elif rail == "signal" and self._CLK_NET.search(net):
                 cls, conf, why = "CLOCK", 0.8, "clock net name"
             elif (
-                any(net in (r.inputs | r.outputs) for r in self.regs.values() if r.role == "converter_ic")
+                net in trunk_set
+                or any(net in (r.inputs | r.outputs) for r in self.regs.values() if r.role == "converter_ic")
                 or (rail == "power" and nc is not None and (self._NC_PWR.search(nc_name) or nc.track_width >= 2.0 * def_w))
             ):
-                cls, conf, why = "POWER_HIGH_CURRENT", (0.85 if nc is not None else 0.6), (
-                    f"board netclass {nc_name}" if nc is not None else "converter input or output (current not known)"
+                cls, conf, why = "POWER_HIGH_CURRENT", (0.85 if (nc is not None or net in trunk_set) else 0.6), (
+                    f"board netclass {nc_name}" if nc is not None
+                    else ("power switch/shunt high-current trunk" if net in trunk_set else "converter input or output (current not known)")
                 )
             else:
                 cls, conf, why = "GENERAL", 0.5, "no rule"
@@ -1126,6 +1142,191 @@ class Inference:
                               "members": sorted({t, *members}, key=natural_key)}, MOTIF, 0.8, ref="grouped by target"))
         return out
 
+    def kelvin_and_power_topology(self) -> tuple[set[str], set[str], list[dict]]:
+        """Structurally infer 4-terminal Kelvin shunts and high-current power-switch trunks.
+
+        Operates purely on pad/netlist topology (never component names):
+        - Any 4-pad resistor (R/RS/SH) whose 2 private low-fanout nets connect directly to
+          a sense IC emits Kelvin SENSITIVE_ANALOG nets, exact pin_affinities, and classifies
+          its remaining non-ground heavy nets as POWER_HIGH_CURRENT.
+        - Any power semiconductor (Q with power package or large pad >= 10 mm^2) sharing a
+          non-ground net with a terminal/fuse/shunt/inductor marks that trunk POWER_HIGH_CURRENT.
+        """
+        from ..eval.emc_safety import (
+            _POWER_SEMI_PKG_RE,
+            _POWER_SHUNT_RE,
+            is_terminal_block,
+        )
+
+        kelvin_nets: set[str] = set()
+        power_trunks: set[str] = set()
+        pin_affinities: list[dict] = []
+        seen_pa: set[tuple[str, str]] = set()
+        board = self.f.board
+        by_ref = {fp.ref: fp for fp in board.footprints}
+
+        # Map each net -> list of (ref, pad_number, pad)
+        net_pad_refs: dict[str, list[tuple[str, str, object]]] = defaultdict(list)
+        for fp in board.footprints:
+            for pad in fp.pads:
+                if pad.net:
+                    net_pad_refs[pad.net].append((fp.ref, str(pad.number), pad))
+
+        # 1. Structural 4-terminal Kelvin shunt detection
+        shunt_refs: set[str] = set()
+        for fp in sorted(board.footprints, key=lambda f: natural_key(f.ref)):
+            if fp.prefix not in ("R", "RS", "SH"):
+                continue
+            desc = f"{fp.value} {fp.lib_id} {fp.description}"
+            is_4t = len(fp.pads) == 4 and len({p.net for p in fp.pads if p.net}) >= 3
+            if not (is_4t or bool(_POWER_SHUNT_RE.search(desc))):
+                continue
+            shunt_refs.add(fp.ref)
+            if not is_4t:
+                continue
+            # Identify private 2-to-3-part sense nets connected to a single IC
+            ic_sense_pairs: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+            for pad in fp.pads:
+                net = pad.net
+                if not net or net in self.f.grounds:
+                    continue
+                other_refs = {r for r, _pn, _p in net_pad_refs[net] if r != fp.ref}
+                if 1 <= len(other_refs) <= 2:
+                    for oref in sorted(other_refs, key=natural_key):
+                        ofp = by_ref.get(oref)
+                        if ofp is not None and ofp.prefix in ("U", "IC") and 4 <= len(ofp.pads) <= 32:
+                            ic_pads = [pn for r, pn, _p in net_pad_refs[net] if r == oref]
+                            if len(ic_pads) == 1:
+                                ic_sense_pairs[oref].append((net, str(pad.number), ic_pads[0]))
+            sense_nets_here: set[str] = set()
+            for oref, pairs in sorted(ic_sense_pairs.items(), key=lambda kv: natural_key(kv[0])):
+                if len(pairs) == 2:
+                    for net, sp_num, ic_pnum in pairs:
+                        kelvin_nets.add(net)
+                        sense_nets_here.add(net)
+                        pa_a, pa_b = f"{fp.ref}.{sp_num}", f"{oref}.{ic_pnum}"
+                        pk = (min(pa_a, pa_b), max(pa_a, pa_b))
+                        if pk not in seen_pa:
+                            seen_pa.add(pk)
+                            pin_affinities.append(
+                                claim(
+                                    {"pin_a": pa_a, "pin_b": pa_b, "weight": 5.0, "reason": "4-terminal Kelvin sense pair"},
+                                    MOTIF,
+                                    0.85,
+                                    ref=f"4-terminal Kelvin shunt {fp.ref} -> {oref}",
+                                )
+                            )
+            # Non-sense, non-ground pads on the 4-terminal shunt carry high current
+            for pad in fp.pads:
+                net = pad.net
+                if net and net not in self.f.grounds and net not in sense_nets_here:
+                    power_trunks.add(net)
+
+        # 2. High-current power-switch trunks (Q -> shunt / fuse / terminal block / inductor)
+        heavy_partner_refs = set(shunt_refs)
+        for fp in board.footprints:
+            if (
+                fp.prefix in ("F", "L", "T", "TR")
+                or is_terminal_block(fp)
+                or (
+                    fp.prefix in ("J", "TB")
+                    and any(p.drill and max(float(p.drill[0]), float(p.drill[1])) >= 1.2 for p in fp.pads)
+                )
+            ):
+                heavy_partner_refs.add(fp.ref)
+
+        for fp in sorted(board.footprints, key=lambda f: natural_key(f.ref)):
+            if fp.prefix != "Q":
+                continue
+            desc = f"{fp.value} {fp.lib_id}"
+            max_pad_area = max((float(p.size[0]) * float(p.size[1]) for p in fp.pads), default=0.0)
+            if not (_POWER_SEMI_PKG_RE.search(desc) or max_pad_area >= 10.0):
+                continue
+            for net in sorted(fp.nets, key=natural_key):
+                if not net or net in self.f.grounds or net in kelvin_nets:
+                    continue
+                partners = {r for r, _pn, _p in net_pad_refs[net] if r != fp.ref}
+                if partners & heavy_partner_refs:
+                    power_trunks.add(net)
+
+        return kelvin_nets, power_trunks, pin_affinities
+
+    def chains(self) -> list[dict]:
+        """Extract clean directed series signal/power chains (>= 3 parts) from 2-part net hops."""
+        board = self.f.board
+        by_ref = {fp.ref: fp for fp in board.footprints}
+        adj: dict[str, set[str]] = defaultdict(set)
+        shunt_tee_roles = frozenset({"decap", "bulk_cap", "esd", "test_point", "crystal_load_cap"})
+        for net, refs in self.f.on_net.items():
+            if net in self.f.grounds or net in self.f.rails:
+                continue
+            rset = {item[0] if isinstance(item, tuple) else item for item in refs}
+            # Allow a parallel ESD/TVS/decap/MOV tee to hang off a 2-part series hop without breaking the chain
+            non_tee = sorted(
+                (
+                    r for r in rset
+                    if ((self.parts.get(r) or {}).get("role") or {}).get("value") not in shunt_tee_roles
+                    and not (by_ref.get(r) is not None and by_ref[r].prefix in ("RV", "TP"))
+                ),
+                key=natural_key,
+            )
+            if len(non_tee) == 2:
+                a, b = non_tee
+                adj[a].add(b)
+                adj[b].add(a)
+
+        def _is_endpoint(ref: str) -> bool:
+            role = ((self.parts.get(ref) or {}).get("role") or {}).get("value") or ""
+            fp = by_ref.get(ref)
+            if fp is None:
+                return False
+            return role in ("connector", "ic", "converter_ic", "linear_regulator", "power_switch") or len(fp.pads) >= 4
+
+        def _is_series_link(ref: str) -> bool:
+            role = ((self.parts.get(ref) or {}).get("role") or {}).get("value") or ""
+            fp = by_ref.get(ref)
+            if fp is None:
+                return False
+            if role in ("decap", "bulk_cap", "crystal", "crystal_load_cap"):
+                return False
+            return len(fp.pads) == 2 or fp.prefix in ("F", "R", "RS", "L", "FB", "D")
+
+        chains_out: list[dict] = []
+        seen_seq: set[tuple[str, ...]] = set()
+        for start in sorted(by_ref, key=natural_key):
+            if not _is_endpoint(start):
+                continue
+            for nxt in sorted(adj.get(start, ()), key=natural_key):
+                if not _is_series_link(nxt):
+                    continue
+                seq = [start, nxt]
+                prev, cur = start, nxt
+                while len(seq) < 6:
+                    cands = [nb for nb in sorted(adj.get(cur, ()), key=natural_key) if nb != prev and nb not in seq]
+                    if len(cands) != 1:
+                        break
+                    nb = cands[0]
+                    seq.append(nb)
+                    if _is_endpoint(nb):
+                        break
+                    if not _is_series_link(nb):
+                        break
+                    prev, cur = cur, nb
+                if len(seq) >= 3 and _is_endpoint(seq[-1]) and seq[0] != seq[-1]:
+                    canon_seq = tuple(seq) if natural_key(seq[0]) <= natural_key(seq[-1]) else tuple(reversed(seq))
+                    if canon_seq not in seen_seq:
+                        seen_seq.add(canon_seq)
+                        cname = f"series_{canon_seq[0]}_{canon_seq[-1]}"
+                        chains_out.append(
+                            claim(
+                                {"name": cname, "refs": list(canon_seq), "weight": 2.0},
+                                MOTIF,
+                                0.75,
+                                ref="2-pin series signal/power chain from netlist",
+                            )
+                        )
+        return chains_out[:24]
+
 
 def _parse_ohms(value: str) -> float | None:
     m = re.match(r"^\s*(\d+(?:[.,]\d+)?)\s*([RkKmM]?)(\d*)", value)
@@ -1136,7 +1337,7 @@ def _parse_ohms(value: str) -> float | None:
 
 
 def _infer_power_w(board: Board, parts: dict[str, dict]) -> dict[str, dict]:
-    """Conservative baseline power dissipation (W) for detected hot power semiconductors/shunts."""
+    """Advisory baseline power dissipation (W) flagged uncertain (conf=0.45) for datasheet confirmation (P5)."""
     from ..eval.emc_safety import classify_instrumentation_thermal_parts
 
     _analog, hot_refs = classify_instrumentation_thermal_parts(board, {"parts": parts})
@@ -1149,13 +1350,13 @@ def _infer_power_w(board: Board, parts: dict[str, dict]) -> dict[str, dict]:
         if fp is None:
             continue
         if fp.prefix == "Q":
-            out[ref] = claim(0.65, MOTIF, 0.75, ref="power transistor package thermal dissipation")
+            out[ref] = claim(0.65, MOTIF, 0.45, ref="unverified power transistor estimate (confirm from datasheet)")
         elif fp.prefix in ("T", "TR", "BR"):
-            out[ref] = claim(1.0, MOTIF, 0.75, ref="high-power magnetic/rectifier package dissipation")
-        elif fp.prefix == "R":
-            out[ref] = claim(0.5, MOTIF, 0.75, ref="power shunt/resistor thermal dissipation")
+            out[ref] = claim(1.0, MOTIF, 0.45, ref="unverified magnetic/rectifier estimate (confirm from datasheet)")
+        elif fp.prefix in ("R", "RS", "SH"):
+            out[ref] = claim(0.5, MOTIF, 0.45, ref="unverified power shunt estimate (confirm from I^2*R)")
         else:
-            out[ref] = claim(0.75, MOTIF, 0.75, ref="power converter/switcher thermal dissipation")
+            out[ref] = claim(0.75, MOTIF, 0.45, ref="unverified converter estimate (confirm from datasheet)")
     return out
 
 
@@ -1164,6 +1365,8 @@ def draft(board: Board) -> dict:
     inf = Inference(board)
     inf.run()
     pair_claims = inf.pairs(board)
+    kelvin_nets, power_trunks, pin_affs = inf.kelvin_and_power_topology()
+    chain_claims = inf.chains()
     intent = {
         "schema": model.SCHEMA, "schema_version": model.SCHEMA_VERSION,
         "board": {"name": board.name, "sha256": board.source.get("sha256") or (
@@ -1171,9 +1374,16 @@ def draft(board: Board) -> dict:
                   "path": board.source.get("path", "")},
         "policies": {"side_policy": claim("expert", "board", 0.9, ref="default: keep every part's side (P2)"),
                      "stackup": claim(board.stackup.policy, "board", 0.9, ref="stackup policy from the board (S0)")},
-        "parts": inf.parts, "nets": inf.nets(pair_claims), "diff_pairs": pair_claims, "blocks": inf.blocks(),
+        "parts": inf.parts,
+        "nets": inf.nets(pair_claims, kelvin_nets=kelvin_nets, power_trunk_nets=power_trunks),
+        "diff_pairs": pair_claims,
+        "blocks": inf.blocks(),
         "power_w": _infer_power_w(board, inf.parts),
     }
+    if pin_affs:
+        intent["pin_affinities"] = pin_affs
+    if chain_claims:
+        intent["chains"] = chain_claims
     intent["questions"] = questions(intent)
     return intent
 
@@ -1193,6 +1403,10 @@ def questions(intent: dict) -> list[dict]:
             out.append({"ref": ref, "about": "target", "draft": role, "critical": crit,
                         "candidates": tv.get("candidates", []), "net": tv.get("net"),
                         "why": target["source"].get("ref", "")})
+    for ref, pw_claim in (intent.get("power_w") or {}).items():
+        if model.is_uncertain(pw_claim):
+            out.append({"ref": ref, "about": "power_w", "draft": pw_claim.get("value"), "critical": False,
+                        "why": pw_claim.get("source", {}).get("ref", "confirm power dissipation from datasheet")})
     for pair in intent.get("diff_pairs", []):
         if model.is_uncertain(pair):
             out.append({"pair": [pair["value"]["positive"], pair["value"]["negative"]], "about": "diff_pair",

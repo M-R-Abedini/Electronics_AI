@@ -70,6 +70,11 @@
       "type": "array",
       "items": {"$ref": "#/$defs/affinity_claim"}
     },
+    "pin_affinities": {
+      "description": "Exact pin-to-pin attraction constraints (REF.PIN to REF.PIN) for Kelvin sense pairs, surge paths, or matched pad orientation (never raw coordinates).",
+      "type": "array",
+      "items": {"$ref": "#/$defs/pin_affinity_claim"}
+    },
     "net_layer_rules": {
       "description": "Per-net allowed copper layers and optional minimum trace width enforced at DSN class scope.",
       "type": "array",
@@ -251,6 +256,16 @@
         "properties": {
           "refs_a": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
           "refs_b": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+          "weight": {"type": "number", "minimum": 0.5, "maximum": 30.0},
+          "reason": {"type": "string"}
+        }}}}]
+    },
+    "pin_affinity_claim": {
+      "allOf": [{"$ref": "#/$defs/claim"}, {"properties": {"value": {
+        "type": "object", "required": ["pin_a", "pin_b", "weight"], "additionalProperties": false,
+        "properties": {
+          "pin_a": {"type": "string", "pattern": "^[^.\\s]+\\.[^.\\s]+$"},
+          "pin_b": {"type": "string", "pattern": "^[^.\\s]+\\.[^.\\s]+$"},
           "weight": {"type": "number", "minimum": 0.5, "maximum": 30.0},
           "reason": {"type": "string"}
         }}}}]

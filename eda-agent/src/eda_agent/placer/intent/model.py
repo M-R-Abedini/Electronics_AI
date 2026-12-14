@@ -183,6 +183,20 @@ def canonical(intent: dict) -> dict:
                 float(c["value"]["weight"]),
             ),
         )
+    if "pin_affinities" in doc:
+        for item in doc["pin_affinities"]:
+            v = item["value"]
+            a, b = str(v["pin_a"]), str(v["pin_b"])
+            if natural_key(b) < natural_key(a):
+                v["pin_a"], v["pin_b"] = b, a
+        doc["pin_affinities"] = sorted(
+            doc["pin_affinities"],
+            key=lambda c: (
+                natural_key(c["value"]["pin_a"]),
+                natural_key(c["value"]["pin_b"]),
+                float(c["value"]["weight"]),
+            ),
+        )
     if "net_layer_rules" in doc:
         for item in doc["net_layer_rules"]:
             item["value"]["allowed_layers"] = _sorted_unique(item["value"]["allowed_layers"])

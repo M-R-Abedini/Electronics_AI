@@ -111,7 +111,7 @@ _POWER_SHUNT_RE = re.compile(
 _PASSIVE_PREFIXES = ("R", "RV", "VR", "C", "L", "FB")
 
 _PRECISION_AFE_NET_RE = re.compile(
-    r"(?:^|[/_-])(AIN_?[PN\d]*|RTD_?.*|PT100_?.*|REF_?[PN]|VREF\w*|LOADCELL\w*|BRIDGE_?[PN]|THERM\w*|SHUNT_?[PN]|KELVIN\w*)(?:$|[/_-])",
+    r"(?:^|[/_-])(AIN_?[PN\d]*|RTD_?.*|PT100_?.*|REF_?[PN]|(?:V|DAC_?|ADC_?|I)REF\w*|LOADCELL\w*|BRIDGE_?[PN]|THERM\w*|SHUNT_?[PN]|KELVIN\w*)(?:$|[/_-])",
     re.IGNORECASE,
 )
 
