@@ -112,7 +112,7 @@ flowchart LR
 
 - **OS:** Windows (full KiCad 10 + Altium Designer support) or Linux (KiCad / Python / Rust core)
 - **Runtime:** Python 3.12 (or [Pixi](https://pixi.sh/))
-- **EDA (use either or both):** KiCad 10 + Java 21+ / Freerouting 2.5.0 for the KiCad engine; licensed Altium Designer (tested live on Altium Designer 26) for the Altium bridge
+- **EDA (use either or both):** KiCad 10 + Java 25+ / Freerouting 2.6.0 for the KiCad engine; licensed Altium Designer (tested live on Altium Designer 26) for the Altium bridge
 - **Optional Rust acceleration:** Rust toolchain + `maturin` to compile `crates/placer-core`
 
 ### Option A: KiCad-First Setup (Claude Code, Codex, Antigravity)
@@ -125,7 +125,7 @@ Set-Location Electronics_AI
 # Replace `all` with `claude-code`, `codex`, or `antigravity` for a single client
 pixi run python scripts/plugin_runtime.py --client all setup-kicad
 
-# Verify KiCad 10, Freerouting 2.5.0 (SHA-256), Java, Rust placer_core, and client configs
+# Verify KiCad 10, Freerouting 2.6.0 (SHA-256), Java, Rust placer_core, and client configs
 pixi run python scripts/plugin_runtime.py doctor
 ```
 

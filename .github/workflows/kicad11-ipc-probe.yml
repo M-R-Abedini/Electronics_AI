@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       route:
-        description: "Route the exported DSN with Freerouting 2.5.0 and test ImportSpecctraSession"
+        description: "Route the exported DSN with Freerouting 2.6.0 and test ImportSpecctraSession"
         type: boolean
         default: true
 permissions:
@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 60
     continue-on-error: true
     env:
-      FREEROUTING_SHA256: f6f51bb02245e8e717f9359bd260cc9c5c0b1bc0acc8b7cb2cd5b8ffeb5de3c7
+      FREEROUTING_SHA256: a2929fe37767a71d119f52ac99a1615a9aa2b0538742fa514ddafd72a7785729
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-python@v7
@@ -59,12 +59,12 @@ jobs:
         if: ${{ inputs.route }}
         with:
           distribution: temurin
-          java-version: '21'
-      - name: Fetch Freerouting 2.5.0 (pinned hash)
+          java-version: '25'
+      - name: Fetch Freerouting 2.6.0 (pinned hash)
         if: ${{ inputs.route }}
         shell: pwsh
         run: |
-          Invoke-WebRequest -UseBasicParsing https://github.com/freerouting/freerouting/releases/download/v2.5.0/freerouting-2.5.0.jar -OutFile "$env:RUNNER_TEMP\freerouting.jar"
+          Invoke-WebRequest -UseBasicParsing https://github.com/freerouting/freerouting/releases/download/v2.6.0/freerouting-2.6.0.jar -OutFile "$env:RUNNER_TEMP\freerouting.jar"
           $h = (Get-FileHash "$env:RUNNER_TEMP\freerouting.jar" -Algorithm SHA256).Hash.ToLower()
           if ($h -ne $env:FREEROUTING_SHA256) { throw "freerouting hash $h does not match the pin" }
       - name: Run the probe on the nightly's pic_programmer demo

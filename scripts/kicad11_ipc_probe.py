@@ -308,7 +308,7 @@ class Probe:
                 res = subprocess.run(
                     [self.args.java, "-Djava.awt.headless=true", "-jar", self.args.freerouting_jar, "-de", str(dsn),
                      "-do", str(ses), "-mp", str(self.args.passes), f"--user_data_path={self.work / 'fr'}",
-                     "--gui.enabled=false", "--api_server.enabled=false", "--mcp_server.enabled=false", "-da",
+                     "--gui.enabled=false", "--api_server.enabled=false", "--mcp_server.enabled=false",
                      "--usage_and_diagnostic_data.disable_analytics=true", "--profile.allow_telemetry=false"],
                     capture_output=True, text=True, timeout=self.args.route_timeout, check=False)
                 return {"dsn": dsn.name, "returncode": res.returncode, "ses_bytes": ses.stat().st_size

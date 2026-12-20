@@ -61,6 +61,6 @@ Consolidated physical layout, RF mixed-signal, PDN via sizing, and mechanical DF
 | :--- | :--- | :--- |
 | **Full-Board Placement & Floorplanning** | **`placer__place_board(floorplan=true, ...)`** | Deterministic Rust SA + PathFinder + HV/thermal repulsions + legality gates. |
 | **Mains HV, BGA Fanout, SMD GND Taps & Diff Pairs** | **`S6a` (`s6a=true`) + Locked Pre-Route Copper (`strip="unlocked"`)** | Preserves heavy designer copper, routes outer-layer HV first, matches diff skew `<= 0.15 mm`. |
-| **General Multi-Layer Routing & Healing** | **`Freerouting 2.5.0` inside `placer__place_board(route=true)`** | DSN plane exclusion, `.kicad_dru` class rules, `sanitize`, thermal & mask healing, KiCad DRC sign-off. |
+| **General Multi-Layer Routing & Healing** | **`Freerouting 2.6.0` inside `placer__place_board(route=true)`** | DSN plane exclusion, `.kicad_dru` class rules, `sanitize`, thermal & mask healing, KiCad DRC sign-off. |
 | **Targeted ECO / Local Refinement** | **`placer__place_cluster(preserve_routing="outside_cluster")` / `placer__refine`** | Safe local optimization with equal-budget A/B verification (`-5.0` Pro Score guardrail). |
 | **Auxiliary Calculators / Visuals** | **`trace_calc.py`, `render_3d.py`, `verify_layout_physics.py`** | Optional offline calculators and extra raytraced/physics checks supplementing `placer__gallery`. |

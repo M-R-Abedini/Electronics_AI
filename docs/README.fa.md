@@ -88,7 +88,7 @@ Set-Location Electronics_AI
 # پیکربندی KiCad، ثبت MCP و همگام‌سازی اسکیل واحد و ۷ دستور (برای یک کلاینت خاص: claude-code / codex / antigravity)
 pixi run python scripts/plugin_runtime.py --client all setup-kicad
 
-# بررسی سلامت محیط (KiCad 10، Freerouting 2.5.0، Java، Rust placer_core و کلاینت‌ها)
+# بررسی سلامت محیط (KiCad 10، Freerouting 2.6.0، Java، Rust placer_core و کلاینت‌ها)
 pixi run python scripts/plugin_runtime.py doctor
 
 # بررسی نسخه جدید و بروزرسانی ایمن (پشتیبانی از --check، --dry-run، --rollback و --prune-duplicates)

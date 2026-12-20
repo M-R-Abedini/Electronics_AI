@@ -20,7 +20,7 @@ pixi run python scripts/plugin_runtime.py --client antigravity setup-kicad
 # یا همه‌ی کلاینت‌ها به‌صورت یکجا:
 pixi run python scripts/plugin_runtime.py --client all setup-kicad
 
-# 2. بررسی آمادگی محیط (KiCad 10.0.8، Freerouting 2.5.0، Java، Rust placer_core و اسکیل‌های هر ۳ کلاینت)
+# 2. بررسی آمادگی محیط (KiCad 10.0.8، Freerouting 2.6.0، Java، Rust placer_core و اسکیل‌های هر ۳ کلاینت)
 pixi run python scripts/plugin_runtime.py doctor
 
 # 3. (اختیاری) همگام‌سازی مجدد اسکیل واحد و ۷ دستور چت برای یک کلاینت خاص یا همه کلاینت‌ها

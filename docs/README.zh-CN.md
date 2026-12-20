@@ -35,7 +35,7 @@ Set-Location Electronics_AI
 # 配置 KiCad 后端、注册 MCP 并同步统一技能与 7 个命令（支持 claude-code / codex / antigravity / all）
 pixi run python scripts/plugin_runtime.py --client all setup-kicad
 
-# 检查 KiCad 10、Freerouting 2.5.0、Java、Rust placer_core 与客户端配置
+# 检查 KiCad 10、Freerouting 2.6.0、Java、Rust placer_core 与客户端配置
 pixi run python scripts/plugin_runtime.py doctor
 ```
 

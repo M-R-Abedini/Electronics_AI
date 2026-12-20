@@ -328,7 +328,7 @@ def test_dsn_restrict_power_hv_outer_layers():
 """
     updated, restricted = dsn.restrict_power_hv_outer_layers(sample_dsn, board)
     assert set(restricted) == {"/AUX/AC_L", "/AUX/HV_BUS", "/AUX/FLY_DRAIN"}
-    # Specctra DSN / Freerouting v2.5 requires (use_layer ...) inside (class ... (circuit ...))!
+    # Specctra DSN / Freerouting v2.6 requires (use_layer ...) inside (class ... (circuit ...))!
     assert "(use_layer F.Cu B.Cu)" in updated
     # Low-current sense & inner-plane GND must NOT be restricted
     assert "/AUX/V_SENSE_MID" not in restricted

@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from subprocess import CompletedProcess
 
 import pytest
 from eda_agent.placer import toolchain
 
 
-def test_freerouting_discovers_user_shared_tools_dir(tmp_path, monkeypatch):
+def test_freerouting_discovers_user_shared_tools_and_skips_old_java(tmp_path, monkeypatch):
     """Freerouting JAR placed in ~/.electronics_ai/tools/freerouting/ is found without env vars."""
     toolchain.freerouting.cache_clear()
     fake_jar_bytes = b"fake-freerouting-jar-for-unit-test"
@@ -24,7 +25,9 @@ def test_freerouting_discovers_user_shared_tools_dir(tmp_path, monkeypatch):
 
     monkeypatch.delenv("ELECTRONICS_AI_FREEROUTING_JAR", raising=False)
     monkeypatch.delenv("ELECTRONICS_AI_PLUGIN_DATA", raising=False)
-    monkeypatch.delenv("ELECTRONICS_AI_JAVA", raising=False)
+    old_java = tmp_path / java_bin.name
+    old_java.touch()
+    monkeypatch.setenv("ELECTRONICS_AI_JAVA", str(old_java))
     monkeypatch.delenv("CONDA_PREFIX", raising=False)
     monkeypatch.setenv("JAVA_HOME", str(java_home))
     monkeypatch.setattr(toolchain, "RUNTIME_DIR", tmp_path / "nonexistent_runtime")
@@ -34,7 +37,9 @@ def test_freerouting_discovers_user_shared_tools_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(
         toolchain.subprocess,
         "run",
-        lambda *a, **kw: type("R", (), {"stdout": "", "stderr": 'openjdk version "25.0.0"\n'})(),
+        lambda args, **kw: CompletedProcess(
+            args, 0, "", f'openjdk version "{21 if args[0] == str(old_java) else 25}.0.0"\n'
+        ),
     )
 
     try:
@@ -49,7 +54,7 @@ def test_freerouting_discovers_user_shared_tools_dir(tmp_path, monkeypatch):
 
 def test_freerouting_rejects_sha256_mismatch(tmp_path, monkeypatch):
     toolchain.freerouting.cache_clear()
-    bad_jar = tmp_path / "freerouting-2.5.0.jar"
+    bad_jar = tmp_path / toolchain.FREEROUTING_JAR
     bad_jar.write_bytes(b"corrupted")
     monkeypatch.setenv("ELECTRONICS_AI_FREEROUTING_JAR", str(bad_jar))
     try:
@@ -72,3 +77,19 @@ def test_readiness_report_returns_structured_checks(monkeypatch):
     assert "placer_core" in rep["checks"]
     assert "kicad_ipc_client" in rep["checks"]
     assert len(rep["remediation"]) >= 2
+
+
+def test_freerouting_command_uses_non_deprecated_2_6_privacy_flags(tmp_path):
+    from eda_agent.placer.route import freerouting as fr_mod
+
+    tool = toolchain.Freerouting(
+        jar=tmp_path / toolchain.FREEROUTING_JAR,
+        java=tmp_path / "java",
+        java_version='openjdk version "25.0.2"',
+        sha256=toolchain.FREEROUTING_SHA256,
+    )
+    cmd = fr_mod.command(tool, tmp_path / "a.dsn", tmp_path / "a.ses", tmp_path / "w", fr_mod.RouterConfig(neck_width_um=150.0))
+    assert "-da" not in cmd
+    assert "--usage_and_diagnostic_data.disable_analytics=true" in cmd
+    assert "--gui.enabled=false" in cmd
+    assert "--profile.allow_telemetry=false" in cmd

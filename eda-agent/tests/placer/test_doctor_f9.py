@@ -21,7 +21,7 @@ def test_doctor_checks_and_is_green_when_external_tools_installed():
     assert rep["checks"]["skill_and_mcp"]["live_tool_count"] == 11
     assert rep["checks"]["skill_and_mcp"]["skill_tools_match"] is True
 
-    # On full local Windows dev machines with KiCad 10.0.8 + Freerouting 2.5.0 installed, doctor must be 100% GREEN.
+    # On full local Windows dev machines with KiCad 10.0.8 + Freerouting 2.6.0 installed, doctor must be 100% GREEN.
     has_kicad = False
     has_fr = False
     try:

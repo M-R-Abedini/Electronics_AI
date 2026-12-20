@@ -16,7 +16,7 @@ pixi run python scripts/plugin_runtime.py --client antigravity setup-kicad
 # Or configure all supported clients at once:
 pixi run python scripts/plugin_runtime.py --client all setup-kicad
 
-# 2. Verify KiCad 10.0.8, Freerouting 2.5.0 (SHA-256), Java, Rust placer_core, and skill sync across all 3 clients
+# 2. Verify KiCad 10.0.8, Freerouting 2.6.0 (SHA-256), Java, Rust placer_core, and skill sync across all 3 clients
 pixi run python scripts/plugin_runtime.py doctor
 
 # 3. (Optional) Re-sync MCP + unified skill + 7 commands for any client
