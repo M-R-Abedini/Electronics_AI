@@ -7,6 +7,13 @@ name: KiCad 11 IPC probe (manual)
 on:
   workflow_dispatch:
     inputs:
+      channel:
+        description: "KiCad 11 build channel to probe (rc = 11.0.0-rc* from /stable; nightly = 10.99 from /nightlies)"
+        type: choice
+        options:
+          - rc
+          - nightly
+        default: rc
       route:
         description: "Route the exported DSN with Freerouting 2.6.0 and test ImportSpecctraSession"
         type: boolean
@@ -27,26 +34,42 @@ jobs:
           python-version: '3.12'
       - name: Install IPC client dependencies
         run: python -m pip install pynng protobuf grpcio-tools
-      - name: Download and unpack the newest nightly (lite)
+      - name: Download and unpack KiCad 11 RC or nightly
         shell: pwsh
         run: |
-          $page = (Invoke-WebRequest -UseBasicParsing https://downloads.kicad.org/kicad/windows/explore/nightlies).Content
-          $m = [regex]::Match($page, 'https://downloads\.kicad\.org/kicad/windows/explore/nightlies/download/(kicad-nightly-10\.99\.[0-9]+\.g([0-9a-f]+)-x86_64-lite\.exe)')
-          if (-not $m.Success) { throw "no x86_64 lite nightly listed" }
-          $file = $m.Groups[1].Value
-          "NIGHTLY=$file" | Out-File -Append $env:GITHUB_ENV
-          "KICAD_SHA=$($m.Groups[2].Value)" | Out-File -Append $env:GITHUB_ENV
-          Invoke-WebRequest -UseBasicParsing $m.Value -OutFile "$env:RUNNER_TEMP\nightly.exe"
+          if ("${{ inputs.channel }}" -eq "rc") {
+            $page = (Invoke-WebRequest -UseBasicParsing https://downloads.kicad.org/kicad/windows/explore/stable).Content
+            $ms = [regex]::Matches($page, 'https://downloads\.kicad\.org/kicad/windows/explore/stable/download/(kicad-11\.0\.0-rc[0-9]+-x86_64\.exe)')
+            if ($ms.Count -eq 0) { throw "no 11.0.0-rc x86_64 installer listed on /stable" }
+            $pick = $ms[$ms.Count - 1]
+            $file = $pick.Groups[1].Value
+            $tag = ([regex]::Match($file, '11\.0\.0-rc[0-9]+')).Value
+            "NIGHTLY=$file" | Out-File -Append $env:GITHUB_ENV
+            "KICAD_REF=refs/tags/$tag" | Out-File -Append $env:GITHUB_ENV
+            Invoke-WebRequest -UseBasicParsing $pick.Value -OutFile "$env:RUNNER_TEMP\nightly.exe"
+          } else {
+            $page = (Invoke-WebRequest -UseBasicParsing https://downloads.kicad.org/kicad/windows/explore/nightlies).Content
+            $m = [regex]::Match($page, 'https://downloads\.kicad\.org/kicad/windows/explore/nightlies/download/(kicad-nightly-10\.99\.[0-9]+\.g([0-9a-f]+)-x86_64-lite\.exe)')
+            if (-not $m.Success) { throw "no x86_64 lite nightly listed" }
+            $file = $m.Groups[1].Value
+            "NIGHTLY=$file" | Out-File -Append $env:GITHUB_ENV
+            "KICAD_SHA=$($m.Groups[2].Value)" | Out-File -Append $env:GITHUB_ENV
+            Invoke-WebRequest -UseBasicParsing $m.Value -OutFile "$env:RUNNER_TEMP\nightly.exe"
+          }
           7z x -y "-o$env:RUNNER_TEMP\k1099" "$env:RUNNER_TEMP\nightly.exe" | Select-Object -Last 3
           Get-FileHash "$env:RUNNER_TEMP\nightly.exe" -Algorithm SHA256
-      - name: Build the API descriptor from the nightly's own protos
+      - name: Build the API descriptor from the build's own protos
         shell: pwsh
         run: |
           git init -q "$env:RUNNER_TEMP\kicad-src"
           git -C "$env:RUNNER_TEMP\kicad-src" remote add origin https://github.com/KiCad/kicad-source-mirror.git
           git -C "$env:RUNNER_TEMP\kicad-src" sparse-checkout set api/proto
-          $sha = gh api "repos/KiCad/kicad-source-mirror/commits/$env:KICAD_SHA" --jq .sha
-          git -C "$env:RUNNER_TEMP\kicad-src" fetch -q --depth 1 --filter=blob:none origin $sha
+          if ($env:KICAD_REF) {
+            git -C "$env:RUNNER_TEMP\kicad-src" fetch -q --depth 1 --filter=blob:none origin $env:KICAD_REF
+          } else {
+            $sha = gh api "repos/KiCad/kicad-source-mirror/commits/$env:KICAD_SHA" --jq .sha
+            git -C "$env:RUNNER_TEMP\kicad-src" fetch -q --depth 1 --filter=blob:none origin $sha
+          }
           git -C "$env:RUNNER_TEMP\kicad-src" checkout -q FETCH_HEAD
           $wkt = python -c "import grpc_tools, os; print(os.path.join(os.path.dirname(grpc_tools.__file__), '_proto'))"
           Push-Location "$env:RUNNER_TEMP\kicad-src\api\proto"

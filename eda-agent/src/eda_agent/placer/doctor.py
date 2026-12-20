@@ -5,7 +5,7 @@ Verifies every pinned dependency required by the deterministic placer/router
 pipeline:
   - Windows x64 + Python >= 3.12 + core scientific/MCP packages
   - Rust native extension ``placer_core`` (hpwl, Problem, pathfinder_estimate)
-  - KiCad 10.0.8 CLI + bundled ``pcbnew`` Python
+  - KiCad 10.x (>= 10.0.8) CLI + bundled ``pcbnew`` Python
   - OpenJDK 25 + pinned Freerouting 2.6.0 jar SHA-256
   - Pro PCB Designer Skill package + 11 live ``placer__*`` MCP tools
   - Read-only SHA-256 verification of the sealed corpus (never parses boards)

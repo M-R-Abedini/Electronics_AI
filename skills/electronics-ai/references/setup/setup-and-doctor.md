@@ -21,7 +21,7 @@ pixi run python scripts/plugin_runtime.py doctor
 
 ### Universal Toolchain Auto-Discovery (`eda_agent.placer.toolchain`)
 Claude Code, Codex, and Antigravity share one discovery chain with zero per-client environment hacks:
-- **KiCad 10.0.8:** `ELECTRONICS_AI_KICAD`, `C:\Program Files\KiCad\10.0`, or `kicad-cli` on `PATH`.
+- **KiCad 10.x (>= 10.0.8):** `ELECTRONICS_AI_KICAD`, `C:\Program Files\KiCad\10.0`, or `kicad-cli` on `PATH`.
 - **Freerouting 2.6.0 JAR (SHA-256 verified):** `ELECTRONICS_AI_FREEROUTING_JAR`, `.runtime/tools/freerouting/`, `$ELECTRONICS_AI_PLUGIN_DATA/tools/freerouting/`, `~/.electronics_ai/tools/freerouting/`, `%LOCALAPPDATA%/Electronics_AI/tools/freerouting/`.
 - **Java (JDK 25+):** `ELECTRONICS_AI_JAVA`, `CONDA_PREFIX`, `JAVA_HOME`, `PATH`, `.pixi/envs/default`, `~/.electronics_ai/tools/`, `%LOCALAPPDATA%/Electronics_AI/tools/`, and standard Windows JDK roots.
 - **Rust `placer_core` acceleration:** Built automatically during `bootstrap` if a wheel or `cargo` + `maturin` is present (non-fatal; Python fallback always works). Manual build:
