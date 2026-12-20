@@ -842,7 +842,7 @@ def test_dsn_hole_clearances_stacked_via_merge_hdi_conflict_and_router_flags():
     mini_hdi.rules["hole_clearance"] = 0.15
     assert bga_escape.check_hdi_rule_conflicts(mini_hdi) == []
 
-    # 4. RouterConfig emits native Freerouting 2.5.0 edge & hole clearance flags
+    # 4. RouterConfig emits native Freerouting 2.6.0 edge & hole clearance flags
     flags = RouterConfig(neck_width_um=90, copper_to_edge_clearance_um=150, hole_clearance_um=150).flags()
     assert "--router.copper_to_edge_clearance_um=150" in flags
     assert "--router.hole_clearance_um=150" in flags

@@ -423,7 +423,7 @@ def enable_vippo_attach(
 ) -> tuple[str, int]:
     """Allow locked VIPPO micro/blind vias AND locked QFN thermal-pad vias on same-net SMD pads in Freerouting.
 
-    Freerouting 2.5.0 ``Wiring.readViaScope`` sets ``Via.attachAllowed = viaAtSmdAllowed && padstack.attachAllowed``.
+    Freerouting 2.6.0 ``Wiring.readViaScope`` sets ``Via.attachAllowed = viaAtSmdAllowed && padstack.attachAllowed``.
     By emitting ``(control (via_at_smd on))`` inside ``(structure ...)`` and:
     1. Rewriting ``(attach off)`` to ``(attach on)`` strictly on locked non-through microvia padstacks, and
     2. Cloning any locked through-via that sits inside a same-net large exposed thermal SMD pad
@@ -636,7 +636,7 @@ def restrict_fast_net_layers(
     >= 1 signal layer lacks direct GND adjacency (e.g. standard 4L Sig/GND/PWR/Sig where F.Cu
     faces GND and B.Cu faces PWR, or 6L/8L stackups with power-adjacent inner layers).
     Enforces ``(circuit (use_layer ...))`` at ``(class ...)`` scope via ``_apply_class_net_constraints``
-    (required by Freerouting v2.5), falling back to ``(net ...)`` scope only on minimal class-less
+    (required by Freerouting v2.6), falling back to ``(net ...)`` scope only on minimal class-less
     synthetic DSN fixtures. Never locks a net off any of its SMD pads or locked S6a copper.
     """
     if mode == "off":
@@ -746,7 +746,7 @@ def restrict_fast_net_layers(
         return dsn, []
 
     layer_names = [name_by_canon.get(c, c) for c in gnd_adj_signals]
-    # Primary path: (class ... (circuit (use_layer ...))) enforced by Freerouting v2.5.
+    # Primary path: (class ... (circuit (use_layer ...))) enforced by Freerouting v2.6.
     dsn, class_applied = _apply_class_net_constraints(
         dsn,
         set(eligible),
@@ -807,7 +807,7 @@ def _apply_class_net_constraints(
     layers and ``"override"`` (hard user rules) replaces them; either way the conflict is appended
     to ``conflicts``. A net is returned as applied only when every requested constraint holds.
 
-    Specctra DSN / Freerouting v2.5 enforces ``use_layer`` and ``width`` at the ``(class ...)``
+    Specctra DSN / Freerouting v2.6 enforces ``use_layer`` and ``width`` at the ``(class ...)``
     scope (ignoring ``(circuit (use_layer ...))`` attached to ``(net ...)``). When every net in a
     class matches ``target_nets``, the class is updated in place; otherwise matching nets are split
     into a derived subclass ``<parent>__<suffix>`` and every ``(class_class ...)`` clearance rule

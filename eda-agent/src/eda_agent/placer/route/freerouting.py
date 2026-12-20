@@ -57,7 +57,6 @@ _PRIVACY = [
     "--gui.enabled=false",
     "--api_server.enabled=false",
     "--mcp_server.enabled=false",
-    "-da",
     "--usage_and_diagnostic_data.disable_analytics=true",
     "--profile.allow_telemetry=false",
     "--profile.allow_contact=false",

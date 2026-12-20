@@ -62,14 +62,14 @@
 │                            روتر بحرانی (fanout، جفت کوتاه)، Lint هندسی، محاسبهٔ امپدانس      │
 └──────┬───────────────────────────────┬───────────────────────────────┬────────────────────┘
        │ subprocess                     │ subprocess                     │ subprocess
-  KiCad 10.0.8 (pcbnew Python،      Freerouting 2.5.0              (فقط توسعه) Cypress روی A100،
+  KiCad 10.0.8 (pcbnew Python،      Freerouting 2.6.0              (فقط توسعه) Cypress روی A100،
   kicad-cli: DRC، refill، ODB++)    (Java 25 از pixi)              Polar SI9000/Speedstack، HyperLynx DRC
 ```
 
 | وابستگی                                                 | نوع                                                    | دلیل                                                                         |
 | ------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------- |
 | KiCad 10.0.8                                            | **زمان اجرا، الزامی** برای مسیر KiCad و برای داوری DRC | تنها DRC معتبر و refill zone                                                 |
-| Java 25 + Freerouting 2.5.0 (SHA-256 پین‌شده)           | زمان اجرا، الزامی برای روت باقی نت‌ها                  | GPL؛ به‌صورت فرایند جدا اجرا و هنگام نصب دانلود می‌شود، نه بسته‌بندی در مخزن |
+| Java 25 + Freerouting 2.6.0 (SHA-256 پین‌شده)           | زمان اجرا، الزامی برای روت باقی نت‌ها                  | GPL؛ به‌صورت فرایند جدا اجرا و هنگام نصب دانلود می‌شود، نه بسته‌بندی در مخزن |
 | Altium Designer                                         | زمان اجرا، اختیاری                                     | فقط برای مسیر Altium                                                         |
 | Cypress، Polar SI9000/Speedstack، HyperLynx DRC VX.2.10 | **فقط توسعه و اعتبارسنجی؛ صفر وابستگی زمان اجرا**      | baseline و داده‌های مرجع (بخش ۸.۴)                                           |
 
@@ -213,7 +213,7 @@ S8  Review        مدل گزارش را تفسیر و intent را با دلیل
 ### ۷.۳ S6c — Freerouting
 
 ```
-java -jar freerouting-2.5.0.jar -de in.dsn -do out.ses
+java -jar freerouting-2.6.0.jar -de in.dsn -do out.ses
   --gui.enabled=false --api_server.enabled=false -da --user_data_path=<run-dir>
   --router.automatic_neckdown=false
   --router.fanout.enabled=false

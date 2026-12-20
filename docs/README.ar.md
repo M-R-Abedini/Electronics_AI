@@ -39,7 +39,7 @@ Set-Location Electronics_AI
 # إعداد بيئة KiCad وتسجيل MCP ومزامنة المهارة والأوامر السبعة (claude-code / codex / antigravity / all)
 pixi run python scripts/plugin_runtime.py --client all setup-kicad
 
-# فحص جاهزية KiCad 10 وFreerouting 2.5.0 وJava وRust placer_core والعملاء
+# فحص جاهزية KiCad 10 وFreerouting 2.6.0 وJava وRust placer_core والعملاء
 pixi run python scripts/plugin_runtime.py doctor
 ```
 

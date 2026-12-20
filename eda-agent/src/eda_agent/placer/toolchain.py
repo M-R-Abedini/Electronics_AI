@@ -17,10 +17,10 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
-# Freerouting 2.5.0 release jar.  A different build is accepted only after the
-# F0a experiment table has been repeated with it (architecture 7.3).
-FREEROUTING_VERSION = "2.5.0"
-FREEROUTING_SHA256 = "f6f51bb02245e8e717f9359bd260cc9c5c0b1bc0acc8b7cb2cd5b8ffeb5de3c7"
+FREEROUTING_VERSION = "2.6.0"
+FREEROUTING_SHA256 = "a2929fe37767a71d119f52ac99a1615a9aa2b0538742fa514ddafd72a7785729"
+FREEROUTING_JAR = f"freerouting-{FREEROUTING_VERSION}.jar"
+JAVA_MIN_MAJOR = 25
 KICAD_VERSION = "10.0.8"
 KICAD_VERIFIED_VERSIONS = frozenset({"10.0.8"})
 
@@ -213,18 +213,35 @@ def _java_candidates() -> list[Path]:
     return out
 
 
-def _java() -> Path:
-    for cand in _java_candidates():
-        if cand.is_file():
-            return cand
+def _java(*, probe: bool = True) -> tuple[Path, str]:
+    for cand in dict.fromkeys(_java_candidates()):
+        if not cand.is_file():
+            continue
+        if not probe:
+            return cand, "unprobed"
+        try:
+            result = subprocess.run(
+                [str(cand), "-version"], stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, timeout=10, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            version = re.search(
+                r'^(?:openjdk|java) version "(\d+)[^\r\n]*',
+                result.stderr + "\n" + result.stdout,
+                re.MULTILINE,
+            )
+            if version and int(version[1]) >= JAVA_MIN_MAJOR:
+                return cand, version[0]
     raise ToolchainError(
-        "Java not found; install JDK 21+ (or OpenJDK 25 via pixi) or set ELECTRONICS_AI_JAVA"
+        f"Java {JAVA_MIN_MAJOR}+ not found; install OpenJDK via pixi or set ELECTRONICS_AI_JAVA"
     )
 
 
 def _freerouting_jar_candidates() -> list[Path]:
     """Candidate Freerouting JAR locations across env, repo runtime, plugin data, and user caches."""
-    jar_name = f"freerouting-{FREEROUTING_VERSION}.jar"
+    jar_name = FREEROUTING_JAR
     out: list[Path] = []
     env = os.environ.get("ELECTRONICS_AI_FREEROUTING_JAR")
     if env:
@@ -251,16 +268,13 @@ def freerouting() -> Freerouting:
         searched = ", ".join(str(c) for c in _freerouting_jar_candidates())
         raise ToolchainError(
             f"Freerouting {FREEROUTING_VERSION} jar missing (searched: {searched}); "
-            "place freerouting-2.5.0.jar in ~/.electronics_ai/tools/freerouting/ or set ELECTRONICS_AI_FREEROUTING_JAR"
+            f"place {FREEROUTING_JAR} in ~/.electronics_ai/tools/freerouting/ or set ELECTRONICS_AI_FREEROUTING_JAR"
         )
     digest = sha256_file(jar)
     if digest != FREEROUTING_SHA256:
         raise ToolchainError(f"Freerouting jar SHA-256 mismatch at {jar}: {digest}")
-    java = _java()
-    out = subprocess.run([str(java), "-version"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                         timeout=60, check=False)
-    first = (out.stderr or out.stdout).splitlines()[:1]
-    return Freerouting(jar=jar, java=java, java_version=first[0] if first else "unknown", sha256=digest)
+    java, java_version = _java()
+    return Freerouting(jar=jar, java=java, java_version=java_version, sha256=digest)
 
 
 def readiness_report(*, probe: bool = True) -> dict[str, object]:
@@ -309,18 +323,18 @@ def readiness_report(*, probe: bool = True) -> dict[str, object]:
             digest = sha256_file(jar)
             if digest != FREEROUTING_SHA256:
                 raise ToolchainError(f"Freerouting jar SHA-256 mismatch at {jar}: {digest}")
-            java = _java()
+            java, java_version = _java(probe=False)
             checks["freerouting"] = {
                 "ok": True,
                 "version": FREEROUTING_VERSION,
                 "jar": str(jar),
                 "java": str(java),
-                "java_version": "unprobed",
+                "java_version": java_version,
             }
     except ToolchainError as exc:
         checks["freerouting"] = {"ok": False, "error": str(exc)}
         remediation.append(
-            "Place freerouting-2.5.0.jar in ~/.electronics_ai/tools/freerouting/ "
+            f"Place {FREEROUTING_JAR} in ~/.electronics_ai/tools/freerouting/ "
             "(or set ELECTRONICS_AI_FREEROUTING_JAR and ELECTRONICS_AI_JAVA)."
         )
 

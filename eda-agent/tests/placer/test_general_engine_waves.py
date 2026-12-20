@@ -125,7 +125,7 @@ def test_wave0_restrict_fast_net_layers_4l_class_scope_and_sensitive_analog():
     }
     out_dsn, applied = dsn.restrict_fast_net_layers(sample_dsn, b, intent)
     assert applied == ["ANA_SIG", "CLK_FAST"]
-    # Enforced at (class ...) scope (Freerouting v2.5 requirement), NOT ignored (net ...) scope!
+    # Enforced at (class ...) scope (Freerouting v2.6 requirement), NOT ignored (net ...) scope!
     assert "(class kicad_default__gnd_adj" in out_dsn
     assert "(use_layer F.Cu)" in out_dsn
 
@@ -323,7 +323,7 @@ def test_wave4_s6b_multi_domain_planes_net_tie_holes_and_opt_in_compact_outline(
         }
     }
     b.fp("Q1").x = 96.0
-    comp2, info2 = mechanical.compact_outline(b, intent=blocked_intent)
+    _comp2, info2 = mechanical.compact_outline(b, intent=blocked_intent)
     assert info2["applied"] is False
     assert "blocked_by_preserved:Q1" in info2["reason"]
 
