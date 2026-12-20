@@ -43,33 +43,65 @@ def test_kicad_semver_accepts_10x_patches_and_blocks_11_without_opt_in(tmp_path,
     monkeypatch.setenv("ELECTRONICS_AI_KICAD", str(fake_root))
 
     try:
-        # 10.0.9 is accepted with verified_patch=False
-        monkeypatch.setattr(
-            toolchain.subprocess,
-            "run",
-            lambda *a, **kw: type("R", (), {"stdout": "10.0.9\n", "stderr": ""})(),
-        )
-        kc = toolchain.kicad()
-        assert kc.version == "10.0.9"
-        assert kc.major == 10
-        assert kc.verified_patch is False
-        assert kc.ipc_api_server_capable is False
+        # Any stable 10.x >= 10.0.8 (including 10.0.9 and future 10.1.2) is accepted as verified_patch=True
+        for ver in ("10.0.8", "10.0.9", "10.1.2"):
+            toolchain.kicad.cache_clear()
+            monkeypatch.setattr(
+                toolchain.subprocess,
+                "run",
+                lambda *a, _v=ver, **kw: type("R", (), {"stdout": f"{_v}\n", "stderr": ""})(),
+            )
+            kc = toolchain.kicad()
+            assert kc.version == ver
+            assert kc.major == 10
+            assert kc.verified_patch is True
+            assert kc.ipc_api_server_capable is False
 
-        # 10.99.0 is rejected on SWIG path without allow_11_ipc=True
+        # Older 10.0.6 (< 10.0.8) is still accepted on 10.x but flagged verified_patch=False
         toolchain.kicad.cache_clear()
         monkeypatch.setattr(
             toolchain.subprocess,
             "run",
-            lambda *a, **kw: type("R", (), {"stdout": "10.99.0-bp.13.5\n", "stderr": ""})(),
+            lambda *a, **kw: type("R", (), {"stdout": "10.0.6\n", "stderr": ""})(),
         )
-        with pytest.raises(toolchain.ToolchainError, match="removed SWIG pcbnew"):
-            toolchain.kicad()
+        kc_old = toolchain.kicad()
+        assert kc_old.version == "10.0.6"
+        assert kc_old.verified_patch is False
 
-        # 10.99.0 is accepted when allow_11_ipc=True
+        # 10.99.0 and 11.0.0-rc1 are rejected on SWIG path without allow_11_ipc=True
+        for ver11 in ("10.99.0-bp.13.5", "11.0.0-rc1"):
+            toolchain.kicad.cache_clear()
+            monkeypatch.setattr(
+                toolchain.subprocess,
+                "run",
+                lambda *a, _v=ver11, **kw: type("R", (), {"stdout": f"{_v}\n", "stderr": ""})(),
+            )
+            with pytest.raises(toolchain.ToolchainError, match="removed SWIG pcbnew"):
+                toolchain.kicad()
+            toolchain.kicad.cache_clear()
+            kc11 = toolchain.kicad(allow_11_ipc=True)
+            assert kc11.ipc_api_server_capable is True
+            assert kc11.version == ver11
+
+        # KiCad 11.0.0-rc1 prints plain "11.0.0" for `version` and puts "-rc1" in `--format about`
         toolchain.kicad.cache_clear()
-        kc11 = toolchain.kicad(allow_11_ipc=True)
-        assert kc11.ipc_api_server_capable is True
-        assert kc11.version == "10.99.0-bp.13.5"
+        monkeypatch.setattr(
+            toolchain.subprocess,
+            "run",
+            lambda cmd, *a, **kw: type(
+                "R",
+                (),
+                {
+                    "stdout": "Application: kicad-cli\n\nVersion: 11.0.0-rc1, release build\n"
+                    if "--format" in cmd
+                    else "11.0.0\n",
+                    "stderr": "",
+                },
+            )(),
+        )
+        kc11_rc = toolchain.kicad(allow_11_ipc=True)
+        assert kc11_rc.version == "11.0.0-rc1"
+        assert kicad_backend.is_kicad11_ga_version(kc11_rc.version) is False
 
         # KiCad 9.x stays rejected
         toolchain.kicad.cache_clear()

@@ -404,3 +404,61 @@ build that "has IPC".
   report) is unverified.
 - **Unpacking the installer instead of running it** keeps the nightly from registering file
   associations, which would otherwise let a double-click open a real board in 10.99.
+
+## Live `11.0.0-rc1` Re-Measurement (2026-12-20)
+
+Re-tested against the official Windows release candidate `kicad-11.0.0-rc1-x86_64.exe` (build date
+2026-12-15, commit `119962927dfe431dd4f1f5cd3bd637b726817410`, unpacked strictly isolated with 7-Zip
+so stock KiCad `10.0.9` stayed untouched) and Freerouting `2.6.0`, using a fresh descriptor compiled
+from `refs/tags/11.0.0-rc1` (`29` `.proto` files, `141,353` bytes).
+
+### Key findings vs the 2026-12-05 nightly
+
+1. **SWIG removal confirmed in RC1:** `bin/python.exe` is Python `3.14.9` (for IPC plugins only),
+   with no `pcbnew.py`, no `_pcbnew.pyd`, no `api.desc`, and no pre-installed `kipy`/`pynng`.
+2. **`kicad-cli version` quirk:** plain `kicad-cli version` prints `11.0.0` (dropping `-rc1`),
+   while `kicad-cli version --format about` and IPC `GetVersion` report `11.0.0-rc1`.
+   `toolchain.kicad()` now inspects `--format about` for 11.x builds so RCs are never misclassified
+   as GA `11.0.0`.
+3. **B1 and B4 remain unfixed in `11.0.0-rc1`:**
+   - **B1 (`m_cliBoard` cache):** still present in `pcbnew/pcbnew_jobs_handler.cpp:665-681` and
+     reproduced live on both `pic_programmer` (`C1`: `110490` unchanged before/after save; CLI
+     `112490` in `0.33 s`) and `ADUMx165_USB_Isolator` (`C16`: `132250` unchanged; CLI `134250`
+     in `0.36 s`). CLI Specctra export is now ~10x faster (`0.30-0.36 s` vs `2.8-4.7 s` on Dec 5).
+   - **B4 (`aViaDrillDefault` reset):** still present at `specctra_import.cpp:217`.
+4. **All 14 `kicad11_ipc_probe.py` steps passed** on both `pic_programmer` (`server_ready=1.05 s`)
+   and `ADUMx165_USB_Isolator` (`server_ready=0.52 s`) with Freerouting `2.6.0` (`0` skipped items).
+5. **`kicad-cli pcb downgrade --target 10.0` verified lossless on clean boards:** raw `11.0.0-rc1`
+   files save `(version 20261031)` and cannot be loaded by KiCad `10.0.9`. Running
+   `pcb downgrade --target 10.0 --force` takes `0.39-0.42 s`, writes `(version 20260206)` with
+   `0` dropped/approximated items, and re-opens in KiCad `10.0.9` with identical DRC (`68`
+   violations, `0` unconnected on `ADUMx165_USB_Isolator` when `.kicad_pro` accompanies the board).
+6. **Measured speed delta (`10.0.9` SWIG subprocess vs `11.0.0-rc1` warm IPC):**
+   - Board read (`ADUMx165` / `CatSniffer`): `0.95-0.97 s` (10.0.9) vs `0.55 s` cold / `0.11 s`
+     warm IPC (**8.7-8.9x faster warm**).
+   - 5 sequential single-footprint moves: `528-544 ms/edit` (10.0.9 subprocess) vs `56.2 ms/edit`
+     warm IPC (**9.4-9.7x faster**).
+   - DRC (`ADUMx165`): `1.06 s` (10.0.9 isolated CLI; `3.55-5.55 s` default user env) vs `0.59 s`
+     (11 RC1 isolated CLI) vs `0.20 s` warm IPC `StartDrcTask` (**5.2x faster than isolated CLI**).
+7. **Placement and routing quality parity (identical Freerouting `2.6.0`):**
+   - Placement quality change from KiCad 11 alone: **0%** (`crates/placer-core` operates on our IR).
+   - `ADUMx165` (8 passes, 175 nets): `174/175` routed, `5` DRC errors, `1` unconnected on both
+     `10.0.9` and `11.0.0-rc1` (`66.5 s` vs `123.6 s` due to `96` vs `32` exported keepouts).
+   - `CatSniffer` (6 passes, 248 nets): `202/248` routed (`49` DRC errors) on `10.0.9` vs `198/248`
+     (`49` DRC errors, `3` skipped) on raw `11.0.0-rc1` CLI DSN.
+8. **New RC1 capabilities proven live (`pic_programmer.kicad_pro`):**
+   - Single headless `api-server` (`0.22 s` boot) opens both schematic (`0.44 s`) and PCB (`0.09 s`).
+   - `GetSchematicHierarchy` (`31 ms`), `GetSchematicNetlist` (`16 ms`, `111` nets),
+     `StartErcTask` (`3.53 s`, `47` violations), and headless `UpdateBoardFromSchematic`
+     (`dry_run=True`, `0.42 s`, `0` errors) all succeeded.
+   - New CLI tools verified: `kicad-cli pcb export png` (`1.61 s` native raster layers) and
+     `kicad-cli pcb diff --format json|png` (`0.48-0.58 s`).
+
+### Migration trigger status after `11.0.0-rc1`
+
+Trigger #1 (an `11.0.0-rc*` tag exists) and Trigger #2 (`kicad11_ipc_probe.py` passes on the RC)
+are now **MET**. Trigger #3 (**B3: `shapely` client-side geometry layer + 10.x parity harness**,
+plus re-pointing `kicad11_ipc.py` from the Backplane fork to upstream) remains **UNMET**. Keep
+KiCad `10.x (>= 10.0.8)` as the production backend while building B3 and upstream `kicad11_ipc.py`
+in phased PRs.
+

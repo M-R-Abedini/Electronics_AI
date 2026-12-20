@@ -443,8 +443,12 @@ class Kicad11IpcBackend:
 
 
 def is_kicad11_ga_version(version: str) -> bool:
-    """Return True when ``version`` is KiCad 11.0+ GA (stable major >= 11, excluding 10.99 nightly)."""
-    parts = [p for p in str(version or "").strip().split(".") if p.isdigit()]
+    """Return True when ``version`` is KiCad 11.0+ GA (stable major >= 11, excluding 10.99 nightly and RCs)."""
+    raw = str(version or "").strip()
+    lower = raw.lower()
+    if any(tag in lower for tag in ("-rc", "-alpha", "-beta", "-dev")):
+        return False
+    parts = [p for p in raw.split(".") if p.isdigit()]
     if not parts:
         return False
     return int(parts[0]) >= 11

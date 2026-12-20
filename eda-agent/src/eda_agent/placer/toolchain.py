@@ -21,8 +21,9 @@ FREEROUTING_VERSION = "2.6.0"
 FREEROUTING_SHA256 = "a2929fe37767a71d119f52ac99a1615a9aa2b0538742fa514ddafd72a7785729"
 FREEROUTING_JAR = f"freerouting-{FREEROUTING_VERSION}.jar"
 JAVA_MIN_MAJOR = 25
-KICAD_VERSION = "10.0.8"
-KICAD_VERIFIED_VERSIONS = frozenset({"10.0.8"})
+KICAD_VERSION = "10.0.9"
+KICAD_MIN_VERIFIED = (10, 0, 8)
+KICAD_VERIFIED_VERSIONS = frozenset({"10.0.8", "10.0.9"})
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 RUNTIME_DIR = REPO_ROOT / ".runtime"
@@ -46,6 +47,14 @@ def is_kicad11_ipc_series(version: str) -> bool:
     if ver is None:
         return False
     return ver[0] >= 11 or (ver[0] == 10 and ver[1] >= 99)
+
+
+def is_verified_kicad10_patch(version: str) -> bool:
+    """True for any stable KiCad 10.x release >= KICAD_MIN_VERIFIED (10.0.8+, excluding 10.99 dev)."""
+    ver = parse_semver(version)
+    if ver is None or is_kicad11_ipc_series(version):
+        return False
+    return ver[0] == 10 and ver >= KICAD_MIN_VERIFIED
 
 
 def sha256_file(path: str | Path) -> str:
@@ -112,6 +121,19 @@ def kicad(*, allow_11_ipc: bool = False) -> KiCad:
     if ver is None:
         raise ToolchainError(f"KiCad 10.x required, found unparseable version {version or 'unknown'}")
     is_11 = is_kicad11_ipc_series(version)
+    if is_11 and "-" not in version:
+        # KiCad 11 RCs print plain "11.0.0" for `kicad-cli version` and put "-rc1" in `--format about`.
+        about = subprocess.run(
+            [str(cli), "version", "--format", "about"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        m_about = re.search(r"(?m)^\s*Version:\s*([^\s,]+)", about.stdout or "")
+        if m_about and parse_semver(m_about.group(1)) is not None:
+            version = m_about.group(1).strip()
     if is_11:
         if not allow_11_ipc:
             raise ToolchainError(
@@ -137,7 +159,7 @@ def kicad(*, allow_11_ipc: bool = False) -> KiCad:
         python=python,
         cli=cli,
         version=version,
-        verified_patch=(version in KICAD_VERIFIED_VERSIONS),
+        verified_patch=is_verified_kicad10_patch(version),
         major=ver[0],
         ipc_api_server_capable=False,
     )
@@ -295,16 +317,17 @@ def readiness_report(*, probe: bool = True) -> dict[str, object]:
                 "root": str(kc.root),
             }
             if not kc.verified_patch:
+                min_ver = ".".join(str(x) for x in KICAD_MIN_VERIFIED)
                 remediation.append(
-                    f"KiCad patch {kc.version} is outside verified set {sorted(KICAD_VERIFIED_VERSIONS)}; "
-                    "run a one-board DRC + SES smoke check before trusting production results."
+                    f"KiCad patch {kc.version} is older than minimum verified {min_ver}; "
+                    "upgrade to KiCad 10.0.8+ or run a one-board DRC + SES smoke check before trusting production results."
                 )
         else:
             root = _kicad_root()
             checks["kicad"] = {"ok": True, "version": "unprobed", "root": str(root)}
     except ToolchainError as exc:
         checks["kicad"] = {"ok": False, "error": str(exc)}
-        remediation.append("Install KiCad 10.x (verified 10.0.8) or set ELECTRONICS_AI_KICAD to its install root.")
+        remediation.append("Install KiCad 10.x (>= 10.0.8) or set ELECTRONICS_AI_KICAD to its install root.")
 
     try:
         if probe:

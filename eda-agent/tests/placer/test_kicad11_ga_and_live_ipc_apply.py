@@ -49,8 +49,10 @@ PCB_AFTER_MOVED_AND_FLIPPED = (
 def test_kicad11_ga_backend_switch_and_legacy_swig_preservation(monkeypatch):
     assert is_kicad11_ga_version("11.0.0") is True
     assert is_kicad11_ga_version("11.0.2") is True
+    assert is_kicad11_ga_version("11.0.0-rc1") is False
     assert is_kicad11_ga_version("10.99.0") is False
     assert is_kicad11_ga_version("10.0.8") is False
+    assert is_kicad11_ga_version("10.0.9") is False
 
     fake_ga = SimpleNamespace(version="11.0.0", cli=Path("C:/KiCad/11.0/bin/kicad-cli.exe"), ipc_api_server_capable=True)
     ready = backend_switch_readiness(install=fake_ga)
